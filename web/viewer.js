@@ -1,0 +1,1593 @@
+/* 媒体浏览模块（viewer.html 专属）
+ * 依赖 app.js 提供的 $ / KINDS / KIND_LABEL / fmtSize / fmtDate / escapeHtml /
+ * fillLibrarySelect / startPolling / renderSidebarLive。
+ */
+const viewer = { state: { page: 1, per: 48, tag: "", kind: "", q: "", library: null,
+                          since: "", until: "", sort: "desc", collection: "",
+                          includeHidden: false },
+                 items: [], idx: -1, pick: false, sel: new Map(),
+                 detail: null, group: null, collections: [] };
+const keyOf = it => it.library_id + "|" + it.path;
+
+/* 无图占位：冷文件/本地缺失时只剩这一块，尽量把能认出来的信息都给出来
+   （类型、时长、分辨率、文件名），比干巴巴一个"视频"有用得多。 */
+function phHtml(m){
+  const label = KIND_LABEL[m.kind] || m.kind;
+  const bits = [];
+  if(m.duration) bits.push(fmtDuration(m.duration));
+  if(m.width && m.height) bits.push(m.width+"×"+m.height);
+  const head = bits.length ? `${escapeHtml(label)} · ${bits.join(" · ")}` : escapeHtml(label);
+  const name = (m.name && m.name !== "(文本)") ? m.name : (m.path ? m.path.split("/").pop() : "");
+  return `<div class="ph"><div>${head}</div>${
+    name ? `<div class="ph-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>` : ""
+  }</div>`;
+}
+
+/* 列表预览：优先用库内缩略图（原文件迁走也能看个大概），没有再退回原文件 */
+function previewHtml(m){
+  if(m.kind==="text") return `<div class="ph txt">${escapeHtml(m.caption||"（空文本）")}</div>`;
+  if(m.thumb) return `<img loading="lazy" src="${m.thumb}" alt="">`;
+  if(m.exists===false) return phHtml(m);
+  if(m.kind==="photo"||m.kind==="sticker") return `<img loading="lazy" src="${m.url}" alt="">`;
+  if(m.kind==="video"||m.kind==="animation") return `<video preload="metadata" muted playsinline src="${m.url}#t=0.1"></video>`;
+  return phHtml(m);
+}
+
+/* 二期元数据：用库里存的 width/height 直接定媒体区比例，图片还没加载就已占好位置，
+   避免瀑布流跳动；未知时退回 CSS 的 4:3。极端长图/超宽图按 3:5 ~ 1.9:1 限幅，
+   否则一张竖长截图会把整行撑得很高。 */
+const ASPECT_MIN = 0.6, ASPECT_MAX = 1.9;
+function aspectOf(m){
+  if(m.kind==="text"||m.kind==="audio"||m.kind==="voice"||m.kind==="document") return 0;
+  const w=+m.width||0, h=+m.height||0;
+  if(!w||!h) return 0;
+  return Math.min(ASPECT_MAX, Math.max(ASPECT_MIN, w/h));
+}
+function mediaAttr(m){
+  const r=aspectOf(m);
+  return `style="position:relative${r?`;aspect-ratio:${r.toFixed(4)}`:""}"`;
+}
+
+/* 把输入框里的文字拆成标签：逗号、分号、空白都算分隔符，去掉前缀 #。
+   含 `/` 的视为层级路径：空段（A//B、首尾 /）非法，提示并丢弃。 */
+function parseTags(text){
+  const out=[]; const bad=[];
+  String(text||"").split(/[,，;；\s]+/).forEach(raw=>{
+    const s=raw.replace(/^[#＃]+/,"").trim();
+    if(!s) return;
+    if(s.includes("/")){
+      const segs=s.split("/").map(x=>x.trim());
+      if(segs.some(x=>!x)){ bad.push(s); return; }
+      out.push(segs.join("/"));
+      return;
+    }
+    out.push(s);
+  });
+  if(bad.length) toast(`已忽略非法标签（不能含空段）：${bad.join("、")}`);
+  return [...new Set(out)];
+}
+
+async function postTags(items, add, remove){
+  const targets=items.map(it=>({library_id:it.library_id, sha256:it.sha256}));
+  const r=await fetch("/api/tags",{method:"POST",
+    body:JSON.stringify({targets, add, remove})});
+  return r.json();
+}
+
+function syncSelUI(){
+  const n=viewer.sel.size;
+  const noLib=(viewer.state.library||"")==="all";
+  $("selCount").textContent=n+" 项";
+  $("btnBulkAdd").disabled=!n;
+  $("btnClearSel").disabled=!n;
+  $("btnBulkCollect").disabled=!n||noLib;
+  $("btnBulkUncollect").disabled=!n||noLib;
+  const hasCold=[...viewer.sel.values()].some(x=>x.state==="cold");
+  $("btnRestore").disabled=!hasCold;  // 至少选中一个冷文件才可批量还原
+  $("btnPick").textContent=viewer.pick?"退出批量选择":"批量选择";
+  $("btnPick").className=viewer.pick?"primary":"ghost";
+}
+
+function toggleSel(key){
+  const item=viewer.items.find(x=>keyOf(x)===key);
+  if(!item) return;
+  if(viewer.sel.has(key)) viewer.sel.delete(key); else viewer.sel.set(key,item);
+  renderGrid();
+  syncSelUI();
+}
+
+async function loadStats(){
+  const r=await fetch("/api/stats?library="+encodeURIComponent(viewer.state.library||""));
+  const {stats}=await r.json();
+  // 冷存储与本地占用分开统计（方案 7.1）；无冷文件时保持原有 5 项布局
+  const cold=stats.cold_files ? [["冷存储",`${stats.cold_files} 个 · ${fmtSize(stats.cold_size)}`]] : [];
+  $("statsRow").innerHTML=[["文件",stats.files],["容量",fmtSize(stats.size)],["图片",stats.photos],
+    ["视频",stats.videos],["标签",stats.tags],...cold].map(([k,v])=>`<span>${k} <b>${v}</b></span>`).join("");
+}
+
+/* 标签面板：按 `/` 拆层渲染为可折叠的树，默认只展开一级。
+   每个节点显示最后一段，点节点仍以完整路径标签做筛选；计数为子树总量。 */
+async function loadTags(){
+  const r=await fetch("/api/tags?library="+encodeURIComponent(viewer.state.library||""));
+  const {tags}=await r.json();
+  const box=$("tagChips"); box.innerHTML="";
+
+  const head=document.createElement("div"); head.className="chips";
+  const mkHead=(label,tag,on)=>{
+    const el=document.createElement("span"); el.className="chip"+(on?" on":"");
+    el.textContent=label;
+    el.onclick=()=>{ viewer.state.tag=tag; viewer.state.page=1; loadTags(); load(); };
+    head.appendChild(el);
+  };
+  mkHead("全部","",viewer.state.tag==="");
+  mkHead("无标签","__untagged__",viewer.state.tag==="__untagged__");
+  box.appendChild(head);
+
+  // 构建树：path -> {label, count, children:Set}
+  const nodes=new Map();
+  const ensure=(full)=>{
+    if(nodes.has(full)) return nodes.get(full);
+    const parts=full.split("/");
+    const node={label:parts[parts.length-1], count:0, children:new Set()};
+    nodes.set(full,node);
+    if(parts.length>1){
+      ensure(parts.slice(0,-1).join("/")).children.add(full);
+    }
+    return node;
+  };
+  tags.forEach(t=>{ ensure(t.tag).count=t.count; });
+  const roots=[...nodes.keys()].filter(f=>!f.includes("/")).sort();
+
+  // 展开状态：默认只展开一级（根节点展开、更深层折叠）；用户点箭头切换，
+  // toggled 记录与默认状态相反的路径。
+  const toggled=viewer.state.tagToggled || (viewer.state.tagToggled=new Set());
+
+  const tree=document.createElement("div"); tree.className="tag-tree";
+  const render=(full,depth)=>{
+    const n=nodes.get(full);
+    const kids=[...n.children].sort();
+    const hasKids=kids.length>0;
+    const dfltOpen = depth===0;
+    const open=hasKids && (toggled.has(full) ? !dfltOpen : dfltOpen);
+    const row=document.createElement("div");
+    row.className="tag-node"; row.style.paddingLeft=`${depth*14}px`;
+    const arrow=document.createElement("span");
+    arrow.className="tag-arrow";
+    arrow.textContent=hasKids?(open?"▾":"▸"):"·";
+    arrow.onclick=(e)=>{ e.stopPropagation(); if(!hasKids) return;
+      if(toggled.has(full)) toggled.delete(full); else toggled.add(full);
+      loadTags(); };
+    const chip=document.createElement("span");
+    chip.className="chip"+(viewer.state.tag===full?" on":"");
+    chip.innerHTML=escapeHtml(n.label)+`<span class="n">${n.count}</span>`;
+    chip.title=full;
+    chip.onclick=()=>{ viewer.state.tag=full; viewer.state.page=1; loadTags(); load(); };
+    row.appendChild(arrow); row.appendChild(chip);
+    tree.appendChild(row);
+    if(open) kids.forEach(k=>render(k,depth+1));
+  };
+  roots.forEach(full=>render(full,0));
+  box.appendChild(tree);
+}
+
+async function loadCollections(){
+  const box=$("collChips"); box.innerHTML="";
+  const sel=$("bulkColl");
+  sel.innerHTML='<option value="">选择收藏夹…</option>';
+  // 收藏夹属于具体库（id 是库内自增），「全部库」聚合时无法唯一定位，禁用收藏操作
+  if((viewer.state.library||"")==="all"){
+    viewer.collections=[];
+    box.innerHTML='<span class="muted" style="font-size:12px">收藏夹按媒体库独立，请先选择一个具体的库</span>';
+    sel.disabled=true;
+    syncSelUI();
+    return;
+  }
+  sel.disabled=false;
+  const r=await fetch("/api/collections?library="+encodeURIComponent(viewer.state.library||""));
+  const d=await r.json();
+  const list=d.collections||[];
+  viewer.collections=list;
+  const mk=(label,cid,on,count)=>{
+    const el=document.createElement("span"); el.className="chip coll"+(on?" on":"");
+    el.innerHTML=label+(count!=null?`<span class="n">${count}</span>`:"");
+    el.onclick=()=>{ viewer.state.collection=cid; viewer.state.page=1; loadCollections(); load(); };
+    box.appendChild(el);
+  };
+  mk("★ 全部收藏","__any__",viewer.state.collection==="__any__",null);
+  mk("未收藏","__none__",viewer.state.collection==="__none__",null);
+  list.forEach(c=>mk("★ "+escapeHtml(c.name),String(c.id),
+    viewer.state.collection===String(c.id),c.count));
+  const prev=sel.value;
+  sel.innerHTML='<option value="">选择收藏夹…</option>'+
+    list.map(c=>`<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("");
+  if(prev && list.some(c=>String(c.id)===prev)) sel.value=prev;
+  syncSelUI();
+}
+
+function tileHtml(item){
+  const key=keyOf(item);
+  const picked=viewer.sel.has(key);
+  let media=previewHtml(item);
+  if((item.kind==="video"||item.kind==="animation") && (item.thumb || item.exists!==false))
+    media += `<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none">
+      <span style="width:38px;height:38px;border-radius:50%;background:rgba(8,10,14,.62);color:#fff;font-size:13px;display:flex;align-items:center;justify-content:center">▶</span></div>`;
+  const tags=(item.tags||[]).slice(0,3)
+    .map(t=>`<span class="tag" title="${escapeHtml(t)}">${escapeHtml(t.split("/").pop())}</span>`).join("");
+  const dur=item.duration ? " · "+fmtDuration(item.duration) : "";
+  const libBadge = (viewer.state.library==="all" && item.library_name)
+    ? `<span class="badge" style="left:auto;right:6px;top:6px;background:rgba(64,104,255,.85)">${escapeHtml(item.library_name)}</span>` : "";
+  const goneBadge = item.remote_deleted
+    ? `<span class="badge" style="top:auto;bottom:8px;left:auto;right:6px;background:rgba(240,180,41,.85);color:#1a1204">云端已删</span>` : "";
+  // 冷归档：原文件已上云，本地只有缩略图与账本（方案 7.1「冷」角标）
+  const cold = item.state==="cold";
+  const coldBadge = cold
+    ? `<span class="badge" style="top:auto;bottom:8px;left:auto;right:6px;background:rgba(99,102,241,.9)">冷</span>` : "";
+  // 正在还原：state=restoring 是 execute_restore 的中间态
+  const restoringBadge = item.state==="restoring"
+    ? `<span class="badge" style="top:auto;bottom:8px;left:auto;right:6px;background:rgba(240,180,41,.9);color:#1a1204">还原中…</span>` : "";
+  const missingBadge = (item.kind!=="text" && item.exists===false && !cold && item.state!=="restoring")
+    ? `<span class="badge" style="top:auto;bottom:8px;background:rgba(120,126,140,.9)">本地缺失</span>` : "";
+  const copiesBadge = item.copies>1
+    ? `<span class="badge" style="top:32px;background:rgba(64,104,255,.85)">另有 ${item.copies-1} 条</span>` : "";
+  const star = (item.collection_ids||[]).length
+    ? `<span class="badge" style="top:auto;bottom:8px;left:6px;background:rgba(240,180,41,.92);color:#1a1204">★</span>` : "";
+  // 转发来源（元数据二期）：卡片上只留一行出处，完整信息在详情里
+  const fwd = item.forward_from
+    ? `<div class="fwd" title="转发自 ${escapeHtml(item.forward_from)}">↗ ${escapeHtml(item.forward_from)}</div>` : "";
+  // 批量模式下用勾选框替代类型角标，避免左上角互相遮挡
+  const corner = viewer.pick
+    ? `<span class="pickbox">${picked?"✓":""}</span>`
+    : `<span class="badge">${KIND_LABEL[item.kind]||item.kind}</span>`;
+  // 视觉判重已隐藏：半透明 + 角标（仅在「显示已隐藏」开启时才会出现在列表里）
+  const hiddenBadge = item.hidden
+    ? `<span class="badge" style="top:auto;bottom:8px;left:6px;background:rgba(160,60,60,.9)">已隐藏</span>` : "";
+  return `<div class="tile${picked?" on":""}${item.hidden?" hidden-item":""}" data-k="${escapeHtml(key)}" style="position:relative">
+    ${corner}${libBadge}${goneBadge}${coldBadge}${restoringBadge}${missingBadge}${copiesBadge}${star}${hiddenBadge}
+    <div class="media" ${mediaAttr(item)}>${media}</div>
+    <div class="meta"><div class="t" title="${escapeHtml(item.name||'')}">${escapeHtml(item.name||'(文本)')}</div>
+      <div style="margin-top:6px;min-height:18px">${tags}</div>
+      <div class="t" style="margin-top:4px">${fmtSize(item.size)}${dur} · ${fmtDate(item.date)}</div>
+      ${fwd}</div></div>`;
+}
+
+function renderGrid(){
+  const grid=$("grid");
+  if(!viewer.items.length){
+    grid.innerHTML=`<div class="empty" style="grid-column:1/-1">没有匹配的文件</div>`;
+    return;
+  }
+  grid.innerHTML=viewer.items.map(tileHtml).join("");
+}
+
+async function load(){
+  const p=new URLSearchParams({page:viewer.state.page,per:viewer.state.per,tag:viewer.state.tag,
+    kind:viewer.state.kind,q:viewer.state.q,library:viewer.state.library||"",
+    since:viewer.state.since||"",until:viewer.state.until||"",sort:viewer.state.sort,
+    collection:viewer.state.collection||"",include_hidden:viewer.state.includeHidden?"1":"0"});
+  const r=await fetch("/api/files?"+p); const data=await r.json();
+  if(!data.ok||!data.items.length){
+    viewer.items=[]; viewer.idx=-1;
+    renderGrid(); $("pager").innerHTML=""; syncSelUI(); return;
+  }
+  viewer.state.page=data.page;
+  viewer.items=data.items;
+  if(viewer.detail){  // 刷新后把弹窗条目重新挂到当前页，方向键仍可用
+    const di=viewer.items.findIndex(x=>keyOf(x)===keyOf(viewer.detail));
+    if(di>=0){ viewer.idx=di; viewer.detail=viewer.items[di]; }
+  }
+  renderGrid();
+  const {page,pages,total}=data;
+  $("pager").innerHTML= total?`<button ${page<=1?"disabled":""} data-page="${page-1}">上一页</button>
+    <span class="info">第 ${page} / ${pages} 页 · 共 ${total} 个文件</span>
+    <button ${page>=pages?"disabled":""} data-page="${page+1}">下一页</button>
+    <button data-page="1">首页</button><button data-page="${pages}">末页</button>`:"";
+  syncSelUI();
+}
+
+function renderModalTags(item){
+  const el=$("mTags"); if(!el) return;
+  const tags=item.tags||[];
+  el.innerHTML = tags.length
+    ? tags.map(t=>`<span class="tag" data-rmtag="${escapeHtml(t)}" title="点击删除该标签">${escapeHtml(t)} ×</span>`).join("")
+    : '<span class="muted">暂无标签</span>';
+}
+
+function renderModalCollections(item){
+  const el=$("mColls"); if(!el) return;
+  const ids=item.collection_ids||[];
+  const byId=new Map((viewer.collections||[]).map(c=>[c.id,c.name]));
+  const cur=ids.map(id=>byId.get(id)).filter(Boolean);
+  el.innerHTML = (cur.length
+      ? cur.map(n=>`<span class="tag">★ ${escapeHtml(n)}</span>`).join("")
+      : '<span class="muted">未收藏</span>')
+    + `<span class="coll-actions">
+         <select id="mCollSelect"><option value="">选择收藏夹…</option>${
+           (viewer.collections||[]).map(c=>
+             `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("")}</select>
+         <button class="ghost" id="mCollJoin" style="padding:4px 10px">加入</button>
+         <button class="ghost" id="mCollQuit" style="padding:4px 10px">移出</button>
+       </span>`;
+  const sel=$("mCollSelect");
+  if(ids.length) sel.value=String(ids[0]);
+  $("mCollJoin").onclick=()=>modalCollect(item,[sel.value],[]);
+  $("mCollQuit").onclick=()=>modalCollect(item,[],[sel.value]);
+}
+
+let relatedSeq=0;
+async function renderRelated(item){
+  const box=$("mRelated"); if(!box) return;
+  const token=++relatedSeq;
+  box.innerHTML="";
+  if(!item.sha256) return;
+  try{
+    const p=new URLSearchParams({library:item.library_id||"",sha256:item.sha256});
+    const d=await (await fetch("/api/related?"+p)).json();
+    if(token!==relatedSeq || viewer.detail!==item || !$("modal").open) return;
+    const rows=d.items||[];
+    if(rows.length<=1) return;  // 只有一条时不必展示
+    box.innerHTML=`<div class="muted" style="font-size:12px;margin-bottom:8px">
+        同一内容的 ${rows.length} 条消息（磁盘只存一份，可逐条查看）</div>
+      <div class="related">${rows.map(r=>`<button class="ghost${r.msg_id===item.msg_id?" on":""}"
+        data-related="${r.msg_id}" data-rlib="${escapeHtml(r.library_id)}">消息 ${r.msg_id} · ${fmtDate(r.date)}${r.exists===false?" · 本地缺失":""}${r.remote_deleted?" · 云端已删":""}</button>`).join("")}</div>`;
+  }catch{}
+}
+
+function openDetail(item){
+  viewer.detail = item;
+  viewer.idx = viewer.items.findIndex(x=>keyOf(x)===keyOf(item));
+  $("mTitle").textContent=item.name||"(无文件名)";
+  const box=$("mMedia");
+  const cold = item.state==="cold";
+  const restoring = item.state==="restoring";
+  const missing = (item.kind!=="text" && item.exists===false && !cold && !restoring);
+  if(restoring){
+    box.innerHTML = (item.thumb ? `<img src="${item.thumb}" alt="">` : phHtml(item))
+      + `<div style="padding:16px;text-align:center">
+          <div style="margin:8px 0"><span class="pill warn">还原中…</span>
+            正在从归档包解出原文件，完成后自动刷新。</div>
+        </div>`;
+  }
+  else if(cold){
+    // 冷文件：缩略图/标签/搜索照常，原文件需从归档包还原（方案 7.1/7.2）
+    const pkg = item.archive_id ? `archive_${item.archive_id}.zip` : "（未知包）";
+    box.innerHTML = (item.thumb ? `<img src="${item.thumb}" alt="">` : phHtml(item))
+      + `<div style="padding:16px;text-align:center">
+          <div style="margin:8px 0"><span class="pill warn">冷文件</span>
+            原文件已归档到网盘（${escapeHtml(pkg)}），本地仅保留缩略图与账本。</div>
+          <button class="primary" id="mRestore" style="margin-top:8px">还原此文件</button>
+        </div>`;
+  }
+  else if(missing){
+    box.innerHTML = item.thumb
+      ? `<img src="${item.thumb}" alt=""><div class="muted" style="padding:12px">本地文件缺失（可能已迁移），当前仅显示缩略图；把文件放回原路径即可恢复。</div>`
+      : phHtml(item) + `<div class="muted" style="padding:12px">本地文件缺失，且没有可用缩略图。</div>`;
+  }
+  else if(item.kind==="video"||item.kind==="animation") box.innerHTML=`<video src="${item.url}" controls autoplay playsinline></video>`;
+  else if(item.kind==="photo"||item.kind==="sticker") box.innerHTML=`<img src="${item.url}" alt="">`;
+  else if(item.kind==="audio"||item.kind==="voice") box.innerHTML=`<audio src="${item.url}" controls style="width:100%;margin:26px"></audio>`;
+  else if(item.kind==="text") box.innerHTML=`<div class="textview">${escapeHtml(item.caption||"（空文本）")}</div>`;
+  else box.innerHTML=`<div class="muted" style="padding:44px">该类型无法直接预览，<a href="${item.url}" target="_blank">下载查看</a></div>`;
+  const canNav = viewer.idx>=0 && viewer.items.length>1;
+  // 元数据二期：分辨率、音轨信息、转发来源（老库没回填时这些字段为 null，整行不出现）
+  const dims = (item.width&&item.height)
+    ? `<dt>分辨率</dt><dd class="mono">${item.width} × ${item.height}</dd>` : "";
+  const audioMeta = (item.performer||item.title)
+    ? `<dt>音轨</dt><dd>${escapeHtml([item.performer,item.title].filter(Boolean).join(" · "))}</dd>` : "";
+  const fwdMeta = item.forward_from
+    ? `<dt>转发自</dt><dd>${escapeHtml(item.forward_from)}${
+        item.forward_date?`<span class="muted"> · ${fmtDate(item.forward_date)}</span>`:""}</dd>` : "";
+  $("mMeta").innerHTML=`<dt>类型</dt><dd>${KIND_LABEL[item.kind]||item.kind}</dd>
+    <dt>所属库</dt><dd>${escapeHtml(item.library_name||'—')}</dd>
+    <dt>大小</dt><dd>${fmtSize(item.size)}</dd>
+    ${dims}
+    ${item.duration?`<dt>时长</dt><dd>${fmtDuration(item.duration)}</dd>`:""}
+    ${audioMeta}${fwdMeta}
+    <dt>时间</dt><dd>${fmtDate(item.date)}</dd>
+    <dt>标签</dt><dd id="mTags"></dd>
+    <dt>收藏夹</dt><dd id="mColls"></dd>
+    <dt>描述</dt><dd>${escapeHtml(item.caption)||"—"}</dd><dt>消息 ID</dt><dd class="mono">${item.msg_id}</dd>
+    ${item.copies>1?`<dt>同一内容</dt><dd>共 ${item.copies} 条消息（下方可逐条查看）</dd>`:""}
+    <dt>相册组</dt><dd class="mono">${item.grouped_id||"—"}</dd><dt>路径</dt><dd class="mono">${escapeHtml(item.path)}</dd>
+    <dt>SHA256</dt><dd class="mono">${escapeHtml(item.sha256).slice(0,32)}…</dd>
+    ${item.url&&!missing?`<dt>原文件</dt><dd><a href="${item.url}" target="_blank">在新标签页打开</a></dd>`:""}
+    ${item.kind!=="text"?`<dt>本地</dt><dd>${cold?`<span class="pill warn">已归档（${escapeHtml(item.archive_id||"") }）</span>`:(missing?'<span class="pill warn">缺失（缩略图仍可见）</span>':'在位')}</dd>`:""}
+    <dt>云端</dt><dd>${item.remote_deleted?'<span class="pill warn">已从收藏删除</span>':'仍在收藏'}</dd>
+    ${canNav?`<dt>切换</dt><dd class="muted">← 上一条 · → 下一条 · PgUp/PgDn 换组</dd>`:""}`;
+  renderModalTags(item);
+  renderModalCollections(item);
+  renderRelated(item);
+  $("mTagInput").value="";
+  const mRestore=$("mRestore");
+  if(mRestore) mRestore.onclick=()=>restoreFiles([item]);
+  $("modal").showModal();
+  renderGroupPanel(item);
+}
+
+/* ---------------- 冷归档还原（方案 7.2） ---------------- */
+async function restoreFiles(items){
+  const ids=items.map(x=>x.msg_id).filter(x=>x);
+  if(!ids.length){ toast("这些条目没有消息 ID，无法定位归档记录"); return; }
+  const coldItems=items.filter(x=>x.state==="cold"||x.state==="restoring");
+  if(!coldItems.length){ toast("所选文件都不是冷文件（已在本地）"); return; }
+  const r=await fetch("/api/restore/start",{method:"POST",
+    body:JSON.stringify({msg_ids:ids})});
+  const d=await r.json();
+  if(d.need_download){
+    toast(`需要先从网盘下载 ${d.need_download.length} 个包放入 restore/：${d.need_download.join("、")}`,8000);
+    return;
+  }
+  if(!d.ok){ toast(d.error||"还原请求失败"); return; }
+  toast(`还原已开始（${coldItems.length} 项）…`);
+  setTimeout(load, 800);  // 刷新一次，让 state=restoring 的条目显示「还原中」
+  pollRestore();
+}
+
+let restorePolling=false;
+async function pollRestore(){
+  if(restorePolling) return;
+  restorePolling=true;
+  try{
+    for(let i=0;i<600;i++){
+      await new Promise(res=>setTimeout(res,1000));
+      const r=await fetch("/api/restore/status"); const d=await r.json();
+      const job=d.job||{};
+      if(job.status==="running"){ toast(job.message||"还原中…"); continue; }
+      if(job.status==="error"){ toast(job.error||"还原失败",8000); break; }
+      if(job.status==="done"){ toast(job.message||"还原完成"); break; }
+      break;  // idle：无任务
+    }
+  } finally { restorePolling=false; load(); }  // 完成后刷新当前页（state 变化）
+}
+
+function stepDetail(delta){
+  if(viewer.idx<0) return;  // 从「关联消息」打开的隐藏条目不在当前网格里
+  const next=viewer.items[viewer.idx+delta];
+  if(next) openDetail(next);
+}
+
+/* ===================== 相册组浏览 / 按组打标 ===================== */
+let groupSeq=0;
+
+async function fetchGroupMembers(item){
+  const p=new URLSearchParams({library:item.library_id||"",page:1,per:200,sort:"asc"});
+  if(item.grouped_id) p.set("grouped_id",item.grouped_id);
+  else p.set("msg_id",item.msg_id);
+  try{
+    const d=await (await fetch("/api/files?"+p)).json();
+    return d.ok?(d.items||[]):[];
+  }catch{ return []; }
+}
+
+async function fetchMembersByRef(ref, libraryId){
+  const p=new URLSearchParams({library:libraryId||"",page:1,per:200,sort:"asc"});
+  if(ref.grouped_id) p.set("grouped_id",ref.grouped_id);
+  else p.set("msg_id",ref.msg_id);
+  try{
+    const d=await (await fetch("/api/files?"+p)).json();
+    return d.ok?(d.items||[]):[];
+  }catch{ return []; }
+}
+
+async function fetchNeighbors(item){
+  // 组导航基于整个媒体库（忽略网格的标签/搜索/日期筛选），
+  // 否则「带标签组 → 相邻空标签组」会被筛选掉，无法到达。
+  const p=new URLSearchParams({library:item.library_id||"",per:viewer.state.per,
+    sort:viewer.state.sort,msg_id:item.msg_id});
+  if(item.grouped_id) p.set("grouped_id",item.grouped_id);
+  try{
+    const d=await (await fetch("/api/group-neighbors?"+p)).json();
+    return d.ok?d:{prev:null,next:null,index:0,total:0};
+  }catch{ return {prev:null,next:null,index:0,total:0}; }
+}
+
+function groupThumb(m){
+  return previewHtml(m);
+}
+
+async function renderGroupPanel(item){
+  const box=$("mGroup"); if(!box) return;
+  const token=++groupSeq;
+  box.innerHTML=`<div class="muted" style="font-size:12px">正在读取相册组…</div>`;
+  const [members,nb]=await Promise.all([fetchGroupMembers(item),fetchNeighbors(item)]);
+  if(token!==groupSeq || viewer.detail!==item || !$("modal").open) return;
+  viewer.group={item,members,nb};
+  const gid=item.grouped_id, curKey=keyOf(item);
+  const bar=`<div class="mgroup-bar">
+      <span>${gid?`相册组 <b class="mono">${escapeHtml(String(gid))}</b>`:"单独文件"}</span>
+      <span class="muted">本组 <b>${members.length||1}</b> 个</span>
+      ${nb.prev?'<button class="ghost" data-gnav="prev">← 上一组</button>':""}
+      ${nb.next?'<button class="ghost" data-gnav="next">下一组 →</button>':""}
+      <span class="muted" style="margin-left:auto">第 ${nb.index||1} / ${nb.total||1} 组</span>
+    </div>`;
+  const strip=members.length>1
+    ? `<div class="gstrip">${members.map((m,i)=>`<div class="gitem${keyOf(m)===curKey?" on":""}"
+        data-gitem="${escapeHtml(keyOf(m))}" title="${escapeHtml(m.name||"")}">
+        ${groupThumb(m)}<span class="gn">${i+1}</span></div>`).join("")}</div>` : "";
+  const actions=`<div class="mgroup-actions">
+      <button class="primary" data-gtag>给本组 ${members.length||1} 个打标</button>
+      ${nb.prev?'<button class="ghost" data-gcopy="prev">沿用上一组标签</button>':""}
+      ${nb.next?'<button class="ghost" data-gcopy="next">沿用下一组标签</button>':""}
+      <span class="muted" style="font-size:12px">「给本组打标」使用下方输入框</span>
+    </div>`;
+  box.innerHTML=bar+strip+actions;
+}
+
+async function gotoGroup(ref){
+  if(!ref) return;
+  const cur=viewer.detail;
+  let it=viewer.items.find(x=>x.msg_id===ref.msg_id &&
+    (!ref.grouped_id || x.grouped_id===ref.grouped_id))
+    || viewer.items.find(x=>x.msg_id===ref.msg_id);
+  if(!it){
+    const p=new URLSearchParams({library:(cur&&cur.library_id)||"",msg_id:ref.msg_id,page:1,per:1});
+    try{
+      const d=await (await fetch("/api/files?"+p)).json();
+      it=(d.items||[])[0];
+    }catch{}
+  }
+  if(it) openDetail(it); else toast("无法定位该组");
+}
+
+function mergeTags(items, tags){
+  items.forEach(it=>{ it.tags=[...new Set([...(it.tags||[]),...tags])]; });
+  const keys=new Set(items.map(keyOf));
+  viewer.items.forEach(it=>{
+    if(keys.has(keyOf(it))) it.tags=[...new Set([...(it.tags||[]),...tags])];
+  });
+}
+
+async function groupAddTags(){
+  const g=viewer.group; if(!g) return;
+  const tags=parseTags($("mTagInput").value);
+  if(!tags.length){ toast("请先在下方的标签输入框输入标签"); $("mTagInput").focus(); return; }
+  // 成员列表可能尚未加载完/已过期；整组打标前再取一次，避免只命中当前文件
+  let members=g.members||[];
+  if(members.length<=1 && g.item && g.item.grouped_id){
+    members=await fetchGroupMembers(g.item);
+    g.members=members;
+  }
+  if(!members.length){ toast("本组成员读取失败，请重试"); return; }
+  const d=await postTags(members,tags,[]);
+  if(!d.ok){ toast(d.error||"打标失败"); return; }
+  mergeTags(members,tags);
+  $("mTagInput").value="";
+  renderModalTags(viewer.detail);
+  toast(`已给本组 ${d.updated} 项内容添加标签：${tags.join("、")}`);
+  loadTags(); load();
+}
+
+async function copyGroupTags(ref){
+  const g=viewer.group; if(!g||!ref) return;
+  const src=await fetchMembersByRef(ref,(viewer.detail||{}).library_id);
+  const tags=[...new Set(src.flatMap(m=>m.tags||[]))];
+  if(!tags.length){ toast("相邻组没有标签"); return; }
+  const d=await postTags(g.members,tags,[]);
+  if(!d.ok){ toast(d.error||"打标失败"); return; }
+  mergeTags(g.members,tags);
+  renderModalTags(viewer.detail);
+  toast(`已沿用相邻组的标签：${tags.join("、")}`);
+  loadTags(); load();
+}
+
+/* ===================== 打标 ===================== */
+async function bulkAddTags(){
+  const tags=parseTags($("bulkTag").value);
+  if(!tags.length){ toast("请先输入标签"); return; }
+  const items=[...viewer.sel.values()];
+  if(!items.length){ toast("请先勾选要打标的文件"); return; }
+  const d=await postTags(items,tags,[]);
+  if(!d.ok){ toast(d.error||"打标失败"); return; }
+  items.forEach(it=>{ it.tags=[...new Set([...(it.tags||[]),...tags])]; });
+  $("bulkTag").value="";
+  toast(`已给 ${d.updated} 项内容添加标签：${tags.join("、")}`);
+  loadTags(); load();
+}
+
+async function modalAddTags(){
+  const item=viewer.detail;
+  if(!item){ toast("找不到当前文件"); return; }
+  const tags=parseTags($("mTagInput").value);
+  if(!tags.length){ toast("请先输入标签"); return; }
+  const d=await postTags([item],tags,[]);
+  if(!d.ok){ toast(d.error||"打标失败"); return; }
+  item.tags=[...new Set([...(item.tags||[]),...tags])];
+  $("mTagInput").value="";
+  renderModalTags(item);
+  const n=((viewer.group&&viewer.group.members)||[]).length;
+  toast(n>1 ? `已给当前文件添加标签；整组请点上方「给本组 ${n} 个打标」` : "已添加标签");
+  loadTags(); load();
+}
+
+async function modalRemoveTag(tag){
+  const item=viewer.detail;
+  if(!item) return;
+  const d=await postTags([item],[],[tag]);
+  if(!d.ok){ toast(d.error||"删除标签失败"); return; }
+  item.tags=(item.tags||[]).filter(x=>x!==tag);
+  renderModalTags(item);
+  toast(`已删除标签：${tag}`);
+  loadTags(); load();
+}
+
+async function postCollections(items, add, remove){
+  const targets=items.map(it=>({library_id:it.library_id, sha256:it.sha256}));
+  const r=await fetch("/api/collections/update",{method:"POST",
+    body:JSON.stringify({targets, add, remove})});
+  return r.json();
+}
+
+async function modalCollect(item, add, remove){
+  const cid=Number(add[0]||remove[0]||0);
+  if(!cid){ toast("请先选择收藏夹"); return; }
+  const name=((viewer.collections||[]).find(c=>c.id===cid)||{}).name||"";
+  const d=await postCollections([item], add.length?[cid]:[], remove.length?[cid]:[]);
+  if(!d.ok){ toast(d.error||"收藏操作失败"); return; }
+  const ids=new Set(item.collection_ids||[]);
+  if(add.length) ids.add(cid); else ids.delete(cid);
+  item.collection_ids=[...ids];
+  renderModalCollections(item);
+  toast(add.length?`已加入收藏夹「${name}」`:`已移出收藏夹「${name}」`);
+  loadCollections(); load();
+}
+
+/* ===================== 收藏夹：批量加入/移出 ===================== */
+async function bulkCollect(add){
+  const cid=Number($("bulkColl").value||0);
+  if(!cid){ toast("请先选择收藏夹"); return; }
+  const items=[...viewer.sel.values()];
+  if(!items.length){ toast("请先勾选要收藏的文件"); return; }
+  const name=((viewer.collections||[]).find(c=>c.id===cid)||{}).name||"";
+  const d=await postCollections(items, add?[cid]:[], add?[]:[cid]);
+  if(!d.ok){ toast(d.error||"收藏操作失败"); return; }
+  items.forEach(it=>{
+    const ids=new Set(it.collection_ids||[]);
+    if(add) ids.add(cid); else ids.delete(cid);
+    it.collection_ids=[...ids];
+  });
+  toast(add?`已把 ${d.updated} 项加入收藏夹「${name}」`
+            :`已把 ${d.updated} 项移出收藏夹「${name}」`);
+  loadCollections(); load();
+}
+
+/* ===================== 补标建议（预览后应用） ===================== */
+let sugItems=[], sugDismissed=0;
+
+async function refreshSuggestions(){
+  sugItems=[];
+  $("sugCount").textContent="";
+  $("sugList").innerHTML=`<div class="muted" style="font-size:12.5px">正在扫描续组…</div>`;
+  $("sugApply").disabled=true;
+  $("sugApply").textContent="应用选中";
+  try{
+    const lib=viewer.state.library||"";
+    const d=await (await fetch("/api/tag-suggestions?library="+encodeURIComponent(lib))).json();
+    sugItems=(d.suggestions||[]).map(s=>({...s,checked:true}));
+    sugDismissed=d.dismissed||0;
+  }catch{ sugItems=[]; sugDismissed=0; }
+  renderSuggestions();
+}
+
+async function openSuggestions(){
+  $("sugModal").showModal();
+  await refreshSuggestions();
+}
+
+function sugThumb(it){
+  return previewHtml(it);
+}
+
+function renderSuggestions(){
+  const box=$("sugList");
+  $("sugRestore").style.display = sugDismissed>0 ? "" : "none";
+  $("sugRestore").textContent = `恢复已忽略（${sugDismissed}）`;
+  if(!sugItems.length){
+    box.innerHTML=`<div class="muted" style="font-size:12.5px">没有发现可补标的续组。</div>`;
+    $("sugCount").textContent="";
+    $("sugApply").disabled=true;
+    $("sugApply").textContent="应用选中";
+    return;
+  }
+  $("sugCount").textContent=`共 ${sugItems.length} 组候选`;
+  box.innerHTML=sugItems.map((s,i)=>{
+    const tags=(s.tags||[]).map(t=>`<span class="tag">${escapeHtml(t)}</span>`).join("");
+    const thumbs=(s.to.items||[]).slice(0,12).map(it=>
+      `<div class="sthumb" title="${escapeHtml(it.name||"")}">${sugThumb(it)}</div>`).join("");
+    return `<div class="sug">
+      <input type="checkbox" data-sug="${i}" ${s.checked?"checked":""}>
+      <div class="sug-main">
+        <div class="sug-title">
+          <span class="muted">来源</span><span class="sug-tags">${tags}</span>
+          <span class="muted">组 ${escapeHtml(s.from.grouped_id||"单条")} · ${s.from.count} 个</span>
+          <span class="muted">→ 目标</span>
+          <span class="muted">组 ${escapeHtml(s.to.grouped_id||"单条")} · ${s.to.count} 个（已下载 ${s.to.downloaded!=null?s.to.downloaded:(s.to.items||[]).length}，待补 ${(s.to.items||[]).length}）</span>
+        </div>
+        <div class="sug-thumbs">${thumbs}</div>
+      </div>
+      <div class="sug-actions">
+        <button class="ghost" data-sugview="${i}">查看对比</button>
+        <button class="ghost" data-sugdrop="${i}">弃用</button>
+      </div>
+    </div>`;
+  }).join("");
+  updateSugApply();
+}
+
+function updateSugApply(){
+  const n=sugItems.filter(s=>s.checked).length;
+  $("sugApply").disabled=!n;
+  $("sugApply").textContent=n?`应用选中（${n}）`:"应用选中";
+}
+
+/* 两组资源对比 */
+function cmpThumb(it){
+  return previewHtml(it);
+}
+
+function cmpColumn(side,s){
+  const g=side==="from"?s.from:s.to;
+  const items=side==="from"?(g.items||[]):(g.preview_items||g.items||[]);
+  const untagIds=new Set((s.to.items||[]).map(it=>it.msg_id));
+  const tags=(s.tags||[]).map(t=>`<span class="tag">${escapeHtml(t)}</span>`).join("");
+  const downloaded=g.downloaded!=null?g.downloaded:items.length;
+  const grid=items.length?items.map(it=>{
+    const untag=side==="to"&&untagIds.has(it.msg_id);
+    return `<div class="cmp-item${untag?" untag":""}">
+      <div class="cmp-thumb">${cmpThumb(it)}</div>
+      ${untag?'<span class="cmp-badge">待补</span>':""}
+      <div class="cmp-name" title="${escapeHtml(it.name||"")}">${escapeHtml(it.name||"")}</div>
+    </div>`;
+  }).join(""):`<div class="muted" style="font-size:12px">没有已下载文件</div>`;
+  return `<div class="cmp-head"><b>${side==="from"?"来源组（已有标签）":"目标组（待补标）"}</b>
+      ${tags}
+      <span class="muted">组 ${escapeHtml(g.grouped_id||"单条")} · 共 ${g.count} 个 · 已下载 ${downloaded}</span>
+    </div>
+    <div class="cmp-grid">${grid}</div>`;
+}
+
+function openCompare(i){
+  const s=sugItems[i];
+  if(!s) return;
+  $("cmpSub").textContent=`${s.library_name||""} · ${(s.tags||[]).join("、")}`;
+  $("cmpLeft").innerHTML=cmpColumn("from",s);
+  $("cmpRight").innerHTML=cmpColumn("to",s);
+  $("cmpModal").showModal();
+}
+
+async function dismissSuggestion(i){
+  const s=sugItems[i];
+  if(!s) return;
+  const r=await fetch("/api/tag-suggestions/dismiss",{method:"POST",
+    body:JSON.stringify({ids:[s.id]})});
+  const d=await r.json();
+  if(!d.ok){ toast(d.error||"弃用失败"); return; }
+  sugItems.splice(i,1);
+  sugDismissed+=1;
+  renderSuggestions();
+  toast("已弃用，不再提示这组");
+}
+
+$("sugList").addEventListener("click",e=>{
+  const view=e.target.closest("[data-sugview]");
+  if(view){ openCompare(Number(view.dataset.sugview)); return; }
+  const drop=e.target.closest("[data-sugdrop]");
+  if(drop) dismissSuggestion(Number(drop.dataset.sugdrop));
+});
+$("sugRestore").onclick=async()=>{
+  const lib=viewer.state.library||"";
+  const r=await fetch("/api/tag-suggestions/restore",{method:"POST",
+    body:JSON.stringify({library:lib})});
+  const d=await r.json();
+  if(!d.ok){ toast(d.error||"恢复失败"); return; }
+  toast(`已恢复 ${d.restored||0} 条忽略`);
+  await refreshSuggestions();
+};
+$("cmpClose").onclick=()=>$("cmpModal").close();
+$("cmpModal").addEventListener("click",e=>{ if(e.target===$("cmpModal")) $("cmpModal").close(); });
+
+$("btnSuggest").onclick=openSuggestions;
+$("sugClose").onclick=()=>$("sugModal").close();
+$("sugModal").addEventListener("click",e=>{ if(e.target===$("sugModal")) $("sugModal").close(); });
+$("sugList").addEventListener("change",e=>{
+  const cb=e.target.closest("[data-sug]");
+  if(!cb) return;
+  const i=Number(cb.dataset.sug);
+  if(sugItems[i]) sugItems[i].checked=cb.checked;
+  updateSugApply();
+});
+$("sugSelectAll").onclick=()=>{
+  const all=sugItems.every(s=>s.checked);
+  sugItems.forEach(s=>{ s.checked=!all; });
+  renderSuggestions();
+};
+$("sugApply").onclick=async()=>{
+  const chosen=sugItems.filter(s=>s.checked);
+  if(!chosen.length) return;
+  $("sugApply").disabled=true;
+  let groups=0, files=0;
+  for(const s of chosen){
+    if(!(s.to.items||[]).length) continue;
+    const d=await postTags(s.to.items,s.tags||[],[]);
+    if(d.ok){ groups++; files+=(d.updated||0); }
+  }
+  toast(`已补标 ${groups} 组，共 ${files} 项内容`);
+  $("sugModal").close();
+  loadTags(); load();
+};
+
+/* ===================== 标签历史 / 版本恢复 ===================== */
+let pendingRestore=null;
+
+function versionOpText(v){
+  const wrap=(prefix,tags)=>prefix+tags.map(t=>`<span class="tag">${escapeHtml(t)}</span>`).join("");
+  const parts=[];
+  if((v.added||[]).length) parts.push(wrap("添加 ",v.added));
+  if((v.removed||[]).length) parts.push(wrap("删除 ",v.removed));
+  if(!parts.length) parts.push(v.action==="restore"?"恢复标签":"打标");
+  return parts.join(" · ");
+}
+
+async function loadHistory(){
+  const lib=viewer.state.library||"";
+  const r=await fetch("/api/tag-versions?library="+encodeURIComponent(lib)+"&limit=50");
+  const d=await r.json();
+  const rows=$("histRows");
+  if(!d.ok){ rows.innerHTML=`<tr><td colspan="4" class="empty">读取失败</td></tr>`; return; }
+  $("histLib").textContent = lib==="all"?"全部库":($("libSelect").selectedOptions[0]||{}).textContent||"";
+  const vs=d.versions||[];
+  if(!vs.length){ rows.innerHTML=`<tr><td colspan="4" class="empty">还没有打标记录</td></tr>`; return; }
+  rows.innerHTML=vs.map(v=>{
+    const libTag=(lib==="all"&&v.library_name)
+      ? `<div class="muted" style="font-size:11px">${escapeHtml(v.library_name)}</div>`:"";
+    const at=(v.created_at||"").replace("T"," ");
+    return `<tr><td class="muted">${escapeHtml(at)}${libTag}</td>
+      <td>${versionOpText(v)}${v.action==="restore"?' <span class="pill warn">恢复</span>':""}</td>
+      <td class="muted">${v.affected||0} 项</td>
+      <td><button class="ghost" style="padding:5px 10px" data-restore="${v.id}"
+        data-lib="${escapeHtml(v.library_id)}" data-libname="${escapeHtml(v.library_name||"")}"
+        data-at="${escapeHtml(at)}">恢复</button></td></tr>`;
+  }).join("");
+}
+
+async function openHistory(){
+  pendingRestore=null;
+  $("histConfirm").style.display="none";
+  $("histRows").innerHTML=`<tr><td colspan="4" class="empty">加载中…</td></tr>`;
+  $("histModal").showModal();
+  await loadHistory();
+}
+
+async function doRestore(){
+  if(!pendingRestore) return;
+  const r=await fetch("/api/tag-restore",{method:"POST",body:JSON.stringify({
+    library_id:pendingRestore.library_id, version:pendingRestore.version})});
+  const d=await r.json();
+  if(!d.ok){ toast(d.error||"恢复失败"); return; }
+  toast(`已恢复该版本的标签（回滚 ${d.restored||0} 项）`);
+  pendingRestore=null;
+  $("histConfirm").style.display="none";
+  loadTags(); load(); loadHistory();
+}
+
+/* ===================== 标签管理（整体删除某个标签） ===================== */
+async function renderTagManager(){
+  const lib=viewer.state.library||"";
+  const r=await fetch("/api/tags?library="+encodeURIComponent(lib));
+  const {tags}=await r.json();
+  $("tagLib").textContent = lib==="all"?"全部库":($("libSelect").selectedOptions[0]||{}).textContent||"";
+  const rows=$("tagRows");
+  if(!tags.length){ rows.innerHTML=`<tr><td colspan="3" class="empty">暂无标签</td></tr>`; return; }
+  rows.innerHTML="";
+  tags.forEach(t=>{
+    const depth=t.tag.split("/").length;
+    const leaf=t.tag.split("/").pop();
+    const label=escapeHtml(t.tag);
+    const tr=document.createElement("tr");
+    tr.innerHTML=`<td style="padding-left:${(depth-1)*14+12}px">
+        <span class="tag" title="${label}">${depth>1?`<span class="muted">↳</span> `:""}${escapeHtml(leaf)}</span>
+        ${depth>1?`<span class="muted" style="font-size:11px;margin-left:6px">${escapeHtml(t.tag)}</span>`:""}
+      </td>
+      <td class="muted">${t.count}</td>
+      <td><button class="ghost" style="padding:5px 8px;margin-right:4px">设置上级</button>
+        <button class="danger" style="padding:5px 8px">删除</button></td>`;
+    const [btnRep,btnDel]=tr.querySelectorAll("button");
+    btnRep.onclick=()=>reparentTag(t.tag);
+    btnDel.onclick=()=>deleteTag(t.tag,t.count);
+    rows.appendChild(tr);
+  });
+}
+
+/* 设置上级：把标签整棵子树挂到用户输入的父路径下。
+   先 confirm=false 预演影响面，再 confirm=true 执行。 */
+async function reparentTag(tag){
+  const parent=prompt(`把标签「${tag}」及其所有子标签挂到哪个上级下？\n输入父级路径（如 旅行，可多级用 / 分隔）：`,"");
+  if(parent==null) return;
+  const p=parent.trim();
+  if(!p){ toast("上级标签不能为空"); return; }
+  const lib=viewer.state.library||"";
+  const pre=await fetch("/api/tags/reparent",{method:"POST",
+    body:JSON.stringify({library:lib, tag, parent:p, confirm:false})}).then(r=>r.json());
+  if(!pre.ok){ toast(pre.error||"预演失败"); return; }
+  if(!pre.affected){ toast("没有内容带这个标签，无需迁移"); return; }
+  if(!confirm(`将把「${tag}」及其子标签整体挂到「${p}」下：\n影响 ${pre.affected} 项内容 / 来自 ${pre.groups} 个分组。\n执行可在标签历史里回滚。确认继续？`)) return;
+  const d=await fetch("/api/tags/reparent",{method:"POST",
+    body:JSON.stringify({library:lib, tag, parent:p, confirm:true})}).then(r=>r.json());
+  if(!d.ok){ toast(d.error||"迁移失败"); return; }
+  toast(`已把「${tag}」挂到「${p}」下，影响 ${d.affected} 项`);
+  loadTags(); load(); renderTagManager();
+}
+
+async function openTagManager(){
+  $("tagRows").innerHTML=`<tr><td colspan="3" class="empty">加载中…</td></tr>`;
+  $("tagModal").showModal();
+  await renderTagManager();
+}
+
+async function deleteTag(tag,count){
+  if(!confirm(`删除标签「${tag}」？\n共 ${count} 项内容会移除该标签。\n其余子标签会去掉前缀升为根级（如 ${tag}/子级 → 子级）。\n只删除标签，不会删除任何媒体文件。`)) return;
+  const r=await fetch("/api/tags/delete",{method:"POST",body:JSON.stringify({
+    library:viewer.state.library||"", tag})});
+  const d=await r.json();
+  if(!d.ok){ toast(d.error||"删除失败"); return; }
+  const extra=d.children?`，${d.children} 个子标签已升为根级`:"";
+  toast(`已删除标签「${tag}」，${d.removed} 项内容已移除该标签${extra}`);
+  if(viewer.state.tag===tag){ viewer.state.tag=""; viewer.state.page=1; }
+  loadTags(); load(); renderTagManager();
+}
+
+/* ===================== 收藏夹管理 ===================== */
+async function renderCollManager(){
+  const lib=viewer.state.library||"";
+  const d=await (await fetch("/api/collections?library="+encodeURIComponent(lib))).json();
+  $("collLib").textContent = lib==="all"?"全部库（请先选择具体库）":($("libSelect").selectedOptions[0]||{}).textContent||"";
+  const list=d.collections||[];
+  const rows=$("collRows");
+  if(!list.length){ rows.innerHTML=`<tr><td colspan="3" class="empty">暂无收藏夹</td></tr>`; return; }
+  rows.innerHTML="";
+  list.forEach(c=>{
+    const tr=document.createElement("tr");
+    tr.innerHTML=`<td><span class="tag">★ ${escapeHtml(c.name)}</span>
+        ${lib==="all"?`<span class="muted" style="font-size:11.5px"> · ${escapeHtml(c.library_name||"")}</span>`:""}</td>
+      <td class="muted">${c.count}</td>
+      <td><button class="danger" style="padding:5px 10px">删除</button></td>`;
+    tr.querySelector("button").onclick=()=>deleteCollection(c.id,c.name,c.count);
+    rows.appendChild(tr);
+  });
+}
+
+async function openCollManager(){
+  $("collRows").innerHTML=`<tr><td colspan="3" class="empty">加载中…</td></tr>`;
+  $("collModal").showModal();
+  await renderCollManager();
+}
+
+async function createCollection(){
+  if((viewer.state.library||"")==="all"){ toast("请先选择一个具体的媒体库"); return; }
+  const name=$("newCollName").value.trim();
+  if(!name){ toast("请填写收藏夹名称"); return; }
+  const r=await fetch("/api/collections/create",{method:"POST",body:JSON.stringify({
+    library:viewer.state.library||"", name})});
+  const d=await r.json();
+  if(!d.ok){ toast(d.error||"创建失败"); return; }
+  $("newCollName").value="";
+  toast(`已创建收藏夹「${d.collection.name}」`);
+  renderCollManager(); loadCollections();
+}
+
+async function deleteCollection(id,name,count){
+  if(!confirm(`删除收藏夹「${name}」？\n共 ${count} 项内容会移出该收藏夹。\n只删除收藏关系，不会删除任何媒体文件。`)) return;
+  const r=await fetch("/api/collections/delete",{method:"POST",body:JSON.stringify({
+    library:viewer.state.library||"", id})});
+  const d=await r.json();
+  if(!d.ok){ toast(d.error||"删除失败"); return; }
+  toast(`已删除收藏夹「${name}」`);
+  if(viewer.state.collection===String(id)){ viewer.state.collection=""; viewer.state.page=1; }
+  renderCollManager(); loadCollections(); load();
+}
+
+/* ===================== 事件绑定 ===================== */
+$("grid").addEventListener("click",e=>{
+  const t=e.target.closest(".tile"); if(!t) return;
+  if(viewer.pick){ toggleSel(t.dataset.k); return; }
+  const item=viewer.items.find(x=>keyOf(x)===t.dataset.k);
+  if(item) openDetail(item);
+});
+$("pager").addEventListener("click",e=>{
+  const b=e.target.closest("[data-page]"); if(!b||b.disabled)return;
+  viewer.state.page=parseInt(b.dataset.page); load();
+  window.scrollTo({top:0,behavior:"smooth"});
+});
+let qt=null;
+$("q").addEventListener("input",e=>{
+  clearTimeout(qt); qt=setTimeout(()=>{viewer.state.q=e.target.value.trim();viewer.state.page=1;load();},320);
+});
+$("vKind").addEventListener("change",e=>{viewer.state.kind=e.target.value;viewer.state.page=1;load();});
+$("vSince").addEventListener("change",e=>{viewer.state.since=e.target.value;viewer.state.page=1;load();});
+$("vUntil").addEventListener("change",e=>{viewer.state.until=e.target.value;viewer.state.page=1;load();});
+$("vSort").addEventListener("change",e=>{viewer.state.sort=e.target.value;viewer.state.page=1;load();});
+$("per").addEventListener("change",e=>{viewer.state.per=parseInt(e.target.value);viewer.state.page=1;load();});
+$("showHidden").addEventListener("change",e=>{viewer.state.includeHidden=e.target.checked;viewer.state.page=1;load();});
+$("btnReset").onclick=()=>{
+  Object.assign(viewer.state,{page:1,tag:"",kind:"",q:"",since:"",until:"",sort:"desc",collection:""});
+  $("q").value=""; $("vKind").value=""; $("vSince").value=""; $("vUntil").value=""; $("vSort").value="desc";
+  loadTags(); loadCollections(); load();
+};
+$("btnPick").onclick=()=>{ viewer.pick=!viewer.pick; renderGrid(); syncSelUI(); };
+$("btnClearSel").onclick=()=>{ viewer.sel.clear(); renderGrid(); syncSelUI(); };
+$("btnRestore").onclick=()=>restoreFiles([...viewer.sel.values()]);
+$("btnHistory").onclick=openHistory;
+$("btnManageTags").onclick=openTagManager;
+$("btnManageColl").onclick=openCollManager;
+$("btnCreateColl").onclick=createCollection;
+$("newCollName").addEventListener("keydown",e=>{
+  if(e.key==="Enter"){ e.preventDefault(); createCollection(); }
+});
+$("collClose").onclick=()=>$("collModal").close();
+$("collModal").addEventListener("click",e=>{ if(e.target===$("collModal")) $("collModal").close(); });
+$("btnBulkCollect").onclick=()=>bulkCollect(true);
+$("btnBulkUncollect").onclick=()=>bulkCollect(false);
+$("tagClose").onclick=()=>$("tagModal").close();
+$("tagModal").addEventListener("click",e=>{ if(e.target===$("tagModal")) $("tagModal").close(); });
+$("histClose").onclick=()=>$("histModal").close();
+$("histModal").addEventListener("click",e=>{ if(e.target===$("histModal")) $("histModal").close(); });
+$("histRows").addEventListener("click",e=>{
+  const b=e.target.closest("[data-restore]"); if(!b) return;
+  pendingRestore={version:parseInt(b.dataset.restore), library_id:b.dataset.lib};
+  $("histConfirmText").innerHTML=`确定撤销 <b>${escapeHtml(b.dataset.at)}</b>`+
+    (b.dataset.libname?`（${escapeHtml(b.dataset.libname)}）`:"")+
+    ` 这次操作及之后的所有打标吗？标签会回到那次操作之前的状态。`;
+  $("histConfirm").style.display="";
+});
+$("histCancel").onclick=()=>{ pendingRestore=null; $("histConfirm").style.display="none"; };
+$("histDo").onclick=doRestore;
+$("btnBulkAdd").onclick=bulkAddTags;
+$("bulkTag").addEventListener("keydown",e=>{
+  if(e.key==="Enter"){ e.preventDefault(); bulkAddTags(); }
+});
+$("mTagAdd").onclick=modalAddTags;
+$("mTagInput").addEventListener("keydown",e=>{
+  if(e.key==="Enter"){ e.preventDefault(); modalAddTags(); }
+});
+$("mGroup").addEventListener("click",e=>{
+  const nav=e.target.closest("[data-gnav]");
+  if(nav){
+    const nb=viewer.group&&viewer.group.nb;
+    if(nb) gotoGroup(nav.dataset.gnav==="prev"?nb.prev:nb.next);
+    return;
+  }
+  const gi=e.target.closest("[data-gitem]");
+  if(gi){
+    const m=((viewer.group&&viewer.group.members)||[]).find(x=>keyOf(x)===gi.dataset.gitem);
+    if(m) openDetail(m);
+    return;
+  }
+  if(e.target.closest("[data-gtag]")) groupAddTags();
+  else {
+    const cp=e.target.closest("[data-gcopy]");
+    if(cp){
+      const nb=viewer.group&&viewer.group.nb;
+      if(nb) copyGroupTags(cp.dataset.gcopy==="prev"?nb.prev:nb.next);
+    }
+  }
+});
+$("mMeta").addEventListener("click",e=>{
+  const rm=e.target.closest("[data-rmtag]");
+  if(rm) modalRemoveTag(rm.dataset.rmtag);
+});
+$("mRelated").addEventListener("click",async e=>{
+  const b=e.target.closest("[data-related]"); if(!b) return;
+  const p=new URLSearchParams({library:b.dataset.rlib||"",msg_id:b.dataset.related,page:1,per:1});
+  try{
+    const d=await (await fetch("/api/files?"+p)).json();
+    const it=(d.items||[])[0];
+    if(it) openDetail(it); else toast("无法定位该消息");
+  }catch{ toast("读取失败"); }
+});
+$("mClose").onclick=()=>$("modal").close();
+$("modal").addEventListener("close",()=>{
+  relatedSeq++; groupSeq++; viewer.detail=null; viewer.group=null;
+  $("mGroup").innerHTML=""; $("mRelated").innerHTML="";
+  const v=$("mMedia").querySelector("video,audio"); if(v)v.pause(); $("mMedia").innerHTML="";
+});
+$("modal").addEventListener("click",e=>{ if(e.target===$("modal")) $("modal").close(); });
+document.addEventListener("keydown",e=>{
+  if(!$("modal").open) return;
+  if(e.target.tagName==="INPUT"||e.target.tagName==="TEXTAREA") return;  // 输入标签时不抢方向键
+  if(e.key==="ArrowLeft"){ e.preventDefault(); stepDetail(-1); }
+  else if(e.key==="ArrowRight"){ e.preventDefault(); stepDetail(1); }
+  else if(e.key==="PageUp"){ e.preventDefault(); gotoGroup(viewer.group&&viewer.group.nb&&viewer.group.nb.prev); }
+  else if(e.key==="PageDown"){ e.preventDefault(); gotoGroup(viewer.group&&viewer.group.nb&&viewer.group.nb.next); }
+});
+
+/* 先填充媒体库下拉（默认选中活跃库；含「全部库」聚合选项），再加载数据 */
+async function initViewer(){
+  const {active}=await fillLibrarySelect($("libSelect"),{includeAll:true,
+    onChange: id=>{ viewer.state.library=id; viewer.state.page=1; viewer.state.collection=""; loadStats(); loadTags(); loadCollections(); load(); }});
+  if(!viewer.state.library) viewer.state.library=active;
+  loadStats(); loadTags(); loadCollections(); syncSelUI(); load();
+}
+initViewer();
+/* 库管理（媒体端独占）：新建 / 设为当前 / 删除 */
+$("btnNewLib").onclick=()=>{ $("newLibName").value=""; $("newLibPath").value=""; $("libModal").showModal(); };
+$("libModalClose").onclick=()=>$("libModal").close();
+$("libModal").addEventListener("click",e=>{ if(e.target===$("libModal")) $("libModal").close(); });
+$("btnCreateLib").onclick=async ()=>{
+  const name=$("newLibName").value.trim(), path=$("newLibPath").value.trim();
+  if(!name){ toast("请填写库名称"); return; }
+  if(!path){ toast("请填写目录路径"); return; }
+  try{
+    const lib=await createLibrary(name,path);
+    await activateLibrary(lib.id);
+    $("libModal").close();
+    await initViewer();
+    toast(`已创建并切换到「${lib.name}」`);
+  }catch(e){ toast(e.message); }
+};
+$("btnActivateLib").onclick=async ()=>{
+  const id=$("libSelect").value;
+  if(!id || id==="all"){ toast("请先选择一个具体的库"); return; }
+  try{
+    await activateLibrary(id);
+    await initViewer();
+    toast("已切换为当前库");
+  }catch(e){ toast(e.message); }
+};
+$("btnDeleteLib").onclick=async ()=>{
+  const id=$("libSelect").value;
+  if(!id || id==="all"){ toast("请先选择一个具体的库"); return; }
+  const lib=(($("libSelect")._libs)||[]).find(l=>l.id===id);
+  if(!confirm(`确定删除媒体库「${lib?lib.name:id}」？\n只从列表移除登记，不会删除磁盘上的文件与索引。`)) return;
+  try{
+    await deleteLibrary(id);
+    await initViewer();
+    toast("已从列表移除该库");
+  }catch(e){ toast(e.message); }
+};
+/* 侧边栏实时状态轮询（浏览页不渲染下载表格，只更新侧栏） */
+startPolling(renderSidebarLive);
+
+/* ===================== 导入文件夹 ===================== */
+let impPolling = null;
+function currentLibName(){
+  const id = viewer.state.library;
+  if(!id || id==="all") return "全部库（聚合）";
+  const lib = (($("libSelect")._libs)||[]).find(l=>l.id===id);
+  return lib ? lib.name : id;
+}
+/* 点侧边栏“导入中”也可随时打开弹窗看进度/结果 */
+$("sideLive").addEventListener("click", ()=>{
+  const im = window.__lastImport;
+  if(window.__importRunning || (im && im.status && im.status!=="idle")) openImportModal(true);
+});
+/* 打开导入弹窗。viewOnly=true 时保留/恢复后台任务进度与结果，不清空。 */
+function openImportModal(viewOnly){
+  if(!viewOnly && (!viewer.state.library || viewer.state.library==="all")){
+    toast("请先选择一个具体的库再导入"); return;
+  }
+  $("impLib").textContent = "目标库：" + currentLibName();
+  if(!viewOnly){
+    $("impDir").value=""; $("impTags").value=""; $("impAction").value="delete";
+    $("impProgress").style.display="none"; $("impProgress").textContent="";
+    $("impResult").innerHTML="";
+    $("impStart").disabled=false;
+  }
+  $("importModal").showModal();
+  // 已有后台任务在跑：直接接管轮询并显示当前进度/结果
+  if(window.__importRunning){ startImportPolling(); }
+}
+function renderImportResult(res){
+  const box = $("impResult");
+  if(!res){ box.innerHTML=""; return; }
+  const cnt = res.counts || {};
+  const skipped = res.skipped || [], failed = res.failed || [],
+        srcFailed = res.source_failed || [], groups = res.groups || [];
+  let html = `<div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px">
+    <div style="font-size:13px;line-height:1.9">
+      扫描到 <b>${res.scanned||0}</b> 个文件 ·
+      已导入 <b>${res.imported||0}</b> 个（图片 ${cnt.photo||0} / 视频 ${cnt.video||0}） ·
+      跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
+  if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;
+  html += `</div>`;
+  (res.warnings||[]).forEach(w=>{ html += `<div class="muted" style="font-size:12px;margin-top:6px;color:#e5c368">⚠ ${escapeHtml(w)}</div>`; });
+  if(groups.length){
+    html += `<div class="muted" style="font-size:12px;margin-top:10px">按目录分组：</div>
+      <div style="font-size:12.5px;line-height:1.8;max-height:180px;overflow:auto">`;
+    groups.forEach(g=>{
+      html += `<div>${escapeHtml(g.dir)} — ${g.count} 个 · 标签 ${escapeHtml((g.tags||[]).join(", "))}</div>`;
+    });
+    html += `</div>`;
+  }
+  const listBlock = (title, arr, fmt, showBox)=>{
+    if(!arr || !arr.length) return "";
+    if(showBox){
+      return `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">${title}（${arr.length}）</summary>
+        <div style="font-size:12px;line-height:1.7;max-height:160px;overflow:auto;padding-left:8px">
+        ${arr.map(fmt).join("")}</div></details>`;
+    }
+    return "";
+  };
+  html += listBlock("跳过清单", skipped,
+    s=>`<div>${escapeHtml(s.path)} — ${escapeHtml(s.reason||"")}</div>`, true);
+  html += listBlock("失败清单", failed,
+    s=>`<div>${escapeHtml(s.path)} — ${escapeHtml(s.error||"")}</div>`, true);
+  html += listBlock("源文件处置失败", srcFailed,
+    s=>`<div>${escapeHtml(s.path)} — ${escapeHtml(s.error||"")}</div>`, true);
+  html += `</div>`;
+  box.innerHTML = html;
+}
+/* 合并多个目录的导入结果为一份总结（用于队列全部完成后统一展示） */
+function mergeImportSummaries(list){
+  if(!list || !list.length) return null;
+  if(list.length === 1) return list[0];
+  const merged = {library: list[0].library, scanned: 0, imported: 0,
+    counts: {photo:0, video:0}, skipped: [], failed: [], source_failed: [],
+    groups: [], warnings: [], dirs: list.length};
+  list.forEach(r=>{
+    merged.scanned += r.scanned||0;
+    merged.imported += r.imported||0;
+    merged.counts.photo += (r.counts&&r.counts.photo)||0;
+    merged.counts.video += (r.counts&&r.counts.video)||0;
+    (r.skipped||[]).forEach(x=>merged.skipped.push(x));
+    (r.failed||[]).forEach(x=>merged.failed.push(x));
+    (r.source_failed||[]).forEach(x=>merged.source_failed.push(x));
+    (r.groups||[]).forEach(g=>merged.groups.push(g));
+    (r.warnings||[]).forEach(w=>merged.warnings.push(w));
+  });
+  return merged;
+}
+/* 导入完成：页面顶部常驻总结横幅（关闭弹窗后依然可见，可手动关闭） */
+function renderImportBanner(res, errorText){
+  const box = $("impBanner");
+  if(!box) return;
+  if(errorText){
+    box.className = "imp-banner err";
+    box.style.display = "block";
+    box.innerHTML = `<button class="imp-close" title="关闭">✕</button>
+      <div><b>导入失败：</b>${escapeHtml(errorText)}</div>`;
+    box.querySelector(".imp-close").onclick = ()=>{ box.style.display="none"; };
+    return;
+  }
+  if(!res){ box.style.display="none"; return; }
+  const cnt = res.counts || {};
+  const skipped = res.skipped || [], failed = res.failed || [],
+        srcFailed = res.source_failed || [], groups = res.groups || [];
+  let html = `<button class="imp-close" title="关闭">✕</button>
+    <div><b>✓ 导入完成</b>${res.dirs ? `（${res.dirs} 个目录）` : ""}
+    · 库：${escapeHtml(res.library || "")}
+    · 扫描 <b>${res.scanned||0}</b> · 已导入 <b>${res.imported||0}</b>
+    （图片 ${cnt.photo||0} / 视频 ${cnt.video||0}）
+    · 跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
+  if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;
+  html += `</div>`;
+  (res.warnings||[]).forEach(w=>{ html += `<div class="muted" style="margin-top:4px;color:#e5c368">⚠ ${escapeHtml(w)}</div>`; });
+  if(groups.length){
+    html += `<details><summary>按目录分组（${groups.length} 组）</summary>
+      <div style="max-height:160px;overflow:auto;padding-left:8px">`;
+    groups.forEach(g=>{
+      html += `<div>${escapeHtml(g.dir)} — ${g.count} 个 · 标签 ${escapeHtml((g.tags||[]).join(", "))}</div>`;
+    });
+    html += `</div></details>`;
+  }
+  const listBlock = (title, arr, fmt)=>{
+    if(!arr || !arr.length) return "";
+    return `<details><summary>${title}（${arr.length}）</summary>
+      <div style="max-height:140px;overflow:auto;padding-left:8px">
+      ${arr.map(fmt).join("")}</div></details>`;
+  };
+  html += listBlock("跳过清单", skipped,
+    s=>`<div>${escapeHtml(s.path)} — ${escapeHtml(s.reason||"")}</div>`);
+  html += listBlock("失败清单", failed,
+    s=>`<div>${escapeHtml(s.path)} — ${escapeHtml(s.error||"")}</div>`);
+  html += listBlock("源文件处置失败", srcFailed,
+    s=>`<div>${escapeHtml(s.path)} — ${escapeHtml(s.error||"")}</div>`);
+  box.className = "imp-banner";
+  box.style.display = "block";
+  box.innerHTML = html;
+  box.querySelector(".imp-close").onclick = ()=>{ box.style.display="none"; };
+}
+async function pollImport(){
+  try{
+    const r = await fetch("/api/import/status");
+    const d = await r.json();
+    const im = d.import || {};
+    window.__lastImport = im;
+    const box = $("impProgress");
+    const queued = im.queued || 0;
+    // 服务端累计的本批次结果，前端直接用它做聚合，无需抢时窗口
+    const results = im.results || [];
+    // 队列未清空时，即使当前任务刚 done 也视为“仍在进行”，继续轮询等下一个开跑
+    const active = (im.status==="running") || (queued > 0 && im.status!=="error");
+    if(active){
+      if(box){
+        box.style.display="block";
+        if(im.status==="running"){
+          const p = im.progress||{};
+          box.textContent = im.message || "导入中…";
+          if(p.total){ box.textContent += `（${p.done||0}/${p.total}）`; }
+        } else {
+          box.textContent = "正在切换到下一个目录…";
+        }
+        if(results.length) box.textContent += ` ｜ 已完成 ${results.length} 个目录`;
+        if(queued>0) box.textContent += ` ｜ 队列剩余 ${queued}`;
+      }
+      return;
+    }
+    // 全部结束（成功或失败）
+    clearInterval(impPolling); impPolling=null;
+    const st = $("impStart"); if(st) st.disabled=false;
+    if(im.status==="error"){
+      if(box){ box.style.display="block"; box.textContent = "导入失败：" + (im.error||"未知错误"); }
+      renderImportBanner(null, im.error || "未知错误");
+      toast("导入失败");
+      return;
+    }
+    if(im.status==="done" || im.summary){
+      if(box) box.style.display="none";
+      const merged = mergeImportSummaries(results.length ? results : (im.summary?[im.summary]:[]));
+      renderImportResult(merged);
+      renderImportBanner(merged);
+      toast(results.length>1 ? `全部导入完成（${results.length} 个目录）` : (im.message || "导入完成"));
+      // 刷新浏览页（弹窗关着也照常刷新）
+      loadStats(); loadTags(); load();
+    }
+  }catch(e){ /* 忽略轮询抖动 */ }
+}
+/* 开启/接管导入轮询；后台任务在跑时页面刷新后也能自动续上 */
+function startImportPolling(){
+  if(impPolling) clearInterval(impPolling);
+  impPolling = setInterval(pollImport, 800);
+  pollImport();
+}
+/* 页面加载：若已有后台导入任务，自动打开弹窗展示进度；若刚好已结束则展示总结横幅 */
+(async function resumeImportIfRunning(){
+  try{
+    const r = await fetch("/api/import/status");
+    const d = await r.json();
+    const im = d.import || {};
+    window.__lastImport = im;
+    if(im.status==="running" || (im.queued||0) > 0){
+      openImportModal(true);
+    } else if(im.status==="done" && (im.summary || (im.results||[]).length)){
+      renderImportBanner(mergeImportSummaries((im.results||[]).length ? im.results : [im.summary]));
+    } else if(im.status==="error"){
+      renderImportBanner(null, im.error || "未知错误");
+    }
+  }catch(e){ /* 忽略 */ }
+})();
+$("btnImport").onclick=()=>openImportModal(false);
+$("impClose").onclick=()=>$("importModal").close();
+$("importModal").addEventListener("click",e=>{ if(e.target===$("importModal")) $("importModal").close(); });
+$("impBrowse").onclick=async ()=>{
+  $("impBrowse").disabled=true;
+  try{
+    const r = await fetch("/api/pick-folder",{method:"POST"});
+    const d = await r.json();
+    if(d.ok && d.path){ $("impDir").value = d.path; }
+    else toast("未选择目录，可手动粘贴绝对路径");
+  }catch(e){ toast("打开目录选择框失败，请手动填写路径"); }
+  finally{ $("impBrowse").disabled=false; }
+};
+$("impStart").onclick=async ()=>{
+  const dir = $("impDir").value.trim();
+  if(!dir){ toast("请填写或选择要导入的目录"); return; }
+  const action = $("impAction").value;
+  if(action==="delete" && !confirm("「删除」会把源文件移动进库，源目录中的原始文件将不再保留且不可恢复。\n确定继续？")) return;
+  const tags = $("impTags").value.split(/[,，\s]+/).map(t=>t.trim()).filter(Boolean);
+  $("impStart").disabled=true;
+  $("impProgress").style.display="block"; $("impProgress").textContent="正在提交…";
+  $("impResult").innerHTML="";
+  try{
+    const r = await fetch("/api/import",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:viewer.state.library, root:dir,
+        manual_tags:tags, source_action:action})});
+    const d = await r.json();
+    if(!d.ok){ $("impStart").disabled=false; $("impProgress").style.display="none";
+      toast(d.error||"启动导入失败"); return; }
+    const banner=$("impBanner"); if(banner) banner.style.display="none";
+    // 提交成功后可继续配置下一个目录：清空目录/标签，按钮恢复可用
+    $("impDir").value=""; $("impTags").value="";
+    $("impStart").disabled=false;
+    $("impProgress").textContent = d.queued
+      ? `已加入队列（前面还有 ${d.position} 个任务），可继续配置下一个目录`
+      : "已开始导入，可继续配置下一个目录排队";
+    startImportPolling();
+  }catch(e){ $("impStart").disabled=false; toast("请求失败："+e.message); }
+};
+
+/* ===================== 视觉判重（媒体端） =====================
+ * 方案见 docs/plans/视觉判重方案.md。分组页人工勾选，默认推荐保留项，
+ * 其余勾「隐藏」；动作只影响展示/移入回收站，可逆，不阻断下载、不删 A 库。 */
+const vstate = { groups: [], scanId: null, poll: null, busy: false };
+
+function visualLibParam(){
+  const id = viewer.state.library;
+  return (id && id !== "all") ? String(id) : "";
+}
+function vMetaLine(it){
+  const bits = [];
+  if(it.width && it.height) bits.push(`${it.width}×${it.height}`);
+  if(it.bitrate) bits.push(`${Math.round(it.bitrate/1000)}kbps`);
+  bits.push(fmtSize(it.size));
+  if(it.duration) bits.push(fmtDuration(it.duration));
+  bits.push(fmtDate(it.date));
+  bits.push(it.state==="cold" ? "冷归档" : (it.exists_any ? "本地存在" : "本地缺失"));
+  return bits.map(escapeHtml).join(" · ");
+}
+function vCardHtml(it, keep, gidx){
+  const isKeep = it.sha256===keep;
+  const done = it.decision;
+  const thumb = it.thumb ? `<img loading="lazy" src="${it.thumb}" alt="">` : `<div class="ph">${escapeHtml(KIND_LABEL[it.kind]||it.kind)}</div>`;
+  const tags = (it.tags||[]).slice(0,4).map(t=>`<span class="tag">${escapeHtml(t.split("/").pop())}</span>`).join("");
+  const decBadge = done==="trashed" ? `<span class="pill err">已清理</span>`
+    : done==="hidden" ? `<span class="pill warn">已隐藏</span>` : "";
+  return `<div class="vcard${isKeep?" keep":""}${done?" done":""}" data-g="${gidx}" data-sha="${escapeHtml(it.sha256)}">
+    <div class="vthumb">${thumb}<div class="vbadges">${isKeep?'<span class="pill ok">推荐保留</span>':""}${decBadge}</div></div>
+    <div class="vmeta"><div class="t" title="${escapeHtml(it.name||'')}">${escapeHtml(it.name||'(无文件名)')}</div>
+      <div class="muted" style="font-size:11.5px;margin-top:4px">${vMetaLine(it)}</div>
+      <div style="margin-top:5px;min-height:16px">${tags}</div>
+      <div class="muted" style="font-size:11px;margin-top:4px">硬链接路径 ${it.copies_paths} 条</div>
+      <div class="vctl">
+        <label class="chk-inline"><input type="radio" name="keep-${gidx}" value="${escapeHtml(it.sha256)}" ${isKeep?"checked":""}> 保留</label>
+        <label class="chk-inline"><input type="checkbox" name="hide-${gidx}" value="${escapeHtml(it.sha256)}"> 隐藏</label>
+      </div>
+    </div></div>`;
+}
+function renderVisualGroups(){
+  const box = $("visualList");
+  if(!vstate.groups.length){
+    box.innerHTML = `<div class="empty">没有疑似重复分组。若尚未扫描，点上方「开始扫描」。</div>`;
+    return;
+  }
+  box.innerHTML = vstate.groups.map((g,gidx)=>{
+    const cards = g.items.map(it=>vCardHtml(it, g.keep, gidx)).join("");
+    return `<div class="vgroup">
+      <div class="vgroup-head">第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")}</div>
+      <div class="vcards">${cards}</div></div>`;
+  }).join("");
+}
+async function loadVisualGroups(){
+  const p = new URLSearchParams({include_done: $("visualIncludeDone").checked?"1":"0"});
+  const lp = visualLibParam(); if(lp) p.set("library", lp);
+  try{
+    const d = await (await fetch("/api/visual/groups?"+p)).json();
+    vstate.groups = d.groups||[];
+    vstate.scanId = d.scan_id||null;
+    renderVisualGroups();
+    const job = d.job||{};
+    $("visualSub").textContent = vstate.scanId ? `批次 ${vstate.scanId}` : "";
+    if(job.status==="running") $("visualStatus").textContent = job.message||"扫描中…";
+    else if(job.summary && job.summary.unavailable) $("visualStatus").textContent = "未检测到 ffmpeg，视觉判重不可用";
+    else if(job.summary) $("visualStatus").textContent = `上次扫描：${job.summary.groups||0} 组`;
+    else $("visualStatus").textContent = "";
+    // 角标：待处置组数（未处置的组）
+    const pending = (d.groups||[]).filter(g=>!(g.items||[]).every(it=>it.decision)).length;
+    const badge = $("visualBadge");
+    if(badge){ badge.style.display = pending?"inline-block":"none"; badge.textContent = pending||""; }
+  }catch(e){ /* 忽略 */ }
+}
+function stopVisualPoll(){ if(vstate.poll){ clearInterval(vstate.poll); vstate.poll=null; } }
+async function pollVisualStatus(){
+  try{
+    const d = await (await fetch("/api/visual/status")).json();
+    const job = d.visual||{};
+    if(job.status==="running"){
+      const pr = job.progress||{};
+      $("visualStatus").textContent = `${job.message||"扫描中…"}${pr.total?`（${pr.done||0}/${pr.total}）`:""}`;
+      $("visualScan").disabled = true;
+      return;
+    }
+    $("visualScan").disabled = false;
+    stopVisualPoll();
+    if(job.status==="error"){ toast("扫描失败："+(job.error||"未知")); }
+    await loadVisualGroups();
+    if(job.status==="done"){ toast(job.message||"扫描完成"); loadStats(); loadTags(); load(); }
+  }catch(e){ stopVisualPoll(); $("visualScan").disabled=false; }
+}
+async function startVisualScan(){
+  const lp = visualLibParam();
+  if(!lp){ toast("请先在顶部选择一个具体的库（视觉判重按库扫描）"); return; }
+  $("visualScan").disabled = true;
+  $("visualStatus").textContent = "正在启动扫描…";
+  try{
+    const r = await fetch("/api/visual/scan",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:lp})});
+    const d = await r.json();
+    if(!d.ok){ $("visualScan").disabled=false; toast(d.error||"启动失败"); return; }
+    stopVisualPoll(); vstate.poll = setInterval(pollVisualStatus, 900); pollVisualStatus();
+  }catch(e){ $("visualScan").disabled=false; toast("请求失败："+e.message); }
+}
+function collectVisualDecisions(){
+  const out = [];
+  vstate.groups.forEach((g,gidx)=>{
+    const keepEl = document.querySelector(`input[name="keep-${gidx}"]:checked`);
+    const keep = keepEl ? keepEl.value : g.keep;
+    const hide = [...document.querySelectorAll(`input[name="hide-${gidx}"]:checked`)]
+      .map(el=>el.value).filter(sha=>sha!==keep);
+    out.push({keep, hide});
+  });
+  return out;
+}
+async function applyVisual(){
+  const groups = collectVisualDecisions();
+  const totalHide = groups.reduce((n,g)=>n+g.hide.length,0);
+  if(!totalHide){ toast("没有勾选要隐藏的内容"); return; }
+  try{
+    const r = await fetch("/api/visual/apply",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:visualLibParam(), groups})});
+    const d = await r.json();
+    if(!d.ok){ toast(d.error||"应用失败"); return; }
+    toast(`已隐藏 ${d.updated||0} 个内容`);
+    await loadVisualGroups(); loadStats(); loadTags(); load();
+  }catch(e){ toast("请求失败："+e.message); }
+}
+async function restoreVisual(){
+  const shas = [...new Set(vstate.groups.flatMap(g=>g.items
+    .filter(it=>it.decision).map(it=>it.sha256)))];
+  if(!shas.length){ toast("没有已处置的内容可恢复"); return; }
+  try{
+    const r = await fetch("/api/visual/restore",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:visualLibParam(), shas})});
+    const d = await r.json();
+    if(!d.ok){ toast(d.error||"恢复失败"); return; }
+    toast(`已恢复 ${d.restored||0} 个内容展示（文件夹需自行从回收站取回）`);
+    await loadVisualGroups(); loadStats(); loadTags(); load();
+  }catch(e){ toast("请求失败："+e.message); }
+}
+function openVisualTrashConfirm(){
+  const groups = collectVisualDecisions().filter(g=>g.hide.length);
+  const totalHide = groups.reduce((n,g)=>n+g.hide.length,0);
+  if(!totalHide){ toast("请先在分组里勾选要清理（隐藏）的内容"); return; }
+  // 预估：可清理项 = 成员里 state=local 且存在；按 sha 聚合 path 数
+  let paths = 0, freed = 0;
+  vstate.groups.forEach((g,gidx)=>{
+    g.items.forEach(it=>{
+      const hideEl = document.querySelector(`input[name="hide-${gidx}"][value="${it.sha256}"]`);
+      if(!hideEl || !hideEl.checked) return;
+      if(it.state==="local" && it.exists_any){ paths += it.copies_paths||1; freed += (+it.size||0); }
+    });
+  });
+  $("visualConfirmText").innerHTML =
+    `将把 <b>${totalHide}</b> 个内容（共 <b>${paths}</b> 条硬链接路径）移入<b>回收站</b>，` +
+    `预计释放 <b>${fmtSize(freed)}</b>。<br>cold/缺失的内容本地无文件，只做隐藏处理。` +
+    `<br>A 库下载记录保留，清理后不会重新下载；可从回收站还原。`;
+  $("visualConfirmChk").checked = false;
+  $("visualConfirmDo").disabled = true;
+  $("visualConfirm").style.display = "block";
+  $("visualConfirm")._groups = groups;
+}
+async function doVisualTrash(){
+  const groups = $("visualConfirm")._groups || [];
+  try{
+    const r = await fetch("/api/visual/trash",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:visualLibParam(), groups})});
+    const d = await r.json();
+    if(!d.ok){ toast(d.error||"清理失败"); return; }
+    $("visualConfirm").style.display = "none";
+    const fail = (d.failed||[]).length;
+    toast(`已移入回收站 ${d.moved||0} 个路径，释放 ${fmtSize(d.freed||0)}${fail?`，${fail} 条失败`:""}`);
+    await loadVisualGroups(); loadStats(); loadTags(); load();
+  }catch(e){ toast("请求失败："+e.message); }
+}
+$("btnVisual").onclick=async ()=>{
+  if(!viewer.state.library || viewer.state.library==="all"){
+    toast("请先在顶部选择一个具体的库（视觉判重按库扫描）"); return;
+  }
+  $("visualConfirm").style.display="none";
+  $("visualModal").showModal();
+  await loadVisualGroups();
+  pollVisualStatus();
+};
+$("visualClose").onclick=()=>{ stopVisualPoll(); $("visualModal").close(); };
+$("visualModal").addEventListener("click",e=>{ if(e.target===$("visualModal")){ stopVisualPoll(); $("visualModal").close(); } });
+$("visualScan").onclick=startVisualScan;
+$("visualIncludeDone").addEventListener("change",loadVisualGroups);
+$("visualApply").onclick=applyVisual;
+$("visualRestore").onclick=restoreVisual;
+$("visualTrash").onclick=openVisualTrashConfirm;
+$("visualConfirmChk").addEventListener("change",e=>{ $("visualConfirmDo").disabled=!e.target.checked; });
+$("visualConfirmCancel").onclick=()=>{ $("visualConfirm").style.display="none"; };
+$("visualConfirmDo").onclick=doVisualTrash;

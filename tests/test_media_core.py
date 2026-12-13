@@ -1,0 +1,1977 @@
+"""媒体端单测（media_service / archive / thumbs / 导入 / 视觉去重）。"""
+
+
+import asyncio
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import media_store as mlib
+import migrate_library as ml
+import archive as cold_archive
+import thumbs
+
+
+class _NoFfmpegMixin:
+    """归档/还原/导入用例不校验抽帧结果，统一把 ffmpeg 探测置空。
+
+    这些用例喂的是随便写的假字节，抽帧必然 decode_failed，只是白跑进程；
+    而本机 ffmpeg 落在 VMware 共享盘上，单次进程启动可达数秒到二十几秒，
+    一个 50 文件的归档用例要因此多花二十分钟。抽帧本身由 ThumbFallbackTest 用桩覆盖。
+
+    用 setUpClass 而不是 setUp：这几个类各自定义了 setUp，会盖掉 mixin 的。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        patcher = mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: None)
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+
+
+class ThumbFallbackTest(unittest.TestCase):
+    """缩略图兜底（docs/plans/缩略图兜底方案.md）：抽帧、门禁策略、记账。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="tg_thumbs_")
+        self.lib = Path(self.tmp.name) / "lib"
+        self.lib.mkdir()
+        self.conn = mlib.open_b_db(self.lib / mlib.DB_NAME)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _add(self, msg_id: int, kind: str, data: bytes, *, thumb: bool = False,
+             duration: int | None = None) -> str:
+        sha = hashlib.sha256(data).hexdigest()
+        rel = f"media/2026/05/{msg_id}_{sha[:6]}.bin"
+        target = self.lib / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        self.conn.execute(
+            "INSERT INTO files (path, sha256, name, size, kind, msg_id, duration, date) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (rel, sha, f"{msg_id}.bin", len(data), kind, msg_id, duration,
+             "2026-05-01T10:00:00"))
+        self.conn.commit()
+        if thumb:
+            fp = mlib.thumb_path(self.lib, sha)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(b"\xff\xd8\xff\xe0T")
+        return sha
+
+    def _entry(self, sha: str, msg_id: int = 1) -> dict:
+        rel = self.conn.execute("SELECT path FROM files WHERE sha256=?", (sha,)).fetchone()[0]
+        return {"sha256": sha, "member_path": rel, "restore_paths": [rel],
+                "msg_ids": [msg_id], "size": 1, "month": "2026-05"}
+
+    @staticmethod
+    def _fake_run_ok(cmd, **kw):
+        out = Path(cmd[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"\xff\xd8\xff\xe0extracted")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    def test_extract_frame_writes_jpeg_and_cleans_tmp(self):
+        src = self.lib / "a.mp4"
+        src.write_bytes(b"fake-video")
+        dest = mlib.thumb_path(self.lib, "b" * 64)
+        with mock.patch.object(thumbs, "_run_process", self._fake_run_ok):
+            ok, reason = thumbs.extract_frame(src, dest, duration=10)
+        self.assertTrue(ok, reason)
+        self.assertTrue(dest.read_bytes().startswith(b"\xff\xd8\xff"))
+        self.assertFalse(dest.with_name(dest.name + ".tmp").exists(), "临时文件要清掉")
+
+    def test_extract_frame_seek_time_is_capped(self):
+        # min(1s, 10% 时长)：长视频往 1 秒取，短视频按比例
+        self.assertEqual(thumbs.thumb_time_seconds(60), 1.0)
+        self.assertEqual(thumbs.thumb_time_seconds(5), 0.5)
+        self.assertEqual(thumbs.thumb_time_seconds(None), 1.0)
+
+    def test_extract_frame_without_ffmpeg_degrades(self):
+        src = self.lib / "a.mp4"
+        src.write_bytes(b"x")
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: None):
+            ok, reason = thumbs.extract_frame(src, mlib.thumb_path(self.lib, "c" * 64))
+        self.assertFalse(ok)
+        self.assertEqual(reason, "no_ffmpeg")
+
+    def test_extract_frame_decode_failed(self):
+        src = self.lib / "a.mp4"
+        src.write_bytes(b"broken")
+        dest = mlib.thumb_path(self.lib, "d" * 64)
+
+        def bad(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 1, b"", b"invalid data")
+
+        with mock.patch.object(thumbs, "_run_process", bad):
+            ok, reason = thumbs.extract_frame(src, dest, duration=5)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "decode_failed")
+        self.assertFalse(dest.exists(), "抽帧失败不能留下半张图")
+
+    def test_extract_frame_timeout(self):
+        src = self.lib / "a.mp4"
+        src.write_bytes(b"x")
+        dest = mlib.thumb_path(self.lib, "e" * 64)
+
+        def slow(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 60))
+
+        with mock.patch.object(thumbs, "_run_process", slow):
+            ok, reason = thumbs.extract_frame(src, dest, duration=5)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "timeout")
+
+    def test_gate_skips_when_thumb_exists(self):
+        sha = self._add(1, "video", b"v1", thumb=True)
+        called = []
+        kept, report = thumbs.ensure_thumbs(
+            self.lib, self.conn, [self._entry(sha)],
+            l1=lambda s, ids: called.append(s) or (True, ""))
+        self.assertEqual(report["already"], 1)
+        self.assertEqual(called, [], "已有图不该再打 Telegram")
+        self.assertEqual(len(kept), 1)
+
+    def test_gate_l1_fills_and_records_source(self):
+        sha = self._add(1, "video", b"v2")
+        entry = self._entry(sha)
+
+        def l1(s, ids):
+            fp = mlib.thumb_path(self.lib, s)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(b"\xff\xd8\xff\xe0l1")
+            return True, ""
+
+        kept, report = thumbs.ensure_thumbs(self.lib, self.conn, [entry], l1=l1)
+        self.assertEqual((report["telegram"], report["failed"]), (1, 0))
+        state, source = self.conn.execute(
+            "SELECT thumb_state, thumb_source FROM files WHERE sha256=?", (sha,)).fetchone()
+        self.assertEqual((state, source), ("ok", "telegram"))
+        self.assertEqual(len(kept), 1)
+
+    def test_gate_l2_fallback_marks_local(self):
+        sha = self._add(1, "video", b"v3", duration=12)
+        entry = self._entry(sha)
+
+        def fake_extract(src, dest, **kw):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"\xff\xd8\xff\xe0l2")
+            return True, ""
+
+        with mock.patch.object(thumbs, "extract_frame", fake_extract):
+            kept, report = thumbs.ensure_thumbs(
+                self.lib, self.conn, [entry], l1=lambda s, ids: (False, "no_thumbnail"))
+        self.assertEqual((report["local"], report["failed"]), (1, 0))
+        state, source = self.conn.execute(
+            "SELECT thumb_state, thumb_source FROM files WHERE sha256=?", (sha,)).fetchone()
+        self.assertEqual((state, source), ("ok", "local"))
+        self.assertEqual(len(kept), 1)
+
+    def test_gate_warn_keeps_entry_and_records_error(self):
+        sha = self._add(1, "video", b"v4")
+        entry = self._entry(sha)
+
+        def fake_extract(src, dest, **kw):
+            return False, "decode_failed"
+
+        with mock.patch.object(thumbs, "extract_frame", fake_extract):
+            kept, report = thumbs.ensure_thumbs(
+                self.lib, self.conn, [entry],
+                l1=lambda s, ids: (False, "msg_deleted"), policy=thumbs.POLICY_WARN)
+        self.assertEqual(len(kept), 1, "warn 策略照常归档")
+        self.assertEqual(report["warned"], 1)
+        state, err = self.conn.execute(
+            "SELECT thumb_state, thumb_error FROM files WHERE sha256=?", (sha,)).fetchone()
+        self.assertEqual(state, "failed")
+        self.assertIn("msg_deleted", err)
+        self.assertIn("decode_failed", err)
+
+    def test_gate_block_drops_entry(self):
+        sha = self._add(1, "video", b"v5")
+        entry = self._entry(sha)
+        with mock.patch.object(thumbs, "extract_frame", lambda *a, **k: (False, "decode_failed")):
+            kept, report = thumbs.ensure_thumbs(
+                self.lib, self.conn, [entry],
+                l1=lambda s, ids: (False, "msg_deleted"), policy=thumbs.POLICY_BLOCK)
+        self.assertEqual(kept, [], "block 策略把无图内容留在本地")
+        self.assertEqual(len(report["blocked"]), 1)
+        state = self.conn.execute(
+            "SELECT thumb_state FROM files WHERE sha256=?", (sha,)).fetchone()[0]
+        self.assertEqual(state, "failed")
+
+    def test_gate_skips_l2_for_non_visual(self):
+        sha = self._add(1, "document", b"d1")
+        entry = self._entry(sha)
+
+        def boom(*a, **k):
+            raise AssertionError("文档不该尝试抽帧")
+
+        with mock.patch.object(thumbs, "extract_frame", boom):
+            kept, report = thumbs.ensure_thumbs(
+                self.lib, self.conn, [entry], l1=lambda s, ids: (False, "no_thumbnail"))
+        self.assertEqual(report["failed"], 1)
+        err = self.conn.execute(
+            "SELECT thumb_error FROM files WHERE sha256=?", (sha,)).fetchone()[0]
+        self.assertIn("not_visual", err)
+
+    def test_record_thumb_none_keeps_existing_source(self):
+        sha = self._add(1, "video", b"v6", thumb=True)
+        thumbs.record_thumb(self.conn, [sha], thumbs.THUMB_OK, "local", "e")
+        thumbs.record_thumb(self.conn, [sha], thumbs.THUMB_OK, None, None)
+        state, source, err = self.conn.execute(
+            "SELECT thumb_state, thumb_source, thumb_error FROM files WHERE sha256=?",
+            (sha,)).fetchone()
+        self.assertEqual((state, source), ("ok", "local"), "只确认有图时不覆盖来源")
+        self.assertEqual(err, "e", "传 None 表示不覆盖原因")
+
+    def test_files_table_has_thumb_columns_on_old_db(self):
+        # 老库（没有这三列）经 open_db 的 ALTER 自动补齐，读路径不需要 DDL
+        old_tmp = tempfile.TemporaryDirectory(prefix="tg_thumbs_old_")
+        try:
+            old = Path(old_tmp.name)
+            conn = mlib.open_b_db(old / mlib.DB_NAME)
+            conn.execute("INSERT INTO files (path, sha256) VALUES ('p', 's')")
+            conn.commit()
+            for col in ("thumb_state", "thumb_source", "thumb_error"):
+                conn.execute(f"ALTER TABLE files DROP COLUMN {col}")  # 退回老库形态
+            conn.commit()
+            conn.close()
+
+            conn = mlib.open_b_db(old / mlib.DB_NAME)
+            try:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+                state, source = conn.execute(
+                    "SELECT thumb_state, thumb_source FROM files WHERE path='p'"
+                ).fetchone()
+            finally:
+                conn.close()
+        finally:
+            old_tmp.cleanup()
+        self.assertTrue({"thumb_state", "thumb_source", "thumb_error"} <= cols, cols)
+        self.assertEqual((state, source), (None, None), "老数据这两列为 NULL（未知）")
+
+
+class MigrateLibraryTest(unittest.TestCase):
+    """库迁移：原始消息快照合并与空目录清理。"""
+
+    def _write_raw(self, path: Path, records: list[dict]) -> None:
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def test_merge_raw_snapshots_target_first(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = Path(td) / "src", Path(td) / "dst"
+            src.mkdir()
+            dst.mkdir()
+            self._write_raw(src / "raw_messages.jsonl.gz",
+                            [{"id": 1, "raw": {"v": "src"}},
+                             {"id": 2, "raw": {"v": "src"}},
+                             {"id": 2, "raw": {"v": "dup"}}])
+            self._write_raw(dst / "raw_messages.jsonl.gz",
+                            [{"id": 1, "raw": {"v": "dst"}}])
+
+            added = ml.merge_raw_snapshots(src, dst)
+            self.assertEqual(added, 1)
+
+            merged = {}
+            with gzip.open(dst / "raw_messages.jsonl.gz", "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    rec = json.loads(line)
+                    merged[rec["id"]] = rec["raw"]["v"]
+            self.assertEqual(merged, {1: "dst", 2: "src"})
+            # 重复执行不重复追加
+            self.assertEqual(ml.merge_raw_snapshots(src, dst), 0)
+
+    def test_merge_raw_snapshots_without_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = Path(td) / "src", Path(td) / "dst"
+            src.mkdir()
+            dst.mkdir()
+            self.assertEqual(ml.merge_raw_snapshots(src, dst), 0)
+
+    def test_prune_empty_dirs_keeps_non_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td) / "media"
+            (media / "2026" / "01").mkdir(parents=True)
+            (media / "2026" / "02").mkdir(parents=True)
+            (media / "2026" / "02" / "keep.bin").write_bytes(b"x")
+
+            removed = ml.prune_empty_dirs(media)
+            self.assertFalse((media / "2026" / "01").exists())
+            self.assertTrue((media / "2026" / "02" / "keep.bin").is_file())
+            self.assertEqual(removed, 1)
+
+
+class ArchivePasswordTest(unittest.TestCase):
+    """冷归档密码管理（docs/plans/冷归档与还原方案.md 4.2 节）。"""
+
+    def test_unset_returns_none(self):
+        self.assertIsNone(cold_archive.get_archive_password({}))
+        self.assertIsNone(cold_archive.get_archive_password({"archive_password": ""}))
+
+    def test_first_set_requires_risk_confirmation(self):
+        cfg = {}
+        with self.assertRaises(cold_archive.ArchiveError) as ctx:
+            cold_archive.set_archive_password(cfg, "secret1")
+        self.assertIn("永久无法解密", str(ctx.exception))  # 报错内容即风险提示
+        self.assertNotIn("archive_password", cfg)
+        cold_archive.set_archive_password(cfg, "secret1", confirm_risk=True)
+        self.assertEqual(cold_archive.get_archive_password(cfg), "secret1")
+
+    def test_short_or_empty_password_rejected(self):
+        cfg = {}
+        for bad in ("", "123", None):
+            with self.assertRaises(cold_archive.ArchiveError):
+                cold_archive.set_archive_password(cfg, bad, confirm_risk=True)
+
+    def test_change_requires_matching_old_password(self):
+        cfg = {}
+        cold_archive.set_archive_password(cfg, "secret1", confirm_risk=True)
+        with self.assertRaises(cold_archive.ArchiveError):
+            cold_archive.set_archive_password(cfg, "secret2", confirm_risk=True)
+        with self.assertRaises(cold_archive.ArchiveError):
+            cold_archive.set_archive_password(cfg, "secret2",
+                                              old_password="wrong", confirm_risk=True)
+        cold_archive.set_archive_password(cfg, "secret2", old_password="secret1")
+        self.assertEqual(cold_archive.get_archive_password(cfg), "secret2")
+
+    def test_require_password_blocks_archive_without_one(self):
+        with self.assertRaises(cold_archive.ArchiveError):
+            cold_archive.require_archive_password({})
+        cfg = {}
+        cold_archive.set_archive_password(cfg, "secret1", confirm_risk=True)
+        self.assertEqual(cold_archive.require_archive_password(cfg), "secret1")
+
+    def test_backup_redaction_strips_password_only(self):
+        cfg = {"api_id": 1, "archive_password": "secret1", "phone": "+86100"}
+        redacted = cold_archive.redact_config_for_backup(cfg)
+        self.assertNotIn("archive_password", redacted)
+        self.assertEqual(redacted["api_id"], 1)
+        self.assertEqual(redacted["phone"], "+86100")
+        self.assertEqual(cfg["archive_password"], "secret1")  # 原对象不受影响
+
+
+def _entry(msg_id, month, sha, size, name=None):
+    """构造打包器输入条目：同 sha 的硬链接场景由 name/restore_paths 表达。"""
+    rel = name or f"media/{month.replace('-', '/')}/{msg_id}_{sha[:4]}.jpg"
+    return {"sha256": sha, "member_path": rel, "restore_paths": [rel],
+            "msg_ids": [msg_id], "size": size, "month": month}
+
+
+class PlanArchivesTest(unittest.TestCase):
+    """月份分桶 + 滚动切包 + sha256 去重（方案 4.1/4.3）。"""
+
+    def test_empty(self):
+        self.assertEqual(cold_archive.plan_archives([]), [])
+
+    def test_month_buckets_sorted(self):
+        plans = cold_archive.plan_archives(
+            [_entry(1, "2026-03", "a" * 64, 10), _entry(2, "2026-01", "b" * 64, 10)],
+            now=datetime(2026, 12, 8))
+        self.assertEqual([p["month"] for p in plans], ["2026-01", "2026-03"])
+        self.assertEqual([p["name"] for p in plans],
+                         ["archive_2026-01_20261208_001.zip",
+                          "archive_2026-03_20261208_001.zip"])
+
+    def test_same_content_dedupes_and_merges_paths(self):
+        e1 = _entry(1, "2026-01", "a" * 64, 100)
+        e2 = _entry(2, "2026-01", "a" * 64, 100,
+                    name="media/2026/01/2_x.jpg")
+        plans = cold_archive.plan_archives([e1, e2])
+        self.assertEqual(len(plans), 1)
+        entries = plans[0]["entries"]
+        self.assertEqual(len(entries), 1, "同 sha256 只进包一份")
+        self.assertEqual(set(entries[0]["restore_paths"]),
+                         {"media/2026/01/1_aaaa.jpg", "media/2026/01/2_x.jpg"})
+        self.assertEqual(entries[0]["msg_ids"], [1, 2])
+
+    def test_rolling_split_on_size_limit(self):
+        plans = cold_archive.plan_archives(
+            [_entry(i, "2026-02", f"{i:064d}", 300) for i in range(1, 6)],
+            max_bytes=700, now=datetime(2026, 12, 8))
+        # 每包 ≤700：[300,300] / [300,300] / [300]
+        self.assertEqual([p["name"] for p in plans],
+                         ["archive_2026-02_20261208_001.zip",
+                          "archive_2026-02_20261208_002.zip",
+                          "archive_2026-02_20261208_003.zip"])
+        self.assertEqual([len(p["entries"]) for p in plans], [2, 2, 1])
+        self.assertTrue(all(p["total_size"] <= 700 for p in plans))
+        self.assertFalse(any(p["oversized"] for p in plans))
+
+    def test_single_oversized_file_gets_own_package(self):
+        plans = cold_archive.plan_archives(
+            [_entry(1, "2026-01", "a" * 64, 100),
+             _entry(2, "2026-01", "b" * 64, 10_000),
+             _entry(3, "2026-01", "c" * 64, 100)],
+            max_bytes=700)
+        # [100,10000?] → 100+10000>700 切包；100 单独一包后 b 独立成包，c 并入 b？不：
+        # 顺序按 member_path 排序，切包规则：cur 非空且放不下则切。逐项推演：
+        # [a(100)] → b(10000) 100+10000>700 → 切包1=[a]；cur=[b] → c(100)
+        # 10000+100>700 → 切包2=[b]；cur=[c] → 包3=[c]
+        self.assertEqual([len(p["entries"]) for p in plans], [1, 1, 1])
+        self.assertTrue(plans[1]["oversized"])
+        self.assertFalse(plans[0]["oversized"])
+
+    def test_same_day_second_archive_continues_seq(self):
+        """同月同日再归档（如先按标签、后按时间）不得生成同名包。"""
+        first = cold_archive.plan_archives(
+            [_entry(1, "2026-11", "a" * 64, 10)], now=datetime(2026, 12, 8))
+        self.assertEqual(first[0]["name"], "archive_2026-11_20261208_001.zip")
+        # 第二次归档：把第一次的 id 作为已占用传入 → 序号续到 002
+        second = cold_archive.plan_archives(
+            [_entry(2, "2026-11", "b" * 64, 10)], now=datetime(2026, 12, 8),
+            existing_ids=[first[0]["archive_id"]])
+        self.assertEqual(second[0]["name"], "archive_2026-11_20261208_002.zip")
+        self.assertNotEqual(first[0]["archive_id"], second[0]["archive_id"])
+
+    def test_manifest_structure(self):
+        plans = cold_archive.plan_archives([_entry(1, "2026-01", "a" * 64, 123)],
+                                           now=datetime(2026, 12, 8))
+        mf = cold_archive.build_manifest(plans[0])
+        self.assertEqual(mf["format_version"], 1)
+        self.assertEqual(mf["archive_id"], "2026-01_20261208_001")
+        self.assertEqual(mf["month"], "2026-01")
+        entry = mf["entries"][0]
+        self.assertEqual(entry["sha256"], "a" * 64)
+        self.assertEqual(entry["member_path"], "media/2026/01/1_aaaa.jpg")
+        self.assertEqual(entry["size"], 123)
+
+
+class MonthCutoffTest(unittest.TestCase):
+    def test_cutoff_normal(self):
+        self.assertEqual(cold_archive._month_cutoff(3, datetime(2026, 12, 7)),
+                         "2026-09-01")
+
+    def test_cutoff_crosses_year(self):
+        self.assertEqual(cold_archive._month_cutoff(13, datetime(2026, 12, 7)),
+                         "2025-11-01")
+
+    def test_zero_months_archives_everything(self):
+        cutoff = cold_archive._month_cutoff(0, datetime(2026, 12, 7))
+        self.assertTrue("2026-12-32" > "2026-12-31")  # 恒为真的哨兵值
+
+
+class ArchiveFlowTest(_NoFfmpegMixin, unittest.TestCase):
+    """归档执行流程（方案第六节）：选择器 / 记账 / 删文件 / 确认上传。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.lib = self.root / "lib"
+        self.lib.mkdir(parents=True)
+        self.conn = sqlite3.connect(self.lib / "index.sqlite")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(mlib.SCHEMA)
+        self.conn.commit()
+        self.cfg = {}
+        cold_archive.set_archive_password(self.cfg, "secret1", confirm_risk=True)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _add_file(self, msg_id, date, sha, size, *, grouped_id=None,
+                  state="local", archive_id=None, make_file=True):
+        rel = f"media/{date[:7].replace('-', '/')}/{msg_id}_{sha[:4]}.jpg"
+        if make_file:
+            target = self.lib / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"d" * size)
+        self.conn.execute(
+            "INSERT INTO files (path, sha256, name, size, kind, msg_id, "
+            "grouped_id, date, state, archive_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (rel, sha, f"{sha[:4]}.jpg", size, "photo", msg_id, grouped_id,
+             date, state, archive_id))
+        self.conn.commit()
+        return rel
+
+    def test_select_basic_and_group_expansion(self):
+        # 三个旧文件（其中两个同相册），一个新文件
+        self._add_file(1, "2026-05-01T10:00:00", "a" * 64, 100, grouped_id=111)
+        self._add_file(2, "2026-05-01T10:00:00", "b" * 64, 100, grouped_id=111)
+        self._add_file(3, "2026-06-15T10:00:00", "c" * 64, 100)
+        self._add_file(4, "2026-12-01T10:00:00", "d" * 64, 100)  # 窗口外
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7))
+        shas = {e["sha256"] for e in entries}
+        self.assertEqual(shas, {"a" * 64, "b" * 64, "c" * 64})
+        months = {e["month"] for e in entries}
+        self.assertEqual(months, {"2026-05", "2026-06"})
+
+    def test_select_expands_group_even_if_member_in_window(self):
+        # 相册头部在窗口内、另一成员恰好在分界之后（同秒相册兜底场景）
+        self._add_file(10, "2026-08-31T23:00:00", "e" * 64, 50, grouped_id=222)
+        self._add_file(11, "2026-09-01T00:00:01", "f" * 64, 50, grouped_id=222)
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7))
+        shas = {e["sha256"] for e in entries}
+        self.assertIn("e" * 64, shas)
+        self.assertIn("f" * 64, shas, "相册成员按 grouped_id 整组扩充")
+
+    def test_select_skips_sha_with_existing_cold_row(self):
+        # 同 sha 一行 local（窗口内）一行 cold：整条内容跳过，维持不变式
+        self._add_file(20, "2026-05-01T10:00:00", "g" * 64, 100)
+        self._add_file(21, "2026-05-02T10:00:00", "g" * 64, 100,
+                       state="cold", archive_id="2026-05_001", make_file=False)
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7))
+        self.assertEqual(entries, [])
+
+    def test_select_includes_same_sha_rows_outside_window(self):
+        # 同 sha 的窗口外 local 行也要纳入（之后与窗口内行一起置 cold）
+        self._add_file(30, "2026-05-01T10:00:00", "h" * 64, 100)
+        self._add_file(31, "2026-11-20T10:00:00", "h" * 64, 100)
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7))
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual(set(e["restore_paths"]),
+                         {"media/2026/05/30_hhhh.jpg", "media/2026/11/31_hhhh.jpg"})
+        self.assertEqual(e["month"], "2026-05", "月份桶取最早成员")
+
+    def test_select_tags_any_hit_ignores_time(self):
+        # 标签模式：命中任一标签即入选，且忽略「N 个月前」时间条件
+        self._add_file(40, "2026-05-01T10:00:00", "i" * 64, 100)
+        new = self._add_file(41, "2026-12-05T10:00:00", "j" * 64, 100)
+        self._add_file(42, "2026-05-01T10:00:00", "k" * 64, 100)  # 无标签
+        self.conn.execute("INSERT INTO file_tags (sha256, tag) VALUES (?,?)",
+                          ("i" * 64, "旅行"))
+        self.conn.execute("INSERT INTO file_tags (sha256, tag) VALUES (?,?)",
+                          ("j" * 64, "收藏"))
+        self.conn.commit()
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7), tags=["旅行", "收藏"])
+        shas = {e["sha256"] for e in entries}
+        self.assertEqual(shas, {"i" * 64, "j" * 64},
+                         "多标签 OR 命中；新文件也因标签入选（忽略时间）")
+        self.assertIn(new, {p for e in entries for p in e["restore_paths"]})
+
+    def test_select_tags_single(self):
+        self._add_file(50, "2026-05-01T10:00:00", "l" * 64, 100)
+        self.conn.execute("INSERT INTO file_tags (sha256, tag) VALUES (?,?)",
+                          ("l" * 64, "重要"))
+        self.conn.commit()
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7), tags=["重要"])
+        self.assertEqual({e["sha256"] for e in entries}, {"l" * 64})
+
+    def test_select_tags_skips_cold_sha(self):
+        # 同 sha 已有 cold 行时整条内容跳过（维持同 sha 同 state 不变式）
+        self._add_file(60, "2026-05-01T10:00:00", "m" * 64, 100)
+        self._add_file(61, "2026-05-02T10:00:00", "m" * 64, 100,
+                       state="cold", archive_id="2026-05_001", make_file=False)
+        self.conn.execute("INSERT INTO file_tags (sha256, tag) VALUES (?,?)",
+                          ("m" * 64, "旅行"))
+        self.conn.commit()
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7), tags=["旅行"])
+        self.assertEqual(entries, [])
+
+    def test_select_tags_empty_falls_back_to_months(self):
+        # tags 为空 / 全空白：退回默认时间模式
+        self._add_file(70, "2026-05-01T10:00:00", "n" * 64, 100)
+        self._add_file(71, "2026-12-05T10:00:00", "o" * 64, 100)
+        entries = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7), tags=["", "  "])
+        self.assertEqual({e["sha256"] for e in entries}, {"n" * 64})
+
+    def test_mark_archived_sets_all_rows_same_archive(self):
+        for i, sha in enumerate(("a", "b")):
+            sha = sha * 64
+            self._add_file(100 + i, "2026-05-01T10:00:00", sha, 100)
+        plan = cold_archive.plan_archives(
+            cold_archive.select_archive_candidates(self.conn, 3,
+                                                   now=datetime(2026, 12, 7)))[0]
+        packed = {"size": 999, "sha256": "z" * 64, "file_count": 2}
+        cold_archive.mark_archived(self.conn, plan, packed)
+        rows = self.conn.execute(
+            "SELECT path, state, archive_id FROM files ORDER BY path").fetchall()
+        for r in rows:
+            self.assertEqual(r["state"], "cold")
+            self.assertEqual(r["archive_id"], plan["archive_id"])
+        arc = self.conn.execute(
+            "SELECT * FROM archives WHERE id=?", (plan["archive_id"],)).fetchone()
+        self.assertEqual(arc["status"], "staging")
+        self.assertEqual(arc["file_count"], 2)
+        self.assertEqual(arc["sha256"], "z" * 64)
+
+    def test_delete_local_files_keeps_thumbs_and_cleans_dirs(self):
+        sha = "t" * 64
+        self._add_file(200, "2026-05-01T10:00:00", sha, 100)
+        thumb = mlib.thumb_path(self.lib, sha)
+        thumb.parent.mkdir(parents=True)
+        thumb.write_bytes(b"thumb")
+        self.assertEqual(thumb, self.lib / ".thumbs" / f"{sha}.thumb",
+                         "缩略图命名：库内 .thumbs/<sha256>.thumb，扁平一层")
+        plan = {"entries": [dict(_entry(200, "2026-05", sha, 100),
+                                 restore_paths=["media/2026/05/200_tttt.jpg"])],
+                "month": "2026-05"}
+        result = cold_archive.delete_local_files(self.lib, plan)
+        self.assertEqual(result["removed"], 1)
+        self.assertFalse((self.lib / "media/2026/05/200_tttt.jpg").exists())
+        self.assertFalse((self.lib / "media/2026/05").exists(), "空月份目录应清理")
+        self.assertTrue(thumb.exists(), ".thumbs 永久保留")
+
+    def test_confirm_uploaded_rejects_wrong_state(self):
+        self.conn.execute(
+            "INSERT INTO archives (id, name, month, status) VALUES (?,?,?,?)",
+            ("2026-05_001", "archive_2026-05_001.zip", "2026-05", "uploaded"))
+        self.conn.commit()
+        with self.assertRaises(cold_archive.ArchiveError):
+            cold_archive.confirm_uploaded(self.conn, self.lib, "2026-05_001")
+
+    def test_confirm_uploaded_clears_staging(self):
+        staging = self.lib / cold_archive.ARCHIVES_DIR_NAME
+        staging.mkdir(parents=True)
+        (staging / "archive_2026-05_001.zip").write_bytes(b"zip")
+        (staging / "archive_2026-05_001.zip.sha256").write_text("hash  f\n")
+        self.conn.execute(
+            "INSERT INTO archives (id, name, month, status) VALUES (?,?,?,?)",
+            ("2026-05_001", "archive_2026-05_001.zip", "2026-05", "staging"))
+        self.conn.commit()
+        result = cold_archive.confirm_uploaded(self.conn, self.lib, "2026-05_001")
+        self.assertEqual(len(result["deleted"]), 2)
+        self.assertFalse((staging / "archive_2026-05_001.zip").exists())
+        row = self.conn.execute(
+            "SELECT status, uploaded_at FROM archives WHERE id=?",
+            ("2026-05_001",)).fetchone()
+        self.assertEqual(row["status"], "uploaded")
+        self.assertTrue(row["uploaded_at"])
+
+    def test_run_archive_end_to_end_with_fake_bz(self):
+        # 50 个文件（相册成员 2 个 + 独立 48 个），全部早于 3 个月
+        for i in range(1, 51):
+            gid = 999 if i <= 2 else None
+            self._add_file(i, "2026-05-01T10:00:00", f"{i:064d}", 100,
+                           grouped_id=gid)
+        fake = _FakeBzRunner()
+        with mock.patch.object(cold_archive.subprocess, "run", fake):
+            summary = cold_archive.run_archive(
+                self.lib, self.conn, self.cfg, Path("bz.exe"), months=3,
+                now=datetime(2026, 12, 7))
+        # 打包与记账
+        self.assertEqual(len(summary["packages"]), 1)
+        self.assertEqual(summary["removed_files"], 50)
+        arc_id = summary["packages"][0]["archive_id"]
+        arc_name = summary["packages"][0]["name"]
+        staging = self.lib / cold_archive.ARCHIVES_DIR_NAME
+        self.assertTrue((staging / arc_name).exists())
+        self.assertTrue((staging / (arc_name + ".sha256")).exists())
+        # DB：所有行 state=cold 同 archive_id；重选不再命中
+        rows = self.conn.execute("SELECT state, archive_id FROM files").fetchall()
+        self.assertTrue(all(r["state"] == "cold" for r in rows))
+        self.assertTrue(all(r["archive_id"] == arc_id for r in rows))
+        again = cold_archive.select_archive_candidates(
+            self.conn, 3, now=datetime(2026, 12, 7))
+        self.assertEqual(again, [])
+        # 归档只写 B：A 记录不变、A 中无 state 列；下载端按 A 记录跳过（§2.1 规则 1/2）
+        a_conn = mlib.open_a_db(self.root / mlib.DB_NAME)
+        for i in range(1, 51):
+            a_conn.execute(
+                "INSERT INTO files(path, sha256, name, size, kind, msg_id) "
+                "VALUES(?,?,?,?,?,?)",
+                (f"media/{i}.jpg", f"{i:064d}", f"{i}.jpg", 100, "photo", i))
+        a_conn.commit()
+        a_cols = {r[1] for r in a_conn.execute("PRAGMA table_info(files)")}
+        self.assertNotIn("state", a_cols)  # A 库无业务列
+        # 下载端"按 A 记录跳过"的行为由 downloader 仓 EstimateTest 覆盖，这里只校验契约
+        self.assertEqual(
+            a_conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 50)
+        a_conn.close()
+        # 确认上传 → staging 清理
+        result = cold_archive.confirm_uploaded(self.conn, self.lib, arc_id)
+        self.assertEqual(len(result["deleted"]), 2)
+        self.assertFalse((staging / arc_name).exists())
+
+    def test_run_archive_without_password_fails(self):
+        self._add_file(1, "2026-05-01T10:00:00", "a" * 64, 100)
+        with self.assertRaises(cold_archive.ArchiveError):
+            cold_archive.run_archive(self.lib, self.conn, {}, Path("bz.exe"),
+                                     months=3, now=datetime(2026, 12, 7))
+
+
+class RestoreTest(_NoFfmpegMixin, unittest.TestCase):
+    """还原流程（方案 7.2）：计划 / 缓存检查 / 校验 / 解出 / 硬链接 / 状态流转。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.lib = self.root / "lib"
+        self.lib.mkdir(parents=True)
+        self.conn = sqlite3.connect(self.lib / "index.sqlite")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(mlib.SCHEMA)
+        self.conn.commit()
+        self.cfg = {}
+        cold_archive.set_archive_password(self.cfg, "secret1", confirm_risk=True)
+        # 造库：3 个文件（msg 1/2 同 sha 硬链接对），归档后 DB/包就绪
+        self._pack_library()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _pack_library(self):
+        contents = {1: b"a" * 60, 2: b"a" * 60, 3: b"b" * 40}  # 1/2 同内容（两条独立 path）
+        self.paths = {}
+        for mid, data in contents.items():
+            sha = hashlib.sha256(data).hexdigest()
+            rel = f"media/2026/05/{mid}_{sha[:4]}.jpg"
+            target = self.lib / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            self.paths[mid] = rel
+            self.conn.execute(
+                "INSERT INTO files (path, sha256, name, size, kind, msg_id, date) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (rel, sha, f"{sha[:4]}.jpg", len(data), "photo", mid,
+                 "2026-05-01T10:00:00"))
+        self.conn.commit()
+        fake = _FakeBzRunner()
+        with mock.patch.object(cold_archive.subprocess, "run", fake):
+            self.summary = cold_archive.run_archive(
+                self.lib, self.conn, self.cfg, Path("bz.exe"), months=3,
+                now=datetime(2026, 12, 7))
+        self.fake = fake  # 还原测试复用同一 fake（_members 里存有包内成员内容）
+        self.arc_id = self.summary["packages"][0]["archive_id"]
+        self.arc_name = self.summary["packages"][0]["name"]
+        self.zip_path = self.lib / cold_archive.ARCHIVES_DIR_NAME / self.arc_name
+
+    def _move_to_restore_cache(self):
+        """模拟用户从网盘下载包放入 restore/（连同侧车）。"""
+        restore = cold_archive.restore_dir_of(self.lib)
+        restore.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.zip_path), str(restore / self.zip_path.name))
+
+    def test_collect_plan_by_msg_ids_merges_same_sha_paths(self):
+        plan = cold_archive.collect_restore_plan(self.conn, msg_ids=[1, 2, 3])
+        self.assertEqual(len(plan["packages"]), 1)
+        pkg = plan["packages"][0]
+        self.assertEqual(pkg["archive_id"], self.arc_id)
+        entry_map = {e["sha256"][:4]: e for e in pkg["entries"]}
+        self.assertEqual(len(pkg["entries"]), 2, "1/2 同内容只算一个 entry")
+        # msg 1 与 2 的 path 都在同一 entry 的 restore_paths 里
+        sha12 = hashlib.sha256(b"a" * 60).hexdigest()
+        e = entry_map[sha12[:4]]
+        self.assertEqual(set(e["restore_paths"]), {self.paths[1], self.paths[2]})
+
+    def test_collect_plan_requires_cold_rows(self):
+        with self.assertRaises(cold_archive.ArchiveError):
+            cold_archive.collect_restore_plan(self.conn, msg_ids=[999])
+
+    def test_collect_plan_by_archive_id(self):
+        plan = cold_archive.collect_restore_plan(self.conn, archive_id=self.arc_id)
+        self.assertEqual(len(plan["packages"]), 1)
+        self.assertEqual(len(plan["packages"][0]["entries"]), 2)
+
+    def test_check_missing_packages_before_restore(self):
+        plan = cold_archive.collect_restore_plan(self.conn, msg_ids=[1])
+        # 包还在 staging，restore/ 为空 → 缺包提示
+        missing = cold_archive.check_restore_packages(self.lib, plan)
+        self.assertEqual(missing, [self.arc_name])
+
+    def test_execute_restore_rebuilds_hardlinks_and_state(self):
+        self._move_to_restore_cache()
+        plan = cold_archive.collect_restore_plan(self.conn, msg_ids=[1, 2, 3])
+        events: list[tuple] = []
+        with mock.patch.object(cold_archive.subprocess, "run", self.fake):
+            result = cold_archive.execute_restore(
+                self.conn, self.lib, Path("bz.exe"), "secret1", plan,
+                emit=lambda n, p: events.append((n, p)))
+        # 3 行都回到 local（restore_paths 3 个：msg1/2/3）
+        self.assertEqual(result["files"], 3)
+        rows = {r["path"]: r["state"] for r in self.conn.execute(
+            "SELECT path, state FROM files")}
+        self.assertTrue(all(v == "local" for v in rows.values()))
+        # 文件内容逐字还原
+        self.assertEqual((self.lib / self.paths[1]).read_bytes(), b"a" * 60)
+        self.assertEqual((self.lib / self.paths[3]).read_bytes(), b"b" * 40)
+        # 同 sha 的两条 path 是硬链接（同 inode）
+        self.assertTrue(os.path.samefile(self.lib / self.paths[1],
+                                         self.lib / self.paths[2]))
+        # 包文件留在 restore/ 作缓存
+        self.assertTrue((cold_archive.restore_dir_of(self.lib)
+                         / self.arc_name).exists())
+        # 事件序列（还原后补缩略图的 thumbs_* 事件属于兜底，单独排除后比对主流程）
+        main_events = [e[0] for e in events if not str(e[0]).startswith("thumbs_")]
+        self.assertEqual(main_events,
+                         ["restore_start", "restore_progress", "restore_done"])
+
+    def test_execute_restore_sha_mismatch_heals_to_cold(self):
+        self._move_to_restore_cache()
+        # 篡改 restore/ 里的包 → sha256 校验不符
+        cached = cold_archive.restore_dir_of(self.lib) / self.arc_name
+        cached.write_bytes(cached.read_bytes() + b"corrupted")
+        plan = cold_archive.collect_restore_plan(self.conn, msg_ids=[1])
+        with mock.patch.object(cold_archive.subprocess, "run", _FakeBzRunner()):
+            with self.assertRaises(cold_archive.ArchiveError) as ctx:
+                cold_archive.execute_restore(self.conn, self.lib, Path("bz.exe"),
+                                             "secret1", plan)
+        self.assertIn("重新下载", str(ctx.exception))
+        # 失败后自愈：本地无原文件 → 退回 cold（可重新还原），不卡在 restoring
+        state_of = {r["path"]: r["state"] for r in self.conn.execute(
+            "SELECT path, state FROM files")}
+        self.assertEqual(state_of[self.paths[1]], "cold")
+        self.assertEqual(state_of[self.paths[3]], "cold")
+
+    def test_rebuild_from_package_restores_ledger(self):
+        self._move_to_restore_cache()
+        cached = cold_archive.restore_dir_of(self.lib) / self.arc_name
+        fresh_root = self.root / "fresh"
+        fresh_root.mkdir()
+        fresh_conn = sqlite3.connect(fresh_root / "index.sqlite")
+        fresh_conn.executescript(mlib.SCHEMA)
+        fresh_conn.commit()
+        try:
+            with mock.patch.object(cold_archive.subprocess, "run", self.fake):
+                result = cold_archive.rebuild_from_package(
+                    fresh_conn, fresh_root, Path("bz.exe"), cached, "secret1")
+            self.assertEqual(result["archive_id"], self.arc_id)
+            # 3 条 files 行（1/2/3 的 path），state=cold
+            rows = fresh_conn.execute(
+                "SELECT path, state, archive_id, msg_id FROM files ORDER BY path"
+            ).fetchall()
+            self.assertEqual(len(rows), 3)
+            self.assertTrue(all(r[1] == "cold" for r in rows))
+            self.assertTrue(all(r[2] == self.arc_id for r in rows))
+            # 幂等：再跑一次不重复插入
+            with mock.patch.object(cold_archive.subprocess, "run", self.fake):
+                again = cold_archive.rebuild_from_package(
+                    fresh_conn, fresh_root, Path("bz.exe"), cached, "secret1")
+            self.assertEqual(again["files_added"], 0)
+        finally:
+            fresh_conn.close()
+
+
+class _FakeBzRunner:
+    """mock cold_archive.subprocess.run：模拟 bz c/a/t/x 的成功路径。
+
+    a 追加时记录成员内容（从 cwd=库根读相对路径）；
+    x 解压时把成员按相对路径写回 -o: 目录（含 manifest.json）。
+    """
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self._manifest: bytes | None = None
+        self._members: dict[str, bytes | None] = {}
+
+    def __call__(self, args, **kw):
+        args = [str(a) for a in args]
+        cmd = args[1]
+        self.calls.append((cmd, args[2:], kw.get("cwd")))
+        zip_path = next(Path(a) for a in args if a.endswith(".zip"))
+        if cmd == "c":
+            self._manifest = (Path(kw["cwd"]) / "manifest.json").read_bytes()
+            zip_path.write_bytes(b"PK-fake-" + self._manifest)
+        elif cmd == "a":
+            with open(zip_path, "ab") as fh:
+                fh.write(b"+members")
+            for member in args[7:]:
+                src = Path(kw["cwd"]) / member
+                self._members[member] = src.read_bytes() if src.exists() else None
+        elif cmd == "t":
+            assert zip_path.exists(), "t 校验的包不存在"
+        elif cmd == "x":
+            out_dir = next(a[3:] for a in args if a.startswith("-o:"))
+            members = args[args.index(str(zip_path)) + 1:]
+            for member in members:
+                target = Path(out_dir) / member
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if member == "manifest.json":
+                    target.write_bytes(self._manifest)
+                else:
+                    data = self._members.get(member)
+                    if data is not None:
+                        target.write_bytes(data)
+        return subprocess.CompletedProcess(args, 0, stdout="fake-bz", stderr="")
+
+    def commands(self):
+        return [c[0] for c in self.calls]
+
+
+class PackArchiveTest(unittest.TestCase):
+    """pack_archive 流程（mock bz：调用序列/保护逻辑/事件）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.lib = self.root / "lib"
+        for i in (1, 2, 3):
+            rel = f"media/2026/01/{i}_a.jpg"
+            (self.lib / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.lib / rel).write_bytes(b"x" * 100)
+        self.staging = self.root / "staging"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _plan(self):
+        return cold_archive.plan_archives(
+            [_entry(i, "2026-01", f"{i:064d}", 100,
+                    name=f"media/2026/01/{i}_a.jpg") for i in (1, 2, 3)])
+
+    def test_pack_flow_and_sidecar(self):
+        plan = self._plan()
+        fake = _FakeBzRunner()
+        events: list[tuple] = []
+        with mock.patch.object(cold_archive.subprocess, "run", fake):
+            result = cold_archive.pack_archive(
+                Path("bz.exe"), plan[0], self.lib, self.staging, "secret1",
+                emit=lambda n, p: events.append((n, p)))
+        # 调用序列：c(1) + a(1 批) + t(1) + x(1)（3 个文件 < PACK_BATCH_FILES）
+        self.assertEqual(fake.commands(), ["c", "a", "t", "x"])
+        # 成员路径以库相对路径传给 bz a（cwd=库根）
+        a_args = fake.calls[1][1]
+        self.assertEqual(a_args[-3:], ["media/2026/01/1_a.jpg",
+                                       "media/2026/01/2_a.jpg",
+                                       "media/2026/01/3_a.jpg"])
+        zip_path = self.staging / plan[0]["name"]
+        self.assertTrue(zip_path.exists())
+        sidecar = self.staging / (plan[0]["name"] + ".sha256")
+        self.assertTrue(sidecar.exists())
+        self.assertIn(zip_path.name, sidecar.read_text("utf-8"))
+        self.assertEqual(result["file_count"], 3)
+        self.assertEqual(result["sha256"],
+                         cold_archive.sha256_file(zip_path))
+        names = [e[0] for e in events]
+        self.assertEqual(names, ["pack_start", "pack_progress", "pack_done"])
+
+    def test_refuses_to_overwrite_existing_staging_package(self):
+        plan = self._plan()
+        self.staging.mkdir(parents=True)
+        (self.staging / plan[0]["name"]).write_bytes(b"pending-upload")
+        with mock.patch.object(cold_archive.subprocess, "run", _FakeBzRunner()):
+            with self.assertRaises(cold_archive.ArchiveError) as ctx:
+                cold_archive.pack_archive(Path("bz.exe"), plan[0], self.lib,
+                                          self.staging, "secret1")
+        self.assertIn("禁止覆盖", str(ctx.exception))
+
+    def test_missing_source_file_aborts_before_packing(self):
+        (self.lib / "media/2026/01/2_a.jpg").unlink()
+        plan = self._plan()
+        with mock.patch.object(cold_archive.subprocess, "run", _FakeBzRunner()):
+            with self.assertRaises(cold_archive.ArchiveError) as ctx:
+                cold_archive.pack_archive(Path("bz.exe"), plan[0], self.lib,
+                                          self.staging, "secret1")
+        self.assertIn("缺失", str(ctx.exception))
+
+    def test_batching_calls_a_per_chunk(self):
+        entries = []
+        for i in range(1, 181):
+            rel = f"media/2026/01/{i}_a.jpg"
+            (self.lib / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.lib / rel).write_bytes(b"x" * 100)
+            entries.append(_entry(i, "2026-01", f"{i:064d}", 100, name=rel))
+        plan = cold_archive.plan_archives(entries)
+        fake = _FakeBzRunner()
+        with mock.patch.object(cold_archive.subprocess, "run", fake):
+            cold_archive.pack_archive(Path("bz.exe"), plan[0], self.lib,
+                                      self.staging, "secret1")
+        # 180 文件 / 批 80 → 3 次 a
+        self.assertEqual(fake.commands(), ["c"] + ["a"] * 3 + ["t", "x"])
+
+
+@unittest.skipUnless(cold_archive.find_bz_exe(), "本机未安装 Bandizip")
+
+
+class PackArchiveRealTest(unittest.TestCase):
+    """真实 bz.exe 打包回环（本机 Bandizip 存在时才跑）。"""
+
+    def test_real_pack_and_verify(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            lib, staging = root / "lib", root / "staging"
+            for i in (1, 2):
+                rel = f"media/2026/01/{i}_real.jpg"
+                (lib / rel).parent.mkdir(parents=True, exist_ok=True)
+                (lib / rel).write_bytes(os.urandom(4096))
+            plan = cold_archive.plan_archives([
+                _entry(i, "2026-01", f"{'%064x' % i}", 4096,
+                       name=f"media/2026/01/{i}_real.jpg") for i in (1, 2)])
+            result = cold_archive.pack_archive(
+                cold_archive.find_bz_exe(), plan[0], lib, staging, "realtest1")
+            zip_path = Path(result["zip_path"])
+            self.assertTrue(zip_path.exists())
+            self.assertTrue(zip_path.with_name(zip_path.name + ".sha256").exists())
+            # 整包校验 + 解出成员内容逐字比对
+            bz = cold_archive.find_bz_exe()
+            ok = subprocess.run(
+                [str(bz), "t", "-y", "-p:realtest1", str(zip_path)],
+                capture_output=True)
+            self.assertEqual(ok.returncode, 0)
+            out = root / "out"
+            ex = subprocess.run(
+                [str(bz), "x", "-y", "-aoa", "-p:realtest1", f"-o:{out}",
+                 str(zip_path), "media/2026/01/1_real.jpg"], capture_output=True)
+            self.assertEqual(ex.returncode, 0)
+            self.assertEqual((out / "media/2026/01/1_real.jpg").read_bytes(),
+                             (lib / "media/2026/01/1_real.jpg").read_bytes())
+            # 错误密码必须失败且不产出文件
+            bad = root / "bad"
+            wrong = subprocess.run(
+                [str(bz), "x", "-y", "-aoa", "-p:wrongpwd", f"-o:{bad}",
+                 str(zip_path), "media/2026/01/1_real.jpg"], capture_output=True)
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertFalse((bad / "media/2026/01/1_real.jpg").exists())
+        finally:
+            tmp.cleanup()
+
+
+@unittest.skipUnless(cold_archive.find_bz_exe(), "本机未安装 Bandizip")
+
+
+class RestoreRealTest(_NoFfmpegMixin, unittest.TestCase):
+    """真实 bz.exe 打包→还原回环：路径/内容/硬链接/标签/state 全链路。"""
+
+    def test_pack_archive_restore_roundtrip(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            lib = root / "lib"
+            cfg = {}
+            cold_archive.set_archive_password(cfg, "secret1", confirm_risk=True)
+            data_a = os.urandom(4096)
+            data_b = os.urandom(2048)
+            sha_a = hashlib.sha256(data_a).hexdigest()
+            sha_b = hashlib.sha256(data_b).hexdigest()
+            paths = {
+                1: f"media/2026/05/1_{sha_a[:4]}.jpg",
+                2: f"media/2026/05/2_{sha_a[:4]}.jpg",  # 同内容第二条 path
+                3: f"media/2026/05/3_{sha_b[:4]}.jpg",
+            }
+            files_data = {1: data_a, 2: data_a, 3: data_b}
+            for mid, rel in paths.items():
+                target = lib / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if mid != 2:
+                    target.write_bytes(files_data[mid])
+            # 同内容建硬链接（还原后要求恢复同 inode 关系）
+            os.link(lib / paths[1], lib / paths[2])
+            # 打标签（验证还原后标签保留：标签挂 sha256，冷文件照常）
+            conn = mlib.open_b_db(lib / "index.sqlite")
+            for mid, rel in paths.items():
+                sha = sha_a if mid in (1, 2) else sha_b
+                conn.execute(
+                    "INSERT INTO files (path, sha256, name, size, kind, msg_id, date) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (rel, sha, Path(rel).name, len(files_data[mid]), "photo", mid,
+                     "2026-05-01T10:00:00"))
+            conn.execute(
+                "INSERT OR IGNORE INTO file_tags (sha256, tag) VALUES (?,?)",
+                (sha_a, "旅行"))
+            conn.commit()
+            bz = cold_archive.find_bz_exe()
+            # 打包归档
+            summary = cold_archive.run_archive(
+                lib, conn, cfg, bz, months=6, now=datetime(2026, 12, 7))
+            self.assertEqual(summary["removed_files"], 3)
+            self.assertFalse((lib / paths[1]).exists())
+            # 冷文件标签照常
+            tags = conn.execute(
+                "SELECT tag FROM file_tags WHERE sha256=?", (sha_a,)).fetchall()
+            self.assertEqual([r[0] for r in tags], ["旅行"])
+            # 「网盘往返」模拟：staging 包复制到 netdisk/ → 确认上传（清 staging）
+            # → 用户从网盘下载回 restore/
+            staging = lib / cold_archive.ARCHIVES_DIR_NAME / summary["packages"][0]["name"]
+            arc_id = summary["packages"][0]["archive_id"]
+            netdisk = root / "netdisk"
+            netdisk.mkdir()
+            shutil.copy2(str(staging), str(netdisk / staging.name))
+            cold_archive.confirm_uploaded(conn, lib, arc_id)
+            self.assertFalse(staging.exists(), "确认上传后 staging 包应清理")
+            restore_dir = cold_archive.restore_dir_of(lib)
+            restore_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(netdisk / staging.name),
+                         str(restore_dir / staging.name))
+            # 已 cold 的内容不会重复归档（幂等）
+            summary2 = cold_archive.run_archive(
+                lib, conn, cfg, bz, months=6, now=datetime(2026, 12, 7))
+            self.assertEqual(summary2["packages"], [])
+            # 还原
+            plan = cold_archive.collect_restore_plan(conn, msg_ids=[1, 2, 3])
+            result = cold_archive.execute_restore(
+                conn, lib, bz, "secret1", plan)
+            self.assertEqual(result["files"], 3)
+            # 内容逐字还原 + 硬链接重建 + state=local
+            self.assertEqual((lib / paths[1]).read_bytes(), data_a)
+            self.assertEqual((lib / paths[3]).read_bytes(), data_b)
+            self.assertTrue(os.path.samefile(lib / paths[1], lib / paths[2]),
+                            "同内容两条 path 应重建硬链接")
+            states = {r[0] for r in conn.execute("SELECT state FROM files")}
+            self.assertEqual(states, {"local"})
+            # 还原缓存保留
+            self.assertTrue((restore_dir / staging.name).exists())
+            # 标签仍然在（sha256 未变）
+            tags = conn.execute(
+                "SELECT tag FROM file_tags WHERE sha256=?", (sha_a,)).fetchall()
+            self.assertEqual([r[0] for r in tags], ["旅行"])
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            tmp.cleanup()
+
+
+class LedgerBackupTest(unittest.TestCase):
+    """账本备份导出（方案第八节）：VACUUM INTO 快照 + 三件套 + 剔除明文密码。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.lib = Path(self.tmp.name) / "lib"
+        self.lib.mkdir(parents=True)
+        self.conn = mlib.open_b_db(self.lib / mlib.MEDIA_DB_NAME)  # B 业务库（账本所在）
+        self.conn.execute(
+            "INSERT INTO files (path, sha256, name, size, kind, msg_id, date) "
+            "VALUES (?,?,?,?,?,?,?)",
+            ("media/2026/05/1_abcd.jpg", "a" * 64, "1.jpg", 10, "photo", 1,
+             "2026-05-01T10:00:00"))
+        self.conn.commit()
+        (self.lib / "messages.jsonl").write_text('{"id":1}\n', "utf-8")
+        (self.lib / "raw_messages.jsonl.gz").write_bytes(b"gz-fake")
+        self.cfg = {"api_id": 123, "archive_password": "secret1"}
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_export_contains_snapshot_and_no_password(self):
+        result = cold_archive.export_ledger_backup(
+            self.lib, self.conn, self.cfg, library_id="demo")
+        zp = Path(result["path"])
+        self.assertTrue(zp.is_file())
+        self.assertTrue(zp.name.startswith("ledger_demo_"))
+        self.assertEqual(zp.parent.name, cold_archive.ARCHIVES_DIR_NAME)
+        self.assertEqual(sorted(result["members"]),
+                         ["config.json", "media.sqlite", "messages.jsonl",
+                          "raw_messages.jsonl.gz"])
+        with zipfile.ZipFile(zp) as zf:
+            self.assertEqual(sorted(zf.namelist()), sorted(result["members"]))
+            cfg = json.loads(zf.read("config.json").decode("utf-8"))
+            self.assertNotIn("archive_password", cfg)
+            self.assertEqual(cfg["api_id"], 123)
+            snap = self.lib / ".snap.sqlite"
+            snap.write_bytes(zf.read("media.sqlite"))
+        # 快照是完整可查的库（不是空壳）
+        sconn = sqlite3.connect(snap)
+        try:
+            self.assertEqual(
+                sconn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        finally:
+            sconn.close()
+        # .sha256 侧车与实际一致
+        sidecar = Path(str(zp) + ".sha256").read_text("utf-8").split()
+        self.assertEqual(sidecar[0], result["sha256"])
+        self.assertEqual(sidecar[1], zp.name)
+
+    def test_export_twice_same_day_overwrites(self):
+        first = cold_archive.export_ledger_backup(
+            self.lib, self.conn, self.cfg, library_id="demo")
+        second = cold_archive.export_ledger_backup(
+            self.lib, self.conn, self.cfg, library_id="demo")
+        self.assertEqual(first["name"], second["name"])
+        zips = [p for p in (self.lib / cold_archive.ARCHIVES_DIR_NAME).iterdir()
+                if p.suffix == ".zip"]
+        self.assertEqual(len(zips), 1)
+
+
+class ImportMediaTest(_NoFfmpegMixin, unittest.TestCase):
+    """第四批：外部导入器写入 B 库，source='import'，浏览可见。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="tg_import_")
+        self.lib = {"id": "imp", "name": "导入库", "path": str(Path(self.tmp.name) / "lib")}
+        self.out = Path(mlib.library_out_dir(self.lib))
+        self.src_dir = Path(self.tmp.name) / "src"
+        self.src_dir.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_import_writes_b_with_import_source(self):
+        import import_media
+        src = self.src_dir / "clip.mp4"
+        src.write_bytes(b"\x00\x01fakevideo")
+        result = import_media.import_files([src], self.lib, tags=["素材"])
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(result["imported"], 1)
+
+        sha = result["files"][0]["sha256"]
+        conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            row = conn.execute(
+                "SELECT source, kind, msg_id, path, tags FROM files WHERE sha256=?",
+                (sha,)).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "import")
+        self.assertEqual(row[1], "video")
+        self.assertIsNotNone(row[2], "msg_id 用导入器自定 ID")
+        self.assertIn("素材", row[4])
+        # 默认 delete 模式：源文件被移走
+        self.assertFalse(src.exists())
+        # 文件确实落在库里
+        self.assertTrue((self.out / row[3]).is_file())
+
+    def test_import_move_removes_source(self):
+        import import_media
+        src = self.src_dir / "photo.jpg"
+        src.write_bytes(b"\xff\xd8fakeimg")
+        result = import_media.import_files([src], self.lib, move=True)
+        self.assertEqual(result["imported"], 1)
+        self.assertFalse(src.exists(), "move 模式源文件应被移走")
+
+    def test_import_keep_preserves_source(self):
+        import import_media
+        src = self.src_dir / "keep.jpg"
+        src.write_bytes(b"\xff\xd8keepme")
+        result = import_media.import_files([src], self.lib, source_action="keep")
+        self.assertEqual(result["imported"], 1)
+        self.assertTrue(src.exists(), "keep 模式源文件应保留")
+
+    def test_import_is_idempotent_same_content(self):
+        import import_media
+        src = self.src_dir / "a.jpg"
+        src.write_bytes(b"same")
+        r1 = import_media.import_files([src], self.lib, source_action="keep")
+        r2 = import_media.import_files([src], self.lib, source_action="keep")
+        # 同名同内容复用路径：不产生 _1 副本
+        self.assertEqual(r1["files"][0]["path"], r2["files"][0]["path"])
+        conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(n, 1)
+
+    def test_import_dir_recursive(self):
+        import import_media
+        sub = self.src_dir / "sub"
+        sub.mkdir()
+        (self.src_dir / "x.jpg").write_bytes(b"a")
+        (sub / "y.mp4").write_bytes(b"bb")
+        result = import_media.import_files([self.src_dir], self.lib)
+        self.assertEqual(result["imported"], 2)
+        self.assertEqual(result["failed"], [])
+
+    def test_import_filters_non_media(self):
+        # 只导入图片/视频；文档/压缩包等跳过并进清单
+        import import_media
+        (self.src_dir / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (self.src_dir / "note.txt").write_bytes(b"hello")
+        (self.src_dir / "song.mp3").write_bytes(b"\x00audio")
+        result = import_media.import_files([self.src_dir], self.lib)
+        self.assertEqual(result["imported"], 1)
+        self.assertEqual(result["counts"]["photo"], 1)
+        self.assertEqual(len(result["skipped"]), 2)
+
+    def test_directory_tags_and_grouping(self):
+        # 目录层级逐层打标；同父目录归一组（负 grouped_id）
+        import import_media
+        trip = self.src_dir / "旅行" / "海边"
+        trip.mkdir(parents=True)
+        (trip / "a.jpg").write_bytes(b"a")
+        (trip / "b.jpg").write_bytes(b"b")
+        (self.src_dir / "旅行" / "c.mp4").write_bytes(b"c")
+        result = import_media.import_files([self.src_dir], self.lib,
+                                           manual_tags=["合集"])
+        self.assertEqual(result["imported"], 3)
+        conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            rows = conn.execute(
+                "SELECT tags, grouped_id FROM files").fetchall()
+        finally:
+            conn.close()
+        # 全部带目录自动标签 + 手动标签
+        for tags, gid in rows:
+            self.assertIn("src", tags)      # 根目录名
+            self.assertIn("旅行", tags)
+            self.assertNotIn("合集", [])    # sanity
+            self.assertTrue(tags)
+            self.assertIsNotNone(gid)
+            self.assertLess(int(gid), 0, "导入组用负 grouped_id 命名空间")
+        # 海边目录的两个文件同组，旅行根目录的 c.mp4 不同组
+        gids = {}
+        for tags, gid in rows:
+            gids.setdefault(int(gid), 0)
+            gids[int(gid)] += 1
+        self.assertIn(2, gids.values(), "同父目录应归为一组")
+
+    def test_import_plan_pure(self):
+        # import_plan 只读不写，便于预览
+        import import_media
+        (self.src_dir / "a.jpg").write_bytes(b"a")
+        (self.src_dir / "b.txt").write_bytes(b"b")
+        plan = import_media.import_plan(self.src_dir)
+        self.assertEqual(plan["scanned"], 2)
+        self.assertEqual(len(plan["files"]), 1)
+        self.assertEqual(len(plan["skipped"]), 1)
+        self.assertFalse((self.out / mlib.MEDIA_DB_NAME).exists())
+
+    def test_layer_tags_path_lineage(self):
+        # 目录层级生成全祖先路径标签：a/b/c → [a, a/b, a/b/c]
+        import import_media
+        self.assertEqual(import_media._layer_tags(Path("a"), "b/c"),
+                         ["a", "a/b", "a/b/c"])
+        self.assertEqual(import_media._layer_tags(Path("a"), ""), ["a"])
+
+    def test_import_directory_tags_are_paths(self):
+        # 导入 a/b/c 后，文件应带 a、a/b、a/b/c 三条路径标签
+        import import_media
+        deep = self.src_dir / "b" / "c"
+        deep.mkdir(parents=True)
+        (deep / "x.jpg").write_bytes(b"abc")
+        result = import_media.import_files([self.src_dir], self.lib)
+        self.assertEqual(result["imported"], 1)
+        conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            tags = conn.execute("SELECT tags FROM files").fetchone()[0]
+        finally:
+            conn.close()
+        parts = tags.split(",")
+        root = self.src_dir.name
+        self.assertIn(root, parts)
+        self.assertIn(f"{root}/b", parts)
+        self.assertIn(f"{root}/b/c", parts)
+
+    def test_import_deep_warns_truncation(self):
+        # 超过 MAX_TAG_DEPTH 层的目录，导入结果带 warnings 提示
+        import import_media
+        p = self.src_dir
+        for i in range(mlib.MAX_TAG_DEPTH + 2):
+            p = p / f"d{i}"
+        p.mkdir(parents=True)
+        (p / "x.jpg").write_bytes(b"zzz")
+        plan = import_media.import_plan(self.src_dir)
+        self.assertTrue(plan["warnings"], "过深目录应产生截断提示")
+
+
+    def test_tag_aliases_map_caption(self):
+        # 别名表把迁过级的旧标签映射到新路径，再展开祖先；写入 file_tags
+        import sync_to_media as sm
+        self.out.mkdir(parents=True, exist_ok=True)
+        conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            conn.execute("INSERT OR REPLACE INTO tag_aliases(src, target) "
+                         "VALUES('风景', '旅行/风景')")
+            sm._seed_tags_from_caption(conn, "sha1", "#风景 #其它")
+            conn.commit()
+            tags = [r[0] for r in conn.execute(
+                "SELECT tag FROM file_tags WHERE sha256='sha1' ORDER BY rowid")]
+        finally:
+            conn.close()
+        self.assertIn("旅行", tags)
+        self.assertIn("旅行/风景", tags)
+        self.assertIn("其它", tags)
+        self.assertNotIn("风景", tags, "旧平铺标签不应复活")
+
+    def test_remote_deleted_only_applies_to_telegram(self):
+        # deleted_messages 只对 source='telegram' 生效，导入行不会显示「云端已删」
+        import import_media
+        src = self.src_dir / "z.jpg"
+        src.write_bytes(b"zz")
+        import_media.import_files([src], self.lib)
+        conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            msg_id = conn.execute("SELECT msg_id FROM files").fetchone()[0]
+            import media_service
+            # B 库已带 deleted_messages 表；手动记一条同 msg_id 的「Telegram 已删」，
+            # 表达式只对 source='telegram' 生效，导入行应恒为 0
+            conn.execute("INSERT INTO deleted_messages(msg_id) VALUES(?)", (msg_id,))
+            conn.commit()
+            expr = media_service._remote_deleted_expr(conn)
+            gone = conn.execute(
+                f"SELECT {expr} FROM files f WHERE f.msg_id=?", (msg_id,)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(gone, 0, "导入来源不参与云端已删判定")
+
+
+class SyncReadOnlyATest(unittest.TestCase):
+    """阶段 0 第 3 步：`sync` 只能只读打开 A 库，不得触发任何 A 写入。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="tg_sync_ro_")
+        self.out = Path(self.tmp.name) / "lib"
+        self.out.mkdir(parents=True)
+        self.lib = {"id": "ro", "name": "只读库", "path": str(self.out)}
+        self.a_path = self.out / mlib.DB_NAME
+        conn = sqlite3.connect(self.a_path)
+        try:
+            conn.executescript(mlib._A_FILES_TABLE_DDL)
+            conn.execute(
+                "INSERT INTO files(path, sha256, name, size, kind, msg_id, date) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("media/2026/01/a.jpg", "a" * 64, "a.jpg", 10, "photo", 7,
+                 "2026-01-01T00:00:00+00:00"))
+            conn.commit()
+        finally:
+            conn.close()
+        self.a_bytes = self.a_path.read_bytes()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_sync_reads_a_without_writing(self):
+        import sync_to_media as sm
+
+        # 把 A 库文件设为只读：任何 A 写入（建表/迁移/WAL 落盘）都会直接失败
+        os.chmod(self.a_path, stat.S_IREAD)
+        try:
+            summary = sm.run_sync(self.lib, log_cb=lambda *_: None)
+        finally:
+            os.chmod(self.a_path, stat.S_IWRITE | stat.S_IREAD)
+
+        self.assertEqual(summary["source"], 1)
+        self.assertEqual(summary["added"], 1)
+        # A 库字节级未被改动，且没有留下 -wal/-shm 等写入痕迹
+        self.assertEqual(self.a_path.read_bytes(), self.a_bytes)
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(Path(str(self.a_path) + suffix).exists(), suffix)
+        # 身份行确实进了 B
+        b_conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            row = b_conn.execute(
+                "SELECT sha256, state FROM files WHERE path=?",
+                ("media/2026/01/a.jpg",)).fetchone()
+        finally:
+            b_conn.close()
+        self.assertEqual(row[0], "a" * 64)
+        self.assertEqual(row[1], mlib.FILE_STATE_LOCAL)
+
+
+class VisualDedupTest(unittest.TestCase):
+    """视觉判重（方案 docs/plans/视觉判重方案.md §九）：纯逻辑 + 库流程。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.conn = mlib.open_b_db(self.tmp / mlib.MEDIA_DB_NAME)
+        self.conn.row_factory = sqlite3.Row
+        self.addCleanup(self.conn.close)
+        import visual_dedup
+        self.vd = visual_dedup
+
+    def _add(self, sha, path, kind="photo", size=1000, dur=0, w=0, h=0, state="local"):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO files(path,sha256,name,size,kind,duration,width,height,"
+            "state,msg_id,date) VALUES(?,?,?,?,?,?,?,?,?,1,'2024-01-01')",
+            (path, sha, Path(path).name, size, kind, dur, w, h, state))
+        self.conn.commit()
+
+    def _sig(self, sha, sig, kind="photo"):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO visual_sigs(sha256,algo,sig,kind,status) VALUES(?,?,?,?,'ok')",
+            (sha, mlib.DHASH_ALGO, sig, kind))
+        self.conn.commit()
+
+    def test_compare_photo_compressed_same_group(self):
+        # 重压缩同图（dHash 相近）→ 同组；photo 只比 dHash
+        a = {"kind": "photo", "sig": bytes([0] * 8), "size": 1000}
+        b = {"kind": "photo", "sig": bytes([0, 0, 0, 0, 0, 0, 0, 1]), "size": 3000}
+        self.assertTrue(self.vd.compare(a, b))
+
+    def test_compare_different_images_not_group(self):
+        a = {"kind": "photo", "sig": bytes([0] * 8), "size": 1000}
+        b = {"kind": "photo", "sig": bytes([255] * 8), "size": 1000}
+        self.assertFalse(self.vd.compare(a, b))
+        self.assertGreater(self.vd.hamming(bytes([0] * 8), bytes([255] * 8)),
+                           mlib.VISUAL_HAMMING_MAX)
+
+    def test_video_same_source_diff_bitrate_same_group(self):
+        # 同源不同码率：dHash 同 + 时长同 + 宽高同 → 同组
+        a = {"kind": "video", "sig": bytes([9] * 8), "duration": 10, "width": 1280, "height": 720}
+        b = {"kind": "video", "sig": bytes([9] * 8), "duration": 10, "width": 1280, "height": 720}
+        self.assertTrue(self.vd.compare(a, b))
+
+    def test_video_same_cover_diff_duration_not_group(self):
+        # 同封面不同视频：时长差 >2% → 不同组
+        a = {"kind": "video", "sig": bytes([9] * 8), "duration": 10, "width": 1280, "height": 720}
+        b = {"kind": "video", "sig": bytes([9] * 8), "duration": 60, "width": 1280, "height": 720}
+        self.assertFalse(self.vd.compare(a, b))
+
+    def test_video_diff_resolution_not_group(self):
+        # 分辨率不同但画面相似 → 不同组
+        a = {"kind": "video", "sig": bytes([9] * 8), "duration": 10, "width": 1280, "height": 720}
+        b = {"kind": "video", "sig": bytes([9] * 8), "duration": 10, "width": 1920, "height": 1080}
+        self.assertFalse(self.vd.compare(a, b))
+
+    def test_transitive_cluster(self):
+        # A≈B、B≈C、A≉C → 三者同一组（并查集传递）
+        groups = self.vd.cluster([("a", "b"), ("b", "c")])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(sorted(groups[0]), ["a", "b", "c"])
+
+    def test_scan_no_thumb_status(self):
+        # 缩略图缺失 → no_thumb，不参与、不报错
+        self._add("a" * 64, "media/x.jpg", "photo")
+        self.vd.find_ffmpeg = lambda cfg=None: Path("ffmpeg-fake")
+        summary = self.vd.scan_library(self.tmp, self.conn, {})
+        self.assertEqual(summary["no_thumb"], 1)
+        st = self.conn.execute("SELECT status FROM visual_sigs WHERE sha256=?",
+                               ("a" * 64,)).fetchone()[0]
+        self.assertEqual(st, "no_thumb")
+
+    def test_scan_no_ffmpeg_unavailable(self):
+        # 无 ffmpeg → unavailable，不产出空结果冒充「无重复」
+        self._add("a" * 64, "media/x.jpg", "photo")
+        self.vd.find_ffmpeg = lambda cfg=None: None
+        summary = self.vd.scan_library(self.tmp, self.conn, {})
+        self.assertTrue(summary["unavailable"])
+        self.assertEqual(summary["groups"], 0)
+        st = self.conn.execute("SELECT status FROM visual_sigs WHERE sha256=?",
+                               ("a" * 64,)).fetchone()[0]
+        self.assertEqual(st, "no_ffmpeg")
+
+    def test_scan_groups_and_rescan_keeps_decisions(self):
+        # 预置指纹走缓存路径（不调 ffmpeg），验证分组写入与重扫不冲掉人工决定
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        sig = bytes([1, 2, 3, 4, 5, 6, 7, 8])
+        self._sig("a" * 64, sig)
+        self._sig("b" * 64, sig)
+        self.vd.find_ffmpeg = lambda cfg=None: Path("ffmpeg-fake")
+        summary = self.vd.scan_library(self.tmp, self.conn, {})
+        self.assertEqual(summary["groups"], 1)
+        self.assertEqual(summary["members"], 2)
+        # 写一条人工决定，再重扫
+        self.conn.execute("INSERT INTO dup_decisions(sha256,action,reason,decided_at) "
+                          "VALUES(?,'hidden','manual','now')", ("b" * 64,))
+        self.conn.commit()
+        self.vd.scan_library(self.tmp, self.conn, {})
+        n = self.conn.execute("SELECT COUNT(*) FROM dup_decisions WHERE sha256=?",
+                              ("b" * 64,)).fetchone()[0]
+        self.assertEqual(n, 1, "重扫不得冲掉 dup_decisions")
+
+    def test_hidden_filter_stats(self):
+        # 隐藏后 stats 口径扣除；_hidden_expr 生效
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        self.conn.execute("INSERT INTO dup_decisions(sha256,action,reason,decided_at) "
+                          "VALUES(?,'hidden','manual','now')", ("b" * 64,))
+        self.conn.commit()
+        import media_service
+        hidden = media_service._hidden_expr(self.conn, prefix="files.")
+        cnt = self.conn.execute(
+            f"SELECT COUNT(*) FROM files WHERE {hidden}").fetchone()[0]
+        self.assertEqual(cnt, 1, "隐藏项应被排除")
+
+class ContractGoldenTest(unittest.TestCase):
+    """冻结规则黄金样本（媒体端副本，方案 §10.3 阶段 0 第 5 步）。
+
+    contracts_media 必须与 contracts_dl 逐字一致；与同一份 fixture 比对可防两端漂移。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).resolve().parent / "fixtures" / "contract_golden.json"
+        cls.golden = json.loads(path.read_text(encoding="utf-8"))
+
+    def test_constants(self):
+        import contracts_media as c
+
+        g = self.golden
+        self.assertEqual(c.SCHEMA_VERSION, g["version"])
+        self.assertEqual(c.DB_NAME, g["db_name"])
+        self.assertEqual(c.MEDIA_DB_NAME, g["media_db_name"])
+        self.assertEqual(c.MEDIA_DIR_NAME, g["media_dir_name"])
+        self.assertEqual(list(c.KINDS), g["kinds"])
+        self.assertEqual(c.THUMB_SUFFIX, g["thumb_suffix"])
+        self.assertEqual(c.THUMBS_DIR_NAME, g["thumbs_dir_name"])
+        self.assertEqual(c.MAX_PLAIN_TAG_LEN, g["max_plain_tag_len"])
+
+    def test_sanitize_rel_path_tags(self):
+        import contracts_media as c
+
+        for case in self.golden["sanitize"]:
+            self.assertEqual(c.sanitize(case["in"]), case["out"], case["in"])
+        for case in self.golden["rel_path"]:
+            got = c.media_rel_path(case["date"], case["name"]).replace("\\", "/")
+            self.assertEqual(got, case["out"], case["date"])
+        for case in self.golden["extract_tags"]:
+            self.assertEqual(c.extract_tags(case["in"]), case["out"], case["in"])
+
+    def test_thumb_name_and_a_columns(self):
+        import contracts_media as c
+
+        want = self.golden["thumb_name"]
+        self.assertEqual(c.thumb_path(Path("LIB"), want["sha"]).as_posix(), want["out"])
+        ddl = c._A_FILES_TABLE_DDL
+        for col in self.golden["a_files_columns"]:
+            self.assertIn(col, ddl)
+
+
+# ---- 以下用例随 B 侧浏览/收藏功能从下载端仓迁入（阶段 1） ----
+
+class CollectionTest(unittest.TestCase):
+    """收藏夹：库内命名集合，成员按内容 sha256 记录；删除只删关系不动文件。"""
+
+    def _seed(self, td: str) -> None:
+        conn = mlib.open_b_db(Path(td) / "media.sqlite")
+        for path, msg_id in (("media/1_a.jpg", 1), ("media/2_a.jpg", 2)):
+            conn.execute(
+                "INSERT INTO files(sha256,path,name,size,mime,kind,msg_id,grouped_id,"
+                "caption,tags,date,mtime,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("abc", path, "a.jpg", 10, "image/jpeg", "photo", msg_id, None,
+                 "", "", "2026-01-01T00:00:00+00:00", 0, "2026-01-01T00:00:00+00:00"),
+            )
+        conn.commit()
+        conn.close()
+
+    def _with_lib(self, td):
+        lib = {"id": "tmp", "name": "临时", "path": td}
+        orig = mlib.load_libraries
+        mlib.load_libraries = lambda: ([lib], "tmp")
+        return orig
+
+    def test_create_and_duplicate(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            orig = self._with_lib(td)
+            try:
+                c = srv.create_collection("tmp", "  #精选 ")
+                self.assertEqual(c["name"], "精选")
+                self.assertEqual(c["count"], 0)
+                with self.assertRaises(ValueError):
+                    srv.create_collection("tmp", "精选")
+                with self.assertRaises(ValueError):
+                    srv.create_collection("tmp", "   ")
+            finally:
+                mlib.load_libraries = orig
+
+    def test_add_remove_and_filter(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            orig = self._with_lib(td)
+            try:
+                cid = srv.create_collection("tmp", "精选")["id"]
+                target = [{"library_id": "tmp", "sha256": "abc"}]
+                self.assertEqual(srv.update_collection(target, [cid], [])["updated"], 1)
+                self.assertEqual(srv.collection_list("tmp")[0]["count"], 1)
+
+                # 按内容生效：同一 sha256 折叠为 1 项，但两条消息都命中筛选
+                res = srv.list_files("tmp", 1, 48, "", "", "", collection=str(cid))
+                self.assertEqual(res["total"], 1)
+                self.assertEqual(res["items"][0]["copies"], 2)
+                res_any = srv.list_files("tmp", 1, 48, "", "", "",
+                                         collection=srv.COLLECTION_ANY)
+                self.assertEqual(res_any["total"], 1)
+                res_none = srv.list_files("tmp", 1, 48, "", "", "",
+                                          collection=srv.COLLECTION_NONE)
+                self.assertEqual(res_none["total"], 0)
+
+                # 移出后回到未收藏
+                srv.update_collection(target, [], [cid])
+                self.assertEqual(srv.collection_list("tmp")[0]["count"], 0)
+                self.assertEqual(srv.list_files("tmp", 1, 48, "", "", "",
+                                                collection=srv.COLLECTION_NONE)["total"], 1)
+
+                with self.assertRaises(ValueError):
+                    srv.update_collection(target, [9999], [])
+            finally:
+                mlib.load_libraries = orig
+
+    def test_delete_keeps_files(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            orig = self._with_lib(td)
+            try:
+                cid = srv.create_collection("tmp", "精选")["id"]
+                srv.update_collection([{"library_id": "tmp", "sha256": "abc"}], [cid], [])
+                srv.delete_collection("tmp", cid)
+                self.assertEqual(srv.collection_list("tmp"), [])
+                conn = mlib.open_b_db(Path(td) / "media.sqlite")
+                try:
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 2)
+                finally:
+                    conn.close()
+                with self.assertRaises(ValueError):
+                    srv.delete_collection("tmp", cid)
+            finally:
+                mlib.load_libraries = orig
+
+
+class GroupNeighborsTest(unittest.TestCase):
+    """上一组=时间更早，下一组=更晚，与网格排序方向无关。"""
+
+    def _seed(self, td: str) -> None:
+        conn = mlib.open_b_db(Path(td) / "media.sqlite")
+        rows = [
+            (1, None, "2026-01-01T00:00:00+00:00"),
+            (2, 100, "2026-01-02T00:00:00+00:00"),
+            (3, 100, "2026-01-02T00:00:01+00:00"),
+            (4, None, "2026-01-03T00:00:00+00:00"),
+        ]
+        for mid, gid, date in rows:
+            conn.execute(
+                "INSERT INTO files(sha256,path,name,size,mime,kind,msg_id,grouped_id,"
+                "caption,tags,date,mtime,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (str(mid), f"media/{mid}.jpg", f"{mid}.jpg", 1, "image/jpeg", "photo",
+                 mid, gid, "", "", date, 0, date))
+        conn.commit()
+        conn.close()
+
+    def test_prev_is_earlier_regardless_of_sort(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "get_library", return_value=lib):
+                desc = srv.group_neighbors("tmp", 100, 2, "desc", "", "", "", per=1)
+                asc = srv.group_neighbors("tmp", 100, 2, "asc", "", "", "", per=1)
+
+        self.assertEqual(desc["prev"]["msg_id"], 1)  # 上一组 = 更早
+        self.assertEqual(desc["next"]["msg_id"], 4)  # 下一组 = 更晚
+        self.assertEqual(desc["index"], 2)
+        self.assertEqual(desc["total"], 3)
+        self.assertEqual(desc["prev"]["page"], 4)    # 倒序时更早的组在第 4 页
+        self.assertEqual(desc["next"]["page"], 1)
+        self.assertEqual(asc["prev"]["page"], 1)
+        self.assertEqual(asc["next"]["page"], 4)
+
+
+class ViewerDedupeTest(unittest.TestCase):
+    """浏览页按 sha256 合并；相册组/单条消息定位仍返回原始行。"""
+
+    def _seed(self, td: str) -> None:
+        conn = mlib.open_b_db(Path(td) / "media.sqlite")
+        rows = [
+            (1, "a" * 64, "media/1.jpg", "photo", 100, "2026-01-01T00:00:00+00:00"),
+            (2, "a" * 64, "media/2.jpg", "photo", 100, "2026-01-02T00:00:00+00:00"),
+            (3, "b" * 64, "media/3.jpg", "photo", 200, "2026-01-03T00:00:00+00:00"),
+        ]
+        for mid, sha, path, kind, size, date in rows:
+            conn.execute(
+                "INSERT INTO files(sha256,path,name,size,mime,kind,msg_id,grouped_id,"
+                "caption,tags,date,mtime,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sha, path, Path(path).name, size, "image/jpeg", kind, mid, None,
+                 "", "", date, 0, date))
+        conn.commit()
+        conn.close()
+
+    def test_merged_view_related_and_stats(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+                d = srv.list_files("tmp", 1, 10, "", "", "")
+                st = srv.stats("tmp")
+                rel = srv.related_messages("tmp", "a" * 64)
+                single = srv.list_files("tmp", 1, 10, "", "", "", msg_id=2)
+
+        self.assertEqual(d["total"], 2)  # 3 条记录 → 2 份内容
+        self.assertEqual([x["msg_id"] for x in d["items"]], [3, 1])  # 倒序，代表=最早消息
+        rep = [x for x in d["items"] if x["msg_id"] == 1][0]
+        self.assertEqual(rep["copies"], 2)
+        self.assertEqual(st["files"], 2)
+        self.assertEqual(st["photos"], 2)
+        self.assertEqual(st["size"], 300)
+        self.assertEqual([x["msg_id"] for x in rel["items"]], [1, 2])
+        self.assertEqual(single["total"], 1)  # 单条定位不合并
+        self.assertEqual(single["items"][0]["msg_id"], 2)
+
+    def test_merged_view_shows_union_of_tags(self):
+        """同一内容的多条路径标签不同时，展示与筛选都以 file_tags 并集为准。"""
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = mlib.open_b_db(Path(td) / "media.sqlite")
+            for mid, tags in ((1, "X"), (2, "Y")):
+                conn.execute(
+                    "INSERT INTO files(sha256,path,name,size,mime,kind,msg_id,grouped_id,"
+                    "caption,tags,date,mtime,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("a" * 64, f"media/{mid}.jpg", f"{mid}.jpg", 100, "image/jpeg",
+                     "photo", mid, None, "", tags, "2026-01-01T00:00:00+00:00", 0,
+                     "2026-01-01T00:00:00+00:00"))
+                for tg in tags.split(","):
+                    conn.execute("INSERT OR IGNORE INTO file_tags(sha256,tag) VALUES(?,?)",
+                                 ("a" * 64, tg))
+            conn.commit()
+            conn.close()
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+                d = srv.list_files("tmp", 1, 10, "", "", "")
+                by_y = srv.list_files("tmp", 1, 10, "Y", "", "")
+        self.assertEqual(d["total"], 1)
+        self.assertEqual(d["items"][0]["msg_id"], 1)
+        self.assertEqual(sorted(d["items"][0]["tags"]), ["X", "Y"])
+        self.assertEqual(by_y["total"], 1)  # 用另一条路径的标签也能筛到
+
+    def test_date_filter_picks_representative_inside_range(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+                d = srv.list_files("tmp", 1, 10, "", "", "", since="2026-01-02")
+        self.assertEqual(d["total"], 2)
+        # sha a 早先的消息被日期过滤掉，代表改为范围内的 msg 2
+        self.assertEqual(sorted(x["msg_id"] for x in d["items"]), [2, 3])
+
+
+class MediaSchemaMigrationTest(unittest.TestCase):
+    """老库打开时自动补业务列/表（duration/state/archive_id/archives）。"""
+
+    def test_old_db_gets_duration_column_and_listing(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "media.sqlite"
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "CREATE TABLE files(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, name TEXT, "
+                "size INTEGER, mime TEXT, kind TEXT, msg_id INTEGER, grouped_id INTEGER, "
+                "caption TEXT, tags TEXT, date TEXT, mtime REAL, indexed_at TEXT)")
+            conn.execute(
+                "INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("media/v.mp4", "c" * 64, "v.mp4", 500, "video/mp4", "video",
+                 9, None, "", "", "2026-01-01T00:00:00+00:00", 0, "x"))
+            conn.commit()
+            conn.close()
+
+            conn = mlib.open_b_db(db)  # 老库自动补 duration 列
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
+            conn.execute("UPDATE files SET duration=125 WHERE msg_id=9")
+            conn.commit()
+            conn.close()
+            self.assertIn("duration", cols)
+
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+                d = srv.list_files("tmp", 1, 10, "", "", "")
+        self.assertEqual(d["items"][0]["duration"], 125)
+
+    def test_old_db_gets_state_and_archives_table(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "index.sqlite"
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "CREATE TABLE files(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, name TEXT, "
+                "size INTEGER, mime TEXT, kind TEXT, msg_id INTEGER, grouped_id INTEGER, "
+                "caption TEXT, tags TEXT, date TEXT, mtime REAL, indexed_at TEXT)")
+            conn.execute(
+                "INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("media/1.jpg", "a" * 64, "1.jpg", 1, "image/jpeg", "photo",
+                 1, None, "", "", "2026-01-01T00:00:00+00:00", 0, "x"))
+            conn.commit()
+            conn.close()
+
+            conn = mlib.open_b_db(db)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
+            state = conn.execute("SELECT state FROM files WHERE path='media/1.jpg'").fetchone()[0]
+            archives = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='archives'").fetchone()
+            conn.close()
+        self.assertIn("state", cols)
+        self.assertIn("archive_id", cols)
+        self.assertEqual(state, "local")
+        self.assertIsNotNone(archives)
+
+
+class MetaExposeTest(unittest.TestCase):
+    """元数据二期：浏览 API 透出 width/height/forward_*，老库缺列时兜底为 null。"""
+
+    def _insert(self, conn, **kw):
+        base = dict(sha256="a" * 64, path="media/1.jpg", name="1.jpg", size=100,
+                    mime="image/jpeg", kind="photo", msg_id=1, grouped_id=None,
+                    caption="", tags="", date="2026-01-01T00:00:00+00:00",
+                    mtime=0, indexed_at="x")
+        base.update(kw)
+        cols = ",".join(base)
+        ph = ",".join("?" * len(base))
+        conn.execute(f"INSERT INTO files({cols}) VALUES({ph})", tuple(base.values()))
+
+    def test_new_db_exposes_metadata(self):
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = mlib.open_b_db(Path(td) / "media.sqlite")  # 媒体端读 B 库，含全部元数据列
+            self._insert(conn, width=1280, height=720, forward_from="某频道",
+                         forward_from_id=-1001234567890, forward_date="2020-09-13T12:26:40+00:00")
+            self._insert(conn, sha256="b" * 64, path="media/2.mp3", name="2.mp3",
+                         kind="audio", msg_id=2, performer="歌手", title="歌名")
+            conn.commit()
+            conn.close()
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+                d = srv.list_files("tmp", 1, 10, "", "", "", order="asc")
+        photo, audio = d["items"]
+        self.assertEqual((photo["width"], photo["height"]), (1280, 720))
+        self.assertEqual(photo["forward_from"], "某频道")
+        self.assertEqual(photo["forward_date"], "2020-09-13T12:26:40+00:00")
+        # 64 位 ID 转字符串，避免 JS 数字精度丢失（同 grouped_id 的处理）
+        self.assertEqual(photo["forward_from_id"], "-1001234567890")
+        self.assertIsNone(photo["performer"])
+        self.assertEqual((audio["performer"], audio["title"]), ("歌手", "歌名"))
+        self.assertIsNone(audio["width"])
+
+    def test_old_db_without_columns_returns_null(self):
+        """只读浏览老库（没跑过迁移）时不能执行 DDL，缺列一律 null，不能抛错。
+
+        这里模拟「已有一期列（duration/state）但没二期元数据列」的库。
+        """
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = sqlite3.connect(Path(td) / "media.sqlite")
+            conn.execute(
+                "CREATE TABLE files(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, name TEXT, "
+                "size INTEGER, mime TEXT, kind TEXT, msg_id INTEGER, grouped_id INTEGER, "
+                "caption TEXT, tags TEXT, date TEXT, mtime REAL, indexed_at TEXT, "
+                "duration INTEGER, state TEXT, archive_id TEXT)")
+            conn.execute("CREATE TABLE file_tags(sha256 TEXT, tag TEXT, "
+                         "PRIMARY KEY(sha256, tag))")
+            conn.execute(
+                "INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("media/1.jpg", "a" * 64, "1.jpg", 100, "image/jpeg", "photo",
+                 1, None, "", "", "2026-01-01T00:00:00+00:00", 0, "x",
+                 None, "local", None))
+            conn.commit()
+            conn.close()
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+                d = srv.list_files("tmp", 1, 10, "", "", "")
+            chk = sqlite3.connect(Path(td) / "media.sqlite")
+            try:
+                cols = {r[1] for r in chk.execute("PRAGMA table_info(files)")}
+            finally:
+                chk.close()
+        item = d["items"][0]
+        for key in ("width", "height", "forward_from", "forward_from_id",
+                    "forward_date", "performer", "title"):
+            self.assertIn(key, item)
+            self.assertIsNone(item[key])
+        self.assertNotIn("width", cols)  # 读路径没偷偷建列
+

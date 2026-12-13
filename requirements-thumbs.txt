@@ -1,0 +1,12 @@
+# 缩略图兜底的可选依赖（方案见 docs/plans/缩略图兜底方案.md）。
+#
+# 不装也能跑：缺了它只是"没从 Telegram 拿到缩略图的视频无法本地抽帧"，
+# 归档门禁会按 archive_no_thumb_policy 记账（默认 warn 照常归档）。
+# wheel 自带 ffmpeg.exe（约 100MB），无需系统安装 ffmpeg。
+# 若本机已有 ffmpeg，也可以不装，改在 config.json 里写 "ffmpeg_path": "D:/path/to/ffmpeg.exe"
+# 或设置环境变量 FFMPEG_EXE。
+imageio-ffmpeg>=0.4.9
+
+# 视觉判重「清理」的可选依赖（方案见 docs/plans/视觉判重方案.md §4.6）。
+# 缺失时清理接口直接报错并提示安装，绝不回退成永久删除；隐藏/分组不受影响。
+Send2Trash>=1.8.2

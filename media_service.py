@@ -1,0 +1,2963 @@
+#!/usr/bin/env python3
+"""媒体服务：浏览/播放/打标/统计/冷归档/还原 + 库管理。
+
+    python media_service.py            # 默认 http://127.0.0.1:8766（局域网用本机 IP:8766）
+    python media_service.py --port 9000 --no-browser
+    python media_service.py --host 127.0.0.1   # 仅本机访问
+
+与下载器服务（server.py, 8765）并列，独立端口、互不依赖、可单独启停。
+本进程零 Telegram 依赖：只消费「库目录 + index.sqlite + 文件系统」，
+不 import 下载端模块。方案见 docs/plans/媒体库剥离方案.md（归档仓保留完整设计文档）。
+
+页面（各自闭环，侧边栏互链）：
+    /viewer.html    媒体浏览（默认首页）
+    /archive.html   冷归档与还原
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import socket
+import sqlite3
+import threading
+import time
+import urllib.parse
+import webbrowser
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import archive as cold_archive
+import migrate_library
+import media_store as ml
+import visual_dedup
+
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+
+UNTAGGED_TAG = "__untagged__"   # /api/files?tag=... 的哨兵值：筛选无标签文件
+COLLECTION_NONE = "__none__"    # /api/files?collection=... 的哨兵值：筛选未收藏文件
+COLLECTION_ANY = "__any__"      # 哨兵值：筛选已收藏（任意收藏夹）文件
+MESSAGES_NAME = "messages.jsonl"  # 库内消息记录（补标建议的相册判定用）
+
+
+# --------------------------------------------------------------------------- #
+# 媒体库解析辅助（库注册表与解析函数都在 media_store，此处直接复用）
+# --------------------------------------------------------------------------- #
+lan_addresses = ml.lan_addresses
+resolve_library = ml.resolve_library
+online_libraries = ml.online_libraries
+library_snapshot = ml.library_snapshot
+date_bounds = ml.date_bounds
+_connect = ml.connect_db
+_has_deleted_table = ml.has_deleted_table
+
+
+def load_records(path: Path) -> dict:
+    """读取库内 messages.jsonl（逐行 JSON）；文件不存在按空处理。"""
+    records: dict = {}
+    if not path.exists():
+        return records
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                records[rec["id"]] = rec
+            except (json.JSONDecodeError, KeyError):
+                continue
+    return records
+
+
+# --------------------------------------------------------------------------- #
+# 数据库查询（按媒体库）
+# --------------------------------------------------------------------------- #
+def _remote_deleted_expr(conn: sqlite3.Connection, prefix: str = "f.") -> str:
+    """「云端已删」标记表达式。deleted_messages 是纯 Telegram 语义（方案 §五），
+    只对 source='telegram'（或无 source 列的老库）生效；导入等其它来源恒为未删。"""
+    if not _has_deleted_table(conn):
+        return "0"
+    src = f"{prefix}source" if "source" in _file_columns(conn) else "'telegram'"
+    return (f"EXISTS(SELECT 1 FROM deleted_messages d WHERE d.msg_id={prefix}msg_id "
+            f"AND {src}='telegram')")
+
+
+META_COLS = ("width", "height", "forward_from", "forward_from_id",
+             "forward_date", "performer", "title",
+             "thumb_state", "thumb_source", "source")
+
+
+def _file_columns(conn: sqlite3.Connection) -> set[str]:
+    try:
+        return {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+    except sqlite3.DatabaseError:
+        return set()
+
+
+def _meta_select(conn: sqlite3.Connection, prefix: str = "f.") -> str:
+    cols = _file_columns(conn)
+    return "".join(f"{prefix}{c}," if c in cols else f"NULL AS {c}," for c in META_COLS)
+
+
+def _has_dup_decisions(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "dup_decisions")
+
+
+def _hidden_expr(conn: sqlite3.Connection, prefix: str = "f.") -> str:
+    """「被视觉判重隐藏/清理」过滤片段（方案 §4.5）。
+
+    存在性检查，表不存在（老库）时恒为真，兼容老库；作用于列表/统计/标签/关联四处
+    同口径，避免「列表隐藏了点进去还能看到」。归档候选不过滤（不传本片段）。
+    """
+    if not _has_dup_decisions(conn):
+        return "1"
+    return (f"NOT EXISTS(SELECT 1 FROM dup_decisions d "
+            f"WHERE d.sha256={prefix}sha256)")
+
+
+def _build_clause(tag: str, kind: str, q: str, since: str | None = None,
+                  until: str | None = None, grouped_id: int | None = None,
+                  msg_id: int | None = None,
+                  collection: str | None = None,
+                  hidden_expr: str | None = None) -> tuple[str, list]:
+    where, args = [], []
+    if hidden_expr and hidden_expr != "1":
+        where.append(hidden_expr)
+    if kind:
+        where.append("f.kind = ?")
+        args.append(kind)
+    if collection:
+        if collection == COLLECTION_NONE:
+            where.append(
+                "NOT EXISTS(SELECT 1 FROM collection_files cf WHERE cf.sha256=f.sha256)")
+        elif collection == COLLECTION_ANY:
+            where.append(
+                "EXISTS(SELECT 1 FROM collection_files cf WHERE cf.sha256=f.sha256)")
+        else:
+            where.append(
+                "EXISTS(SELECT 1 FROM collection_files cf "
+                "WHERE cf.sha256=f.sha256 AND cf.collection_id=?)")
+            try:
+                args.append(int(collection))
+            except (TypeError, ValueError):
+                args.append(-1)
+    if tag:
+        if tag == UNTAGGED_TAG:
+            where.append(
+                "NOT EXISTS(SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256)")
+        else:
+            where.append(
+                "EXISTS(SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256 AND t.tag=?)")
+            args.append(tag)
+    if q:
+        where.append("(f.name LIKE ? OR f.path LIKE ? OR f.caption LIKE ? OR f.tags LIKE ?)")
+        args.extend([f"%{q}%"] * 4)
+    if since:
+        where.append("f.date >= ?")
+        args.append(since)
+    if until:
+        where.append("f.date < ?")
+        args.append(until)
+    if grouped_id is not None:
+        where.append("f.grouped_id = ?")
+        args.append(grouped_id)
+    if msg_id is not None:
+        where.append("f.msg_id = ?")
+        args.append(msg_id)
+    return ("WHERE " + " AND ".join(where)) if where else "", args
+
+
+def _query_library(lib: dict, tag: str, kind: str, q: str,
+                   since: str | None = None, until: str | None = None,
+                   limit: int | None = None, offset: int = 0,
+                   desc: bool = True, grouped_id: int | None = None,
+                   msg_id: int | None = None,
+                   dedupe: bool = False,
+                   collection: str | None = None,
+                   include_hidden: bool = False) -> tuple[int, list[dict]]:
+    """查单个库：(匹配总数, 本页行)。limit=None 时只取总数。"""
+    db_path = ml.library_db_path(lib)
+    if not db_path.exists():
+        return 0, []
+    conn = _connect(db_path)
+    try:
+        has_coll = _has_table(conn, "collection_files")
+        hidden = None if include_hidden else _hidden_expr(conn)
+        clause, args = _build_clause(tag, kind, q, since, until, grouped_id, msg_id,
+                                     collection if has_coll else None,
+                                     hidden_expr=hidden)
+        order = "DESC" if desc else "ASC"
+        if dedupe:
+            total = conn.execute(
+                f"SELECT COUNT(DISTINCT f.sha256) FROM files f {clause}", args).fetchone()[0]
+        else:
+            total = conn.execute(f"SELECT COUNT(*) FROM files f {clause}", args).fetchone()[0]
+        rows: list = []
+        if limit is not None and total:
+            gone = _remote_deleted_expr(conn)
+            hidden_col = ("EXISTS(SELECT 1 FROM dup_decisions d WHERE d.sha256=f.sha256)"
+                          if _has_dup_decisions(conn) else "0")
+            where = clause[len("WHERE "):] if clause.startswith("WHERE ") else ""
+            rep = ("f.msg_id IN "
+                   f"(SELECT MIN(f.msg_id) FROM files f {clause} GROUP BY f.sha256)")
+            cond = f"WHERE ({where}) AND {rep}" if where else f"WHERE {rep}"
+            coll_expr = ("(SELECT GROUP_CONCAT(cf.collection_id, ',') FROM collection_files cf "
+                         "WHERE cf.sha256=f.sha256)" if has_coll else "NULL")
+            sql = (f"SELECT f.sha256,f.path,f.name,f.size,f.duration,f.mime,f.kind,f.msg_id,f.grouped_id,"
+                   f"f.caption,f.tags,f.date,{_meta_select(conn)}{gone} AS remote_deleted,"
+                   f"{hidden_col} AS hidden,"
+                   f"f.state,f.archive_id,"
+                   f"(SELECT COUNT(*) FROM files c WHERE c.sha256=f.sha256) AS copies,"
+                   f"(SELECT GROUP_CONCAT(ft.tag, ',') FROM file_tags ft "
+                   f"WHERE ft.sha256=f.sha256) AS tag_union,"
+                   f"{coll_expr} AS collection_union "
+                   f"FROM files f {cond if dedupe else clause} "
+                   f"ORDER BY f.date {order}, f.msg_id {order} LIMIT ? OFFSET ?")
+            sql_args = args + args if dedupe else args
+            rows = conn.execute(sql, sql_args + [limit, offset]).fetchall()
+    finally:
+        conn.close()
+    return total or 0, [dict(row) for row in rows]
+
+
+def _enrich(rows: list[dict], lib: dict) -> list[dict]:
+    """补 URL、标签数组、名称兜底与存在性；只对当前页做磁盘 stat。"""
+    out_dir = ml.library_out_dir(lib)
+    items = []
+    for item in rows:
+        is_text = item["kind"] == "text"
+        item["url"] = "" if is_text else (
+            "/media/" + lib["id"] + "/" + urllib.parse.quote(item["path"].replace("\\", "/")))
+        if "tag_union" in item:
+            raw_tags = item.pop("tag_union") or ""
+        else:
+            raw_tags = item["tags"] or ""
+        item["tags"] = [x for x in raw_tags.split(",") if x]
+        raw_coll = item.pop("collection_union", "") or ""
+        item["collection_ids"] = [int(x) for x in raw_coll.split(",") if x]
+        item["copies"] = int(item.pop("copies", 1) or 1)
+        item["duration"] = int(item["duration"]) if item.get("duration") else None
+        item["state"] = item.get("state") or "local"
+        item["archive_id"] = item.get("archive_id") or None
+        item["width"] = int(item["width"]) if item.get("width") else None
+        item["height"] = int(item["height"]) if item.get("height") else None
+        item["forward_from"] = item.get("forward_from") or None
+        item["forward_date"] = item.get("forward_date") or None
+        item["performer"] = item.get("performer") or None
+        item["title"] = item.get("title") or None
+        fwd_id = item.get("forward_from_id")
+        item["forward_from_id"] = str(fwd_id) if fwd_id else None
+        gid = item.get("grouped_id")
+        item["grouped_id"] = str(gid) if gid else None
+        if not item["name"]:
+            item["name"] = "(文本)" if is_text else Path(item["path"]).name
+        item["exists"] = True if is_text else (out_dir / item["path"]).exists()
+        item["has_thumb"] = (not is_text) and ml.has_thumb(out_dir, item["sha256"])
+        item["thumb"] = (f"/thumb/{lib['id']}/{item['sha256']}"
+                         if item["has_thumb"] else "")
+        item["thumb_state"] = item.get("thumb_state") or None
+        item["thumb_source"] = item.get("thumb_source") or None
+        item["source"] = item.get("source") or ml.SOURCE_TELEGRAM
+        item["hidden"] = bool(item.pop("hidden", 0))
+        item["library_id"] = lib["id"]
+        item["library_name"] = lib["name"]
+        items.append(item)
+    return items
+
+
+_HEAL_LOCK = threading.Lock()
+_HEAL_AT: dict[str, float] = {}
+_HEAL_INTERVAL = 15.0
+
+
+def _restore_running() -> bool:
+    try:
+        return RESTORE_JOB.snapshot().get("status") == "running"
+    except NameError:
+        return False
+
+
+def _heal_library(lib: dict) -> None:
+    """把库里卡死的 restoring 行自愈为 local/cold（按本地文件是否存在判定）。"""
+    lib_id = lib["id"]
+    now = time.monotonic()
+    with _HEAL_LOCK:
+        if now - _HEAL_AT.get(lib_id, 0.0) < _HEAL_INTERVAL:
+            return
+        _HEAL_AT[lib_id] = now
+    db_path = ml.library_db_path(lib)
+    if not db_path.exists():
+        return
+    try:
+        conn = _connect(db_path)
+        try:
+            cold_archive.heal_restoring_states(conn, ml.library_out_dir(lib))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q: str,
+               since: str | None = None, until: str | None = None,
+               order: str = "desc", grouped_id: int | None = None,
+               msg_id: int | None = None, collection: str | None = None,
+               include_hidden: bool = False) -> dict:
+    lib, is_all = resolve_library(library)
+    since, until = date_bounds(since, until)
+    desc = order != "asc"
+    libs = online_libraries() if is_all else [lib]
+    if not _restore_running():
+        for l in libs:
+            _heal_library(l)
+    page = max(1, page)
+    dedupe = grouped_id is None and msg_id is None
+
+    if is_all:
+        counted = [(l, _query_library(l, tag, kind, q, since, until,
+                                      grouped_id=grouped_id, msg_id=msg_id,
+                                      dedupe=dedupe, collection=collection,
+                                      include_hidden=include_hidden)[0])
+                   for l in libs]
+        total = sum(n for _, n in counted)
+        pages = max(1, (total + per - 1) // per) if total else 0
+        page = min(page, pages or 1)
+        offset = (page - 1) * per
+        merged: list[dict] = []
+        for l, n in counted:
+            if not n:
+                continue
+            _, rows = _query_library(l, tag, kind, q, since, until,
+                                     limit=offset + per, desc=desc,
+                                     grouped_id=grouped_id, msg_id=msg_id,
+                                     dedupe=dedupe, collection=collection,
+                                     include_hidden=include_hidden)
+            merged.extend(_enrich(rows, l))
+        merged.sort(key=lambda it: ((it.get("date") or ""), (it.get("msg_id") or 0)),
+                    reverse=desc)
+        items = merged[offset:offset + per]
+    else:
+        total, _ = _query_library(lib, tag, kind, q, since, until,
+                                  grouped_id=grouped_id, msg_id=msg_id,
+                                  dedupe=dedupe, collection=collection,
+                                  include_hidden=include_hidden)
+        pages = max(1, (total + per - 1) // per) if total else 0
+        page = min(page, pages or 1)
+        _, rows = _query_library(lib, tag, kind, q, since, until,
+                                 limit=per, offset=(page - 1) * per, desc=desc,
+                                 grouped_id=grouped_id, msg_id=msg_id,
+                                 dedupe=dedupe, collection=collection,
+                                 include_hidden=include_hidden)
+        items = _enrich(rows, lib)
+
+    return {"total": total, "page": page, "per": per, "pages": pages, "items": items}
+
+
+def related_messages(library: str | None, sha256: str) -> dict:
+    """同一内容 sha256 对应的全部消息记录。"""
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    db_path = ml.library_db_path(lib)
+    if not db_path.exists():
+        return {"library_id": lib["id"], "sha256": sha256, "items": []}
+    conn = _connect(db_path)
+    try:
+        gone = _remote_deleted_expr(conn)
+        hidden = _hidden_expr(conn)
+        rows = conn.execute(
+            f"SELECT f.msg_id,f.path,f.name,f.size,f.kind,f.date,f.grouped_id,"
+            f"{gone} AS remote_deleted FROM files f WHERE f.sha256=? AND {hidden} "
+            f"ORDER BY f.date ASC, f.msg_id ASC", (sha256,)).fetchall()
+    finally:
+        conn.close()
+    out_dir = ml.library_out_dir(lib)
+    items = []
+    for raw in rows:
+        item = dict(raw)
+        gid = item.get("grouped_id")
+        item["grouped_id"] = str(gid) if gid else None
+        item["exists"] = (out_dir / item["path"]).exists()
+        item["library_id"] = lib["id"]
+        item["library_name"] = lib["name"]
+        items.append(item)
+    return {"library_id": lib["id"], "sha256": sha256, "items": items}
+
+
+def _group_key(row: dict) -> str:
+    gid = row.get("grouped_id")
+    return f"g:{gid}" if gid else f"m:{row.get('msg_id')}"
+
+
+def group_neighbors(library: str | None, grouped_id: int | None, msg_id: int,
+                    order: str, tag: str, kind: str, q: str,
+                    since: str | None = None, until: str | None = None,
+                    per: int = 48) -> dict:
+    """当前组的时间前/后相邻组及所在页码。"""
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    db_path = ml.library_db_path(lib)
+    if not db_path.exists():
+        return {"prev": None, "next": None, "index": 0, "total": 0}
+    since, until = date_bounds(since, until)
+    conn = _connect(db_path)
+    try:
+        clause, args = _build_clause(tag, kind, q, since, until,
+                                     hidden_expr=_hidden_expr(conn))
+        rows = conn.execute(
+            f"SELECT f.msg_id,f.grouped_id FROM files f {clause} "
+            f"ORDER BY f.date ASC, f.msg_id ASC", args).fetchall()
+    finally:
+        conn.close()
+
+    groups: list[dict] = []
+    seen: set[str] = set()
+    for i, raw in enumerate(rows):
+        row = dict(raw)
+        k = _group_key(row)
+        if k in seen:
+            continue
+        seen.add(k)
+        groups.append({"key": k, "msg_id": row["msg_id"],
+                       "grouped_id": row["grouped_id"], "offset": i})
+
+    cur = f"g:{grouped_id}" if grouped_id else f"m:{msg_id}"
+    idx = next((i for i, g in enumerate(groups) if g["key"] == cur), -1)
+    row_count = len(rows)
+
+    def pack(g: dict | None) -> dict | None:
+        if g is None:
+            return None
+        gid = g["grouped_id"]
+        offset = g["offset"] if order == "asc" else row_count - 1 - g["offset"]
+        return {"msg_id": g["msg_id"],
+                "grouped_id": str(gid) if gid else None,
+                "page": offset // max(1, per) + 1}
+
+    return {
+        "prev": pack(groups[idx - 1]) if idx > 0 else None,
+        "next": pack(groups[idx + 1]) if 0 <= idx < len(groups) - 1 else None,
+        "index": idx + 1 if idx >= 0 else 0,
+        "total": len(groups),
+    }
+
+
+def _suggest_item(lib: dict, row: dict) -> dict:
+    kind = row["kind"]
+    return {
+        "library_id": lib["id"], "msg_id": int(row["msg_id"]),
+        "sha256": row["sha256"], "path": row["path"],
+        "name": row["name"] or Path(row["path"]).name, "kind": kind,
+        "url": "" if kind == "text" else (
+            "/media/" + lib["id"] + "/" + urllib.parse.quote(row["path"].replace("\\", "/"))),
+    }
+
+
+def _library_tag_suggestions(lib: dict) -> list[dict]:
+    """单库扫描相册续组候选（保守判定）。"""
+    out_dir = ml.library_out_dir(lib)
+    records = load_records(out_dir / MESSAGES_NAME)
+    db_path = ml.library_db_path(lib)
+    if not records or not db_path.exists():
+        return []
+    conn = _connect(db_path)
+    try:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT msg_id,sha256,path,name,kind,tags FROM files").fetchall()]
+    finally:
+        conn.close()
+    by_msg = {int(r["msg_id"]): r for r in rows}
+
+    groups: dict[str, dict] = {}
+    order: list[dict] = []
+    for mid, rec in records.items():
+        gid = rec.get("grouped_id")
+        key = f"g:{gid}" if gid else f"m:{mid}"
+        g = groups.get(key)
+        if g is None:
+            g = {"key": key, "gid": gid or None, "ids": [], "kinds": set(),
+                 "files": [], "tags": set(), "cap": False}
+            groups[key] = g
+            order.append(g)
+        g["ids"].append(int(mid))
+        g["kinds"].add(rec.get("kind"))
+        if rec.get("caption"):
+            g["cap"] = True
+        f = by_msg.get(int(mid))
+        if f:
+            g["files"].append(f)
+            g["tags"].update(x for x in (f["tags"] or "").split(",") if x)
+
+    for g in groups.values():
+        g["ids"].sort()
+        g["first"], g["last"], g["count"] = g["ids"][0], g["ids"][-1], len(g["ids"])
+    order.sort(key=lambda g: g["first"])
+
+    suggestions: list[dict] = []
+    for a, b in zip(order, order[1:]):
+        if not a["tags"] or b["cap"]:
+            continue
+        if a["kinds"] != b["kinds"] or b["kinds"] - {"video", "photo"}:
+            continue
+        gap = b["first"] - a["last"]
+        if gap < 0 or gap > 10 or b["count"] < 2:
+            continue
+        untagged = [x for x in b["files"] if not (x["tags"] or "").strip()]
+        if not untagged:
+            continue
+        cover = next((x for x in a["files"] if x["kind"] in ("photo", "video")), None)
+        from_items = sorted((_suggest_item(lib, x) for x in a["files"]),
+                            key=lambda x: x["msg_id"])
+        to_all = sorted((_suggest_item(lib, x) for x in b["files"]),
+                        key=lambda x: x["msg_id"])
+        items = sorted((_suggest_item(lib, x) for x in untagged),
+                       key=lambda x: x["msg_id"])
+        suggestions.append({
+            "id": f"{lib['id']}:{a['key']}:{b['key']}",
+            "library_id": lib["id"], "library_name": lib["name"],
+            "tags": sorted(a["tags"]),
+            "from": {"grouped_id": str(a["gid"]) if a["gid"] else None,
+                     "msg_id": a["first"], "count": a["count"],
+                     "downloaded": len(a["files"]),
+                     "cover": _suggest_item(lib, cover)["url"] if cover else "",
+                     "items": from_items},
+            "to": {"grouped_id": str(b["gid"]) if b["gid"] else None,
+                   "msg_id": b["first"], "count": b["count"],
+                   "downloaded": len(b["files"]),
+                   "already": len(b["files"]) - len(untagged),
+                   "items": items, "preview_items": to_all},
+        })
+    return suggestions
+
+
+def tag_suggestions(library: str | None) -> dict:
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else ([lib] if lib else [])
+    dismissed = _load_dismissed_suggestions()
+    out: list[dict] = []
+    for l in libs:
+        out.extend(_library_tag_suggestions(l))
+    out = [s for s in out if s["id"] not in dismissed]
+    out.sort(key=lambda s: s["to"]["msg_id"])
+    if is_all or not lib:
+        scoped = len(dismissed)
+    else:
+        prefix = f"{lib['id']}:"
+        scoped = sum(1 for x in dismissed if x.startswith(prefix))
+    return {"count": len(out), "suggestions": out, "dismissed": scoped}
+
+
+SUGGEST_DISMISSED_PATH = BASE_DIR / "tag_suggestions_dismissed.json"
+_SUGGEST_LOCK = threading.Lock()
+
+
+def _load_dismissed_suggestions() -> set[str]:
+    try:
+        data = json.loads(SUGGEST_DISMISSED_PATH.read_text(encoding="utf-8"))
+        return {str(x) for x in data if x}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _save_dismissed_suggestions(ids: set[str]) -> None:
+    tmp = SUGGEST_DISMISSED_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(sorted(ids), ensure_ascii=False), encoding="utf-8")
+    tmp.replace(SUGGEST_DISMISSED_PATH)
+
+
+def dismiss_suggestions(ids: list[str]) -> dict:
+    with _SUGGEST_LOCK:
+        cur = _load_dismissed_suggestions()
+        before = len(cur)
+        cur.update(str(x) for x in ids if x)
+        if len(cur) != before:
+            _save_dismissed_suggestions(cur)
+        return {"dismissed": len(cur), "added": len(cur) - before}
+
+
+def restore_dismissed_suggestions(library: str | None) -> dict:
+    lib, is_all = resolve_library(library)
+    prefix = "" if is_all or not lib else f"{lib['id']}:"
+    with _SUGGEST_LOCK:
+        cur = _load_dismissed_suggestions()
+        keep = ({x for x in cur if not x.startswith(prefix)} if prefix else set())
+        removed = len(cur) - len(keep)
+        if removed:
+            _save_dismissed_suggestions(keep)
+        return {"dismissed": len(keep), "restored": removed}
+
+
+_TAG_LOCK = threading.Lock()
+TAG_VERSION_KEEP = 100
+
+
+def normalize_tag(raw) -> str | None:
+    # 规范化口径统一定义在 media_store.normalize_tag，导入器与打标共用一份实现
+    return ml.normalize_tag(raw)
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _ensure_tag_versions(conn: sqlite3.Connection) -> None:
+    conn.executescript(ml.TAG_VERSIONS_DDL)
+
+
+def _tags_of(conn: sqlite3.Connection, sha: str) -> list[str]:
+    return [r[0] for r in conn.execute(
+        "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", (sha,))]
+
+
+def _write_tags(conn: sqlite3.Connection, sha: str, tags: list[str]) -> list[str]:
+    """覆盖某 sha 的全部标签：展开祖先后写 file_tags，并同步 files.tags 展示列。"""
+    conn.execute("DELETE FROM file_tags WHERE sha256=?", (sha,))
+    final = ml.write_file_tags(conn, sha, tags)
+    conn.execute("UPDATE files SET tags=? WHERE sha256=?", (",".join(final), sha))
+    return final
+
+
+def _record_version(conn: sqlite3.Connection, action: str, added: list[str],
+                    removed: list[str], changes: dict) -> int:
+    cur = conn.execute(
+        "INSERT INTO tag_versions(created_at, action, added, removed, changes, affected) "
+        "VALUES(?,?,?,?,?,?)",
+        (datetime.now().isoformat(timespec="seconds"), action,
+         json.dumps(added, ensure_ascii=False), json.dumps(removed, ensure_ascii=False),
+         json.dumps(changes, ensure_ascii=False), len(changes)),
+    )
+    conn.execute(
+        "DELETE FROM tag_versions WHERE id NOT IN "
+        "(SELECT id FROM tag_versions ORDER BY id DESC LIMIT ?)", (TAG_VERSION_KEEP,))
+    return cur.lastrowid
+
+
+def update_tags(targets: list[dict], add: list[str], remove: list[str]) -> dict:
+    groups: dict[str, set[str]] = {}
+    for it in targets:
+        lid, sha = it.get("library_id"), it.get("sha256")
+        if lid and sha:
+            groups.setdefault(str(lid), set()).add(str(sha))
+    if not groups:
+        raise ValueError("没有可更新的文件")
+
+    changed = 0
+    with _TAG_LOCK:
+        for lid, shas in groups.items():
+            lib = ml.get_library(lid)
+            if lib is None:
+                raise ValueError(f"媒体库不存在：{lid}")
+            db_path = ml.library_db_path(lib)
+            if not db_path.exists():
+                raise ValueError(f"媒体库索引不存在：{lib['name']}")
+            conn = sqlite3.connect(db_path, timeout=6)
+            try:
+                with conn:
+                    _ensure_tag_versions(conn)
+                    changes: dict[str, dict] = {}
+                    for sha in sorted(shas):
+                        before = _tags_of(conn, sha)
+                        kept = [x for x in before if x not in remove]
+                        # 展开祖先补全层级；remove 的标签即使作为祖先也不再补回
+                        after = [t for t in ml.expand_tags(kept + list(add)) if t not in remove]
+                        if after == before:
+                            continue
+                        _write_tags(conn, sha, after)
+                        changes[sha] = {"before": before, "after": after}
+                        changed += 1
+                    if changes:
+                        _record_version(conn, "update", add, remove, changes)
+            finally:
+                conn.close()
+    return {"updated": changed, "libraries": len(groups)}
+
+
+def delete_tag(library: str | None, tag: str) -> dict:
+    """删除标签「本级」；其子标签去掉前缀改名升根（A/B → B、A/B/C → B/C）。
+
+    只删标签关系，不动文件。改名的子标签写 tag_aliases，供后续 caption 同步防复活。
+    """
+    tag = normalize_tag(tag)
+    if not tag:
+        raise ValueError("标签为空")
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else ([lib] if lib else [])
+    if not libs:
+        raise ValueError("没有可用的媒体库")
+
+    prefix = tag + ml.TAG_SEP
+    removed = 0
+    children = 0
+    hit_libs = 0
+    with _TAG_LOCK:
+        for l in libs:
+            db_path = ml.library_db_path(l)
+            if not db_path.exists():
+                continue
+            conn = sqlite3.connect(db_path, timeout=6)
+            try:
+                with conn:
+                    _ensure_tag_versions(conn)
+                    conn.executescript(ml.TAG_ALIASES_DDL)
+                    # 受影响内容：本级 + 所有子标签（substr 精确前缀，避免 LIKE 通配符误伤）
+                    shas = [r[0] for r in conn.execute(
+                        "SELECT DISTINCT sha256 FROM file_tags "
+                        "WHERE tag=? OR substr(tag,1,?)=?", (tag, len(prefix), prefix))]
+                    renamed: dict[str, str] = {}
+                    changes: dict[str, dict] = {}
+                    for sha in shas:
+                        before = _tags_of(conn, sha)
+                        after: list[str] = []
+                        for t in before:
+                            if t == tag:
+                                continue  # 删本级
+                            if t.startswith(prefix):
+                                new = ml.normalize_tag(t[len(prefix):])
+                                if not new:
+                                    continue
+                                renamed[t] = new
+                                after.extend(ml.tag_lineage(new))
+                            else:
+                                after.append(t)
+                        after = list(dict.fromkeys(after))
+                        if after == before:
+                            continue
+                        _write_tags(conn, sha, after)
+                        changes[sha] = {"before": before, "after": after}
+                    if changes:
+                        for src, target in renamed.items():
+                            conn.execute(
+                                "INSERT OR REPLACE INTO tag_aliases(src, target, created_at) "
+                                "VALUES(?,?,?)",
+                                (src, target, datetime.now().isoformat(timespec="seconds")))
+                        _record_version(conn, "delete", [], [tag], changes)
+                        removed += len(changes)
+                        children += len(renamed)
+                        hit_libs += 1
+            finally:
+                conn.close()
+    return {"removed": removed, "children": children,
+            "libraries": hit_libs, "tag": tag}
+
+
+def reparent_tag(library: str | None, tag: str, parent: str,
+                 confirm: bool = False) -> dict:
+    """把标签 T 及其整个子树挂到 P 之下：T → P/末段(T)，T/... 前缀整体替换。
+
+    匹配口径是整条标签前缀（tag = T 或 tag LIKE T || '/%'），不是末段同名，
+    因此 A/B 不会被 reparent('B') 波及（方案 §3.3）。
+    confirm=False 只预演返回 {affected, groups}；True 才写库并记版本/别名。
+    """
+    tag = normalize_tag(tag)
+    parent = normalize_tag(parent)
+    if not tag:
+        raise ValueError("标签为空")
+    if not parent:
+        raise ValueError("上级标签为空")
+    if parent == tag:
+        raise ValueError("上级标签不能与自身相同")
+    if parent.startswith(tag + ml.TAG_SEP):
+        raise ValueError("不能把标签挂到自己的子孙之下")
+    leaf = tag.split(ml.TAG_SEP)[-1]
+    new_root = parent + ml.TAG_SEP + leaf
+    if len(tag.split(ml.TAG_SEP)) + len(parent.split(ml.TAG_SEP)) > ml.MAX_TAG_DEPTH:
+        raise ValueError(f"迁级后层级会超过 {ml.MAX_TAG_DEPTH} 层，已拒绝")
+
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else ([lib] if lib else [])
+    if not libs:
+        raise ValueError("没有可用的媒体库")
+
+    prefix = tag + ml.TAG_SEP
+    affected = 0
+    groups: set = set()
+    hit_libs = 0
+    with _TAG_LOCK:
+        for l in libs:
+            db_path = ml.library_db_path(l)
+            if not db_path.exists():
+                continue
+            conn = sqlite3.connect(db_path, timeout=6)
+            try:
+                with conn:
+                    _ensure_tag_versions(conn)
+                    conn.executescript(ml.TAG_ALIASES_DDL)
+                    shas = [r[0] for r in conn.execute(
+                        "SELECT DISTINCT sha256 FROM file_tags "
+                        "WHERE tag=? OR substr(tag,1,?)=?", (tag, len(prefix), prefix))]
+                    if shas:
+                        ph = ",".join("?" * len(shas))
+                        for (gid,) in conn.execute(
+                                "SELECT DISTINCT grouped_id FROM files WHERE sha256 IN "
+                                f"({ph}) AND grouped_id IS NOT NULL", shas):
+                            groups.add(gid)
+                    affected += len(shas)
+                    if not confirm or not shas:
+                        continue
+                    aliases: dict[str, str] = {}
+                    changes: dict[str, dict] = {}
+                    for sha in shas:
+                        before = _tags_of(conn, sha)
+                        out: list[str] = []
+                        for t in before:
+                            if t == tag:
+                                new = new_root
+                            elif t.startswith(prefix):
+                                new = new_root + ml.TAG_SEP + t[len(prefix):]
+                            else:
+                                out.append(t)
+                                continue
+                            aliases[t] = new
+                            out.extend(ml.tag_lineage(new))
+                        out = list(dict.fromkeys(out))
+                        if out == before:
+                            continue
+                        _write_tags(conn, sha, out)
+                        changes[sha] = {"before": before, "after": out}
+                    if changes:
+                        for src, target in aliases.items():
+                            conn.execute(
+                                "INSERT OR REPLACE INTO tag_aliases(src, target, created_at) "
+                                "VALUES(?,?,?)",
+                                (src, target, datetime.now().isoformat(timespec="seconds")))
+                        _record_version(conn, "reparent", [new_root], [tag], changes)
+                        hit_libs += 1
+            finally:
+                conn.close()
+    return {"affected": affected, "groups": len(groups),
+            "libraries": hit_libs, "tag": tag, "parent": parent, "confirm": confirm}
+
+
+def tag_versions(library: str | None, limit: int = TAG_VERSION_KEEP) -> list[dict]:
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else [lib]
+    out: list[dict] = []
+    for l in libs:
+        db_path = ml.library_db_path(l)
+        if not db_path.exists():
+            continue
+        conn = _connect(db_path)
+        try:
+            if not _has_table(conn, "tag_versions"):
+                continue
+            rows = conn.execute(
+                "SELECT id, created_at, action, added, removed, affected "
+                "FROM tag_versions ORDER BY id DESC LIMIT ?", (limit,),
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            out.append({
+                "id": row["id"],
+                "created_at": row["created_at"],
+                "action": row["action"],
+                "added": json.loads(row["added"] or "[]"),
+                "removed": json.loads(row["removed"] or "[]"),
+                "affected": row["affected"] or 0,
+                "library_id": l["id"],
+                "library_name": l["name"],
+            })
+    out.sort(key=lambda v: (v["created_at"] or "", v["id"]), reverse=True)
+    return out[:limit]
+
+
+def restore_tag_version(library_id: str, version_id: int) -> dict:
+    lib = ml.get_library(library_id)
+    if lib is None:
+        raise ValueError(f"媒体库不存在：{library_id}")
+    db_path = ml.library_db_path(lib)
+    if not db_path.exists():
+        raise ValueError(f"媒体库索引不存在：{lib['name']}")
+
+    with _TAG_LOCK:
+        conn = sqlite3.connect(db_path, timeout=6)
+        try:
+            with conn:
+                _ensure_tag_versions(conn)
+                if not conn.execute(
+                        "SELECT 1 FROM tag_versions WHERE id=?", (version_id,)).fetchone():
+                    raise ValueError("该版本不存在或已被清理")
+                rows = conn.execute(
+                    "SELECT changes FROM tag_versions WHERE id>=? ORDER BY id DESC",
+                    (version_id,),
+                ).fetchall()
+                target: dict[str, list[str]] = {}
+                for row in rows:
+                    for sha, ch in json.loads(row[0] or "{}").items():
+                        target[sha] = list(ch.get("before") or [])
+                changes: dict[str, dict] = {}
+                for sha, tags in target.items():
+                    tags = ml.expand_tags(tags)  # 回放旧版本也统一补全祖先，防带回平铺旧值
+                    before = _tags_of(conn, sha)
+                    if before == tags:
+                        continue
+                    _write_tags(conn, sha, tags)
+                    changes[sha] = {"before": before, "after": tags}
+                new_id = _record_version(conn, "restore", [], [], changes) if changes else None
+        finally:
+            conn.close()
+    return {"restored": len(changes), "version": new_id, "library_id": library_id}
+
+
+def collection_list(library: str | None) -> list[dict]:
+    """列出库内收藏夹及其内容数。"""
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else [lib]
+    merged: dict[str, dict] = {}
+    for l in libs:
+        db_path = ml.library_db_path(l)
+        if not db_path.exists():
+            continue
+        conn = _connect(db_path)
+        try:
+            if not _has_table(conn, "collections"):
+                continue
+            rows = conn.execute(
+                "SELECT c.id, c.name, c.created_at, "
+                "(SELECT COUNT(*) FROM collection_files cf WHERE cf.collection_id=c.id) AS n "
+                "FROM collections c ORDER BY c.id ASC").fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            key = f"{l['id']}:{row['id']}"
+            merged[key] = {"id": row["id"], "name": row["name"],
+                           "created_at": row["created_at"], "count": row["n"] or 0,
+                           "library_id": l["id"], "library_name": l["name"]}
+    return list(merged.values())
+
+
+def create_collection(library: str | None, name: str) -> dict:
+    """新建收藏夹。名字为空或重名时报错。"""
+    clean = normalize_tag(name)
+    if not clean:
+        raise ValueError("收藏夹名称不能为空")
+    lib = ml.get_library(library) if library else None
+    if library and lib is None:
+        raise ValueError("请先选择一个具体的媒体库")
+    lib = lib or ml.active_library()
+    db_path = ml.library_db_path(lib)
+    if not db_path.exists():
+        raise ValueError(f"媒体库索引不存在：{lib['name']}")
+    with _TAG_LOCK:
+        conn = sqlite3.connect(db_path, timeout=6)
+        try:
+            with conn:
+                conn.executescript(ml.COLLECTIONS_DDL)
+                exists = conn.execute(
+                    "SELECT id FROM collections WHERE name=?", (clean,)).fetchone()
+                if exists:
+                    raise ValueError(f"收藏夹已存在：{clean}")
+                cur = conn.execute(
+                    "INSERT INTO collections(name, created_at) VALUES(?,?)",
+                    (clean, datetime.now().isoformat(timespec="seconds")))
+                new_id = cur.lastrowid
+        finally:
+            conn.close()
+    return {"id": new_id, "name": clean, "count": 0,
+            "library_id": lib["id"], "library_name": lib["name"]}
+
+
+def delete_collection(library: str | None, collection_id: int) -> dict:
+    """删除收藏夹：只删关系行，不动 files / 磁盘文件。"""
+    lib = ml.get_library(library) if library else None
+    if library and lib is None:
+        raise ValueError("请先选择一个具体的媒体库")
+    lib = lib or ml.active_library()
+    db_path = ml.library_db_path(lib)
+    if not db_path.exists():
+        raise ValueError(f"媒体库索引不存在：{lib['name']}")
+    with _TAG_LOCK:
+        conn = sqlite3.connect(db_path, timeout=6)
+        try:
+            with conn:
+                conn.executescript(ml.COLLECTIONS_DDL)
+                row = conn.execute(
+                    "SELECT name FROM collections WHERE id=?", (collection_id,)).fetchone()
+                if not row:
+                    raise ValueError("收藏夹不存在")
+                name = row[0]
+                conn.execute("DELETE FROM collection_files WHERE collection_id=?",
+                             (collection_id,))
+                conn.execute("DELETE FROM collections WHERE id=?", (collection_id,))
+        finally:
+            conn.close()
+    return {"deleted": True, "id": collection_id, "name": name}
+
+
+def update_collection(targets: list[dict], add: list[int], remove: list[int]) -> dict:
+    """把内容（sha256）加入 / 移出收藏夹。按内容生效，与打标同口径。"""
+    groups: dict[str, set[str]] = {}
+    for it in targets:
+        lid, sha = it.get("library_id"), it.get("sha256")
+        if lid and sha:
+            groups.setdefault(str(lid), set()).add(str(sha))
+    if not groups:
+        raise ValueError("没有可操作的文件")
+    add_ids = [int(x) for x in add if str(x).strip()]
+    rm_ids = [int(x) for x in remove if str(x).strip()]
+    if not add_ids and not rm_ids:
+        raise ValueError("请选择要加入或移出的收藏夹")
+
+    changed = 0
+    with _TAG_LOCK:
+        for lid, shas in groups.items():
+            lib = ml.get_library(lid)
+            if lib is None:
+                raise ValueError(f"媒体库不存在：{lid}")
+            db_path = ml.library_db_path(lib)
+            if not db_path.exists():
+                raise ValueError(f"媒体库索引不存在：{lib['name']}")
+            conn = sqlite3.connect(db_path, timeout=6)
+            try:
+                with conn:
+                    conn.executescript(ml.COLLECTIONS_DDL)
+                    known = {r[0] for r in conn.execute("SELECT id FROM collections")}
+                    for cid in add_ids + rm_ids:
+                        if cid not in known:
+                            raise ValueError(f"收藏夹不存在：{cid}")
+                    now = datetime.now().isoformat(timespec="seconds")
+                    for sha in sorted(shas):
+                        hit = False
+                        for cid in add_ids:
+                            cur = conn.execute(
+                                "INSERT OR IGNORE INTO collection_files"
+                                "(collection_id, sha256, added_at) VALUES(?,?,?)",
+                                (cid, sha, now))
+                            hit = hit or cur.rowcount > 0
+                        for cid in rm_ids:
+                            cur = conn.execute(
+                                "DELETE FROM collection_files "
+                                "WHERE collection_id=? AND sha256=?", (cid, sha))
+                            hit = hit or cur.rowcount > 0
+                        if hit:
+                            changed += 1
+            finally:
+                conn.close()
+    return {"updated": changed, "libraries": len(groups)}
+
+
+def tag_counts(library: str | None) -> list[dict]:
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else [lib]
+    merged: dict[str, int] = {}
+    for l in libs:
+        db_path = ml.library_db_path(l)
+        if not db_path.exists():
+            continue
+        conn = _connect(db_path)
+        try:
+            sql = ("SELECT tag, COUNT(*) AS n FROM file_tags "
+                   "WHERE NOT EXISTS(SELECT 1 FROM dup_decisions d "
+                   "WHERE d.sha256=file_tags.sha256)" if _has_dup_decisions(conn)
+                   else "SELECT tag, COUNT(*) AS n FROM file_tags")
+            sql += " GROUP BY tag"
+            for row in conn.execute(sql):
+                merged[row["tag"]] = merged.get(row["tag"], 0) + (row["n"] or 0)
+        finally:
+            conn.close()
+    return [{"tag": tg, "count": n} for tg, n in sorted(merged.items(), key=lambda x: (-x[1], x[0]))]
+
+
+def stats(library: str | None) -> dict:
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else [lib]
+    agg = {"files": 0, "size": 0, "videos": 0, "photos": 0,
+           "cold_files": 0, "cold_size": 0, "hidden_files": 0, "hidden_size": 0}
+    tag_set: set[str] = set()
+    for l in libs:
+        db_path = ml.library_db_path(l)
+        if not db_path.exists():
+            continue
+        conn = _connect(db_path)
+        try:
+            hidden = _hidden_expr(conn, prefix="files.")
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT sha256) c, "
+                "(SELECT COALESCE(SUM(size),0) FROM (SELECT size FROM files "
+                f"WHERE {hidden} GROUP BY sha256)) s, "
+                "COUNT(DISTINCT CASE WHEN kind='video' THEN sha256 END) v, "
+                "COUNT(DISTINCT CASE WHEN kind='photo' THEN sha256 END) p "
+                f"FROM files WHERE {hidden}"
+            ).fetchone()
+            agg["files"] += row["c"] or 0
+            agg["size"] += row["s"] or 0
+            agg["videos"] += row["v"] or 0
+            agg["photos"] += row["p"] or 0
+            try:
+                cold = conn.execute(
+                    "SELECT COUNT(DISTINCT sha256) c, "
+                    "(SELECT COALESCE(SUM(size),0) FROM "
+                    "(SELECT size FROM files WHERE state='cold' "
+                    f"AND {hidden} GROUP BY sha256)) s "
+                    f"FROM files WHERE state='cold' AND {hidden}").fetchone()
+                agg["cold_files"] += cold["c"] or 0
+                agg["cold_size"] += cold["s"] or 0
+            except sqlite3.DatabaseError:
+                pass
+            if _has_dup_decisions(conn):
+                hid = conn.execute(
+                    "SELECT COUNT(DISTINCT sha256) c, "
+                    "(SELECT COALESCE(SUM(size),0) FROM (SELECT size FROM files "
+                    "WHERE sha256 IN (SELECT sha256 FROM dup_decisions) GROUP BY sha256)) s "
+                    "FROM files WHERE sha256 IN (SELECT sha256 FROM dup_decisions)"
+                ).fetchone()
+                agg["hidden_files"] += hid["c"] or 0
+                agg["hidden_size"] += hid["s"] or 0
+            for (tg,) in conn.execute("SELECT DISTINCT tag FROM file_tags").fetchall():
+                tag_set.add(tg)
+        finally:
+            conn.close()
+    agg["tags"] = len(tag_set)
+    return agg
+
+
+# --------------------------------------------------------------------------- #
+# 库迁移合并
+# --------------------------------------------------------------------------- #
+class Migrate:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.status = "idle"
+        self.message = ""
+        self.error = None
+        self.logs: list[str] = []
+        self.started_at = None
+        self.finished_at = None
+
+    def begin(self) -> None:
+        with self.lock:
+            self.status = "running"
+            self.message = "迁移进行中..."
+            self.error = None
+            self.logs = []
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.finished_at = None
+
+    def log(self, msg) -> None:
+        with self.lock:
+            self.logs.append(str(msg))
+            if len(self.logs) > 400:
+                self.logs = self.logs[-400:]
+
+    def finish(self, error: str | None = None) -> None:
+        with self.lock:
+            self.status = "error" if error else "done"
+            self.error = error
+            self.message = "迁移失败" if error else "迁移完成"
+            self.finished_at = datetime.now().isoformat(timespec="seconds")
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"status": self.status, "message": self.message, "error": self.error,
+                    "logs": list(self.logs), "started_at": self.started_at,
+                    "finished_at": self.finished_at}
+
+
+MIGRATE = Migrate()
+
+
+def run_migration_job(source: str, target: str, copy: bool, verify_hash: bool) -> None:
+    MIGRATE.begin()
+
+    def worker():
+        try:
+            migrate_library.run_migration(source, target, copy=copy,
+                                          verify_hash=verify_hash, log_cb=MIGRATE.log)
+            MIGRATE.finish()
+        except Exception as exc:
+            MIGRATE.log(f"错误：{exc}")
+            MIGRATE.finish(str(exc))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+# --------------------------------------------------------------------------- #
+# 冷归档 / 还原任务（进程内互斥）
+# --------------------------------------------------------------------------- #
+class ArchiveJob:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.status = "idle"
+        self.message = ""
+        self.error = None
+        self.progress: dict = {}
+        self.summary: dict | None = None
+        self.started_at = None
+        self.finished_at = None
+
+    @property
+    def running(self) -> bool:
+        return self.status == "running"
+
+    def begin(self, message: str = "归档进行中...") -> None:
+        with self.lock:
+            self.status = "running"
+            self.message = message
+            self.error = None
+            self.progress = {}
+            self.summary = None
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.finished_at = None
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "archive_start":
+                self.message = (f"符合条件 {payload['candidates']} 个文件，"
+                                f"将打成 {payload['packages']} 个包")
+            elif name == "pack_start":
+                self.message = f"打包 {payload.get('archive_id', '')}（共 {payload.get('files', 0)} 个文件）"
+            elif name == "pack_progress":
+                self.progress = dict(payload)
+                self.message = (f"打包 {payload.get('archive_id', '')}："
+                                f"{payload.get('done', 0)}/{payload.get('total', 0)}")
+            elif name == "archived":
+                self.message = (f"包 {payload.get('name', '')} 完成，"
+                                f"已删除本地 {payload.get('removed_files', 0)} 个文件")
+            elif name == "pack_done":
+                self.progress = {}
+
+    def finish(self, error: str | None = None) -> None:
+        with self.lock:
+            self.status = "error" if error else "done"
+            self.error = error
+            self.message = "归档失败" if error else (self.message or "归档完成")
+            self.progress = {}
+            self.finished_at = datetime.now().isoformat(timespec="seconds")
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"status": self.status, "message": self.message,
+                    "error": self.error, "progress": dict(self.progress),
+                    "summary": self.summary, "started_at": self.started_at,
+                    "finished_at": self.finished_at}
+
+
+ARCHIVE_JOB = ArchiveJob()
+
+
+class RestoreJob(ArchiveJob):
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "restore_start":
+                self.message = (f"还原 {payload['files']} 个文件"
+                                f"（{payload['packages']} 个包）")
+            elif name == "restore_progress":
+                self.progress = dict(payload)
+                self.message = (f"解包 {payload.get('package', '')}："
+                                f"{payload.get('done', 0)}/{payload.get('total', 0)}")
+            elif name == "restore_done":
+                self.progress = {}
+                self.message = f"还原完成：{payload.get('files', 0)} 个文件"
+
+    def begin(self, message: str = "还原进行中...") -> None:
+        with self.lock:
+            self.status = "running"
+            self.message = message
+            self.error = None
+            self.progress = {}
+            self.summary = None
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.finished_at = None
+
+
+RESTORE_JOB = RestoreJob()
+
+
+class ImportJob(ArchiveJob):
+    """导入后台任务。单工作线程按队列串行执行；结构化进度 scan / progress / done。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.root = None          # 当前正在导入的目录
+        self.queue: list[dict] = []   # 待导入队列（仅用于状态展示/计数）
+        self.results: list[dict] = []  # 本批次已完成任务的总结（累积，供前端聚合）
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "scan":
+                self.message = (f"扫描到 {payload.get('scanned', 0)} 个文件，"
+                                f"待导入 {payload.get('to_import', 0)}，"
+                                f"跳过 {payload.get('skipped', 0)}")
+                self.progress = {"done": 0, "total": payload.get("to_import", 0)}
+            elif name == "progress":
+                total = payload.get("total", 0) or 0
+                done = payload.get("done", 0)
+                self.progress = dict(payload)
+                self.message = f"处理 {done}/{total} · {payload.get('name', '')}"
+            elif name == "done":
+                self.progress = {}
+                cnt = payload.get("counts") or {}
+                self.summary = payload
+                self.results.append(payload)
+                self.message = (f"导入完成：{payload.get('imported', 0)} 个"
+                                f"（图片 {cnt.get('photo', 0)} / 视频 {cnt.get('video', 0)}），"
+                                f"跳过 {len(payload.get('skipped') or [])}，"
+                                f"失败 {len(payload.get('failed') or [])}")
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"status": self.status, "message": self.message,
+                    "error": self.error, "progress": dict(self.progress),
+                    "summary": self.summary, "started_at": self.started_at,
+                    "finished_at": self.finished_at,
+                    "root": self.root, "queued": len(self.queue),
+                    "results": list(self.results)}
+
+
+IMPORT_JOB = ImportJob()
+
+
+# 导入串行队列：配好多个目录后逐个排队，前一个结束自动跑下一个。
+_IMPORT_PENDING: list[dict] = []          # 待执行任务 {"root","lib","params"}
+_IMPORT_LOCK = threading.Condition()
+_IMPORT_RUNNER: threading.Thread | None = None
+_IMPORT_NEW_BATCH = True                  # 下一批开始时清空累计结果
+
+
+def _ensure_import_runner() -> None:
+    """惰性启动常驻导入工作线程（一次即可）。"""
+    global _IMPORT_RUNNER
+    if _IMPORT_RUNNER is not None and _IMPORT_RUNNER.is_alive():
+        return
+    _IMPORT_RUNNER = threading.Thread(target=_import_runner_loop, daemon=True)
+    _IMPORT_RUNNER.start()
+
+
+def _import_runner_loop() -> None:
+    global _IMPORT_NEW_BATCH
+    while True:
+        with _IMPORT_LOCK:
+            while not _IMPORT_PENDING:
+                _IMPORT_LOCK.wait()
+            job = _IMPORT_PENDING.pop(0)
+            new_batch = _IMPORT_NEW_BATCH
+            _IMPORT_NEW_BATCH = False
+            with IMPORT_JOB.lock:
+                IMPORT_JOB.queue = list(_IMPORT_PENDING)
+                IMPORT_JOB.root = job["root"]
+                if new_batch:
+                    IMPORT_JOB.results = []      # 新一批从零累计
+                IMPORT_JOB.summary = None
+        IMPORT_JOB.begin(f"导入进行中：{Path(job['root']).name}")
+        try:
+            import import_media
+            import_media.import_files(
+                Path(job["root"]), job["lib"],
+                manual_tags=job["params"].get("manual_tags") or [],
+                caption=job["params"].get("caption") or "",
+                source_action=job["params"].get("source_action") or "delete",
+                recursive=job["params"].get("recursive", True) is not False,
+                emit=IMPORT_JOB.update)
+            IMPORT_JOB.finish()
+        except Exception as exc:
+            IMPORT_JOB.finish(str(exc))
+        finally:
+            with IMPORT_JOB.lock:
+                IMPORT_JOB.root = None
+                IMPORT_JOB.queue = list(_IMPORT_PENDING)
+
+
+def enqueue_import(root: str, lib: dict, params: dict) -> dict:
+    """把一次导入加入串行队列；返回 {queued, position}。position 为前面还有几个任务。"""
+    global _IMPORT_NEW_BATCH
+    _ensure_import_runner()
+    with _IMPORT_LOCK:
+        idle = (not _IMPORT_PENDING) and (not IMPORT_JOB.running)
+        ahead = len(_IMPORT_PENDING) + (1 if IMPORT_JOB.running else 0)
+        if idle:
+            _IMPORT_NEW_BATCH = True     # 空闲时新入队 → 视为新一批
+        _IMPORT_PENDING.append({"root": root, "lib": lib, "params": params})
+        with IMPORT_JOB.lock:
+            IMPORT_JOB.queue = list(_IMPORT_PENDING)
+        _IMPORT_LOCK.notify()
+    return {"queued": ahead > 0, "position": ahead}
+
+
+_PICK_FOLDER_SCRIPT = (
+    "import tkinter as tk\n"
+    "from tkinter import filedialog\n"
+    "root=tk.Tk(); root.withdraw(); root.attributes('-topmost', True)\n"
+    "p=filedialog.askdirectory(title='选择要导入的文件夹')\n"
+    "root.destroy()\n"
+    "print(p or '')\n"
+)
+
+
+def pick_folder() -> str:
+    """用子进程弹原生目录选择框，返回选中路径（取消/不可用返回空串）。
+
+    子进程方式规避 tkinter 需要 GUI 主线程的问题；服务端进程本身不持有 GUI。
+    """
+    import subprocess
+    import sys as _sys
+    try:
+        proc = subprocess.run([_sys.executable, "-c", _PICK_FOLDER_SCRIPT],
+                              capture_output=True, timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    path = proc.stdout.decode("utf-8", "replace").strip()
+    if not path:
+        return ""
+    try:
+        p = Path(path).expanduser().resolve()
+    except Exception:
+        return ""
+    return str(p) if p.is_dir() else ""
+
+
+def _job_busy() -> str | None:
+    """归档/还原/迁移类任务的互斥检查：返回占用提示，空闲返回 None。
+
+    注意：导入不在此列——多次导入走串行队列（enqueue_import），可连续排队。
+    """
+    if ARCHIVE_JOB.running:
+        return "归档任务正在进行中，请等它结束"
+    if RESTORE_JOB.running:
+        return "已有还原任务在进行"
+    if MIGRATE.status == "running":
+        return "正在迁移媒体库，请等迁移结束再操作"
+    if VISUAL_JOB.running:
+        return "视觉判重扫描正在进行中，请等它结束"
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# 视觉判重（方案 docs/plans/视觉判重方案.md）：后台扫描任务 + 分组/决定/清理
+# --------------------------------------------------------------------------- #
+class VisualJob(ArchiveJob):
+    """视觉判重扫描后台任务（单工作线程，经 _job_busy 与归档/还原/迁移互斥）。"""
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "progress":
+                total = payload.get("total", 0) or 0
+                done = payload.get("done", 0)
+                self.progress = dict(payload)
+                self.message = f"计算缩略图指纹 {done}/{total}"
+            elif name == "done":
+                self.progress = {}
+                self.summary = payload
+                if payload.get("unavailable"):
+                    self.message = "未检测到 ffmpeg，视觉判重不可用"
+                else:
+                    self.message = (f"扫描完成：{payload.get('groups', 0)} 组疑似重复"
+                                    f"（{payload.get('members', 0)} 个内容）")
+
+    def begin(self, message: str = "视觉判重扫描进行中...") -> None:
+        with self.lock:
+            self.status = "running"
+            self.message = message
+            self.error = None
+            self.progress = {}
+            self.summary = None
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.finished_at = None
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"status": self.status, "message": self.message,
+                    "error": self.error, "progress": dict(self.progress),
+                    "summary": self.summary, "started_at": self.started_at,
+                    "finished_at": self.finished_at}
+
+
+VISUAL_JOB = VisualJob()
+
+
+def run_visual_scan(lib: dict) -> None:
+    """启动后台视觉判重扫描（单库）。"""
+    lib_root = Path(ml.library_out_dir(lib))
+    VISUAL_JOB.begin()
+
+    def worker():
+        cfg = ml.service_config()
+        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        try:
+            summary = visual_dedup.scan_library(lib_root, conn, cfg,
+                                                emit=VISUAL_JOB.update)
+            with VISUAL_JOB.lock:
+                VISUAL_JOB.summary = summary
+            VISUAL_JOB.finish()
+        except Exception as exc:
+            VISUAL_JOB.finish(str(exc))
+        finally:
+            conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _keep_sort_key(item: dict) -> tuple:
+    """推荐保留排序（方案 §4.7）：本地存在且 local → 分辨率像素 → 码率 → size，降序。"""
+    exists = 1 if (item.get("exists") and item.get("state") == ml.FILE_STATE_LOCAL) else 0
+    pixels = int(item.get("width") or 0) * int(item.get("height") or 0)
+    return (exists, pixels, int(item.get("bitrate") or 0), int(item.get("size") or 0))
+
+
+def _member_rows(conn: sqlite3.Connection, sha: str) -> list[dict]:
+    gone = _remote_deleted_expr(conn)
+    coll = ("(SELECT GROUP_CONCAT(cf.collection_id, ',') FROM collection_files cf "
+            "WHERE cf.sha256=f.sha256)") if _has_table(conn, "collection_files") else "NULL"
+    rows = conn.execute(
+        f"SELECT f.sha256,f.path,f.name,f.size,f.duration,f.kind,f.msg_id,f.date,"
+        f"{_meta_select(conn)}{gone} AS remote_deleted,f.state,"
+        f"(SELECT COUNT(*) FROM files c WHERE c.sha256=f.sha256) AS copies,"
+        f"(SELECT GROUP_CONCAT(ft.tag, ',') FROM file_tags ft WHERE ft.sha256=f.sha256) "
+        f"AS tag_union,{coll} AS collection_union "
+        f"FROM files f WHERE f.sha256=? ORDER BY f.date ASC, f.msg_id ASC", (sha,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def visual_groups(library: str | None, include_done: bool = False) -> dict:
+    """返回当前扫描的分组（含成员完整信息、推荐保留项、现有决定）。"""
+    lib, is_all = resolve_library(library)
+    libs = online_libraries() if is_all else [lib]
+    out: list[dict] = []
+    scan_id: str | None = None
+    for l in libs:
+        db_path = ml.library_db_path(l)
+        if not db_path.exists():
+            continue
+        conn = _connect(db_path)
+        try:
+            if not _has_table(conn, "dup_groups"):
+                continue
+            rows = conn.execute(
+                "SELECT g.group_id,g.sha256,g.hamming,MAX(g.scan_id) AS scan_id "
+                "FROM dup_groups g GROUP BY g.group_id,g.sha256 "
+                "ORDER BY g.group_id").fetchall()
+            if not rows:
+                continue
+            scan_id = rows[0]["scan_id"] or scan_id
+            decisions = {r["sha256"]: dict(r) for r in conn.execute(
+                "SELECT sha256,action,keep_sha256 FROM dup_decisions").fetchall()}
+            by_group: dict[int, list] = {}
+            for r in rows:
+                by_group.setdefault(r["group_id"], []).append(r)
+            for gid, members in by_group.items():
+                items = []
+                for m in members:
+                    shas = _member_rows(conn, m["sha256"])
+                    if not shas:
+                        continue
+                    rep = shas[0]
+                    enr = _enrich([rep], l)[0]
+                    enr["bitrate"] = (int(enr["size"] * 8 / max(1, enr["duration"]))
+                                      if enr.get("duration") and enr.get("size") else None)
+                    enr["hamming"] = m["hamming"]
+                    enr["copies_paths"] = len(shas)
+                    enr["paths"] = [s["path"] for s in shas]
+                    enr["exists_any"] = any(
+                        (ml.library_out_dir(l) / s["path"]).exists()
+                        for s in shas if s.get("state") != "restore_deleted")
+                    dec = decisions.get(m["sha256"])
+                    enr["decision"] = dec["action"] if dec else None
+                    items.append(enr)
+                if not include_done and all(it.get("decision") for it in items):
+                    continue  # 全部已处置的组默认不展示
+                items.sort(key=_keep_sort_key, reverse=True)
+                keep = items[0]["sha256"] if items else None
+                out.append({"group_id": gid, "library_id": l["id"],
+                            "library_name": l["name"], "keep": keep, "items": items})
+        finally:
+            conn.close()
+    out.sort(key=lambda g: (g["items"][0].get("date") or "") if g["items"] else "",
+             reverse=True)
+    return {"scan_id": scan_id, "groups": out, "job": VISUAL_JOB.snapshot()}
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def visual_apply(library: str | None, groups: list[dict]) -> dict:
+    """写人工决定（隐藏）：被隐藏的 sha 写 dup_decisions action='hidden'。"""
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    lib_root = Path(ml.library_out_dir(lib))
+    conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+    try:
+        scan_id = visual_dedup.latest_scan_id(conn)
+        changed = 0
+        for g in groups or []:
+            keep = (g.get("keep") or "").strip() or None
+            for sha in (g.get("hide") or []):
+                sha = (sha or "").strip().lower()
+                if not sha or sha == keep:
+                    continue
+                conn.execute(
+                    "INSERT OR REPLACE INTO dup_decisions"
+                    "(sha256,action,group_scan,keep_sha256,reason,decided_at,trashed_at) "
+                    "VALUES(?,?,?,?,?,?,NULL)",
+                    (sha, "hidden", scan_id, keep,
+                     "manual", _now_iso()))
+                changed += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return {"updated": changed}
+
+
+def visual_restore(library: str | None, shas: list[str]) -> dict:
+    """恢复展示：删除决定行（hidden / trashed 都删，trashed 需用户自行从回收站还原文件）。"""
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    lib_root = Path(ml.library_out_dir(lib))
+    conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+    try:
+        restored = 0
+        for sha in shas or []:
+            sha = (sha or "").strip().lower()
+            if not sha:
+                continue
+            cur = conn.execute("DELETE FROM dup_decisions WHERE sha256=?", (sha,))
+            restored += cur.rowcount or 0
+        conn.commit()
+    finally:
+        conn.close()
+    return {"restored": restored}
+
+
+def _send2trash(paths: list[str]) -> tuple[list[str], list[dict]]:
+    """把路径移入回收站。缺 send2trash 直接报错，绝不回退成 os.remove（永久删除）。"""
+    try:
+        from send2trash import send2trash  # 可选依赖
+    except ImportError as exc:
+        raise VisualDependencyError(
+            "未安装 Send2Trash，无法移入回收站（请 pip install Send2Trash）。"
+            "已拒绝执行，未删除任何文件。") from exc
+    moved: list[str] = []
+    failed: list[dict] = []
+    for p in paths:
+        try:
+            send2trash(p)
+            moved.append(p)
+        except OSError as exc:
+            failed.append({"path": p, "error": str(exc)})
+    return moved, failed
+
+
+class VisualDependencyError(Exception):
+    """视觉判重可选依赖缺失（如 Send2Trash）。"""
+
+
+def visual_trash(library: str | None, groups: list[dict] | None = None,
+                 shas: list[str] | None = None) -> dict:
+    """清理：按 sha 聚合全部硬链接 path 一起移入回收站，再移 .thumbs 缩略图。
+
+    只处理 state='local' 且实际存在的路径；cold 无本地文件跳过。
+    写 dup_decisions action='trashed'；A 库零改动（判重命中，永不重下）。
+    """
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    lib_root = Path(ml.library_out_dir(lib))
+    targets: dict[str, str | None] = {}   # sha -> keep
+    for g in groups or []:
+        keep = (g.get("keep") or "").strip() or None
+        for sha in (g.get("hide") or []):
+            sha = (sha or "").strip().lower()
+            if sha and sha != keep:
+                targets[sha] = keep
+    for sha in shas or []:
+        sha = (sha or "").strip().lower()
+        if sha:
+            targets.setdefault(sha, None)
+    if not targets:
+        return {"moved": 0, "failed": [], "freed": 0, "paths": 0, "thumbs": 0}
+
+    conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+    conn.row_factory = sqlite3.Row
+    try:
+        file_paths: list[str] = []
+        thumb_paths: list[str] = []
+        freed = 0
+        plan: dict[str, list[str]] = {}
+        for sha in targets:
+            rows = conn.execute(
+                "SELECT path, size, state FROM files WHERE sha256=?", (sha,)).fetchall()
+            plan[sha] = [r["path"] for r in rows]
+            for r in rows:
+                if (r["state"] or "local") != "local":
+                    continue
+                fp = lib_root / r["path"]
+                if fp.exists():
+                    file_paths.append(str(fp))
+                    freed += int(r["size"] or 0)
+            tp = ml.thumb_path(lib_root, sha)
+            if tp.is_file():
+                thumb_paths.append(str(tp))
+        if not file_paths and not thumb_paths:
+            return {"moved": 0, "failed": [], "freed": 0, "paths": 0, "thumbs": 0,
+                    "note": "没有可清理的本地文件（可能已归档为 cold）"}
+        moved, failed = _send2trash(file_paths + thumb_paths)
+        moved_set = set(moved)
+        scan_id = visual_dedup.latest_scan_id(conn)
+        trashed = 0
+        for sha, paths in plan.items():
+            if not any(str((lib_root / p)) in moved_set for p in paths):
+                # 该 sha 没有任何路径被移动（可能全 cold/缺失），仍按决定隐藏
+                pass
+            conn.execute(
+                "INSERT OR REPLACE INTO dup_decisions"
+                "(sha256,action,group_scan,keep_sha256,reason,decided_at,trashed_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (sha, "trashed", scan_id, targets[sha], "auto_trash",
+                 _now_iso(), _now_iso()))
+            trashed += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return {"moved": len(moved), "failed": failed, "freed": freed,
+            "paths": len(file_paths), "thumbs": len(thumb_paths),
+            "trashed": trashed}
+
+
+def run_restore_job(params: dict, lib: dict) -> dict | None:
+    """启动还原任务。缺包时返回 {need_download}（不启动），否则返回 None。"""
+    msg_ids = [int(x) for x in (params.get("msg_ids") or [])]
+    archive_id = params.get("archive_id")
+    lib_root = ml.library_out_dir(lib)
+    cfg = ml.service_config()
+    conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
+    try:
+        try:
+            plan = cold_archive.collect_restore_plan(
+                conn, archive_id=archive_id, msg_ids=msg_ids or None)
+        except cold_archive.ArchiveError as exc:
+            return {"error": str(exc)}
+    finally:
+        conn.close()
+    missing = cold_archive.check_restore_packages(Path(lib_root), plan)
+    if missing:
+        return {"need_download": missing,
+                "restore_dir": str(cold_archive.restore_dir_of(Path(lib_root)))}
+
+    RESTORE_JOB.begin()
+    delete_source = bool(params.get("delete_source", False))
+
+    def worker():
+        bz_exe = cold_archive.find_bz_exe()
+        if bz_exe is None:
+            RESTORE_JOB.finish("未找到 Bandizip 命令行工具 bz.exe。")
+            return
+        conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
+        try:
+            result = cold_archive.execute_restore(
+                conn, Path(lib_root), bz_exe,
+                cold_archive.require_archive_password(cfg), plan,
+                emit=RESTORE_JOB.update,
+                # 媒体端无 Telegram 引擎：L1 传 None，只走 L2 本地抽帧兜底
+                thumb_cfg=cfg,
+                thumb_l1=None,
+                delete_source=delete_source)
+            with RESTORE_JOB.lock:
+                RESTORE_JOB.summary = result
+            RESTORE_JOB.finish()
+        except Exception as exc:
+            RESTORE_JOB.finish(
+                f"还原失败（未完成的文件留在 restoring 状态，可重试）：{exc}")
+        finally:
+            conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return None
+
+
+def run_archive_job(params: dict, lib: dict) -> None:
+    try:
+        months = max(0, int(params.get("months") or 3))
+    except (TypeError, ValueError):
+        months = 3
+    raw_tags = params.get("tags") or []
+    if isinstance(raw_tags, str):
+        raw_tags = [t for t in raw_tags.split(",") if t.strip()]
+    tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    ARCHIVE_JOB.begin()
+    lib_root = ml.library_out_dir(lib)
+    policy = params.get("no_thumb_policy") or None
+
+    def worker():
+        cfg = ml.service_config()
+        bz_exe = cold_archive.find_bz_exe()
+        if bz_exe is None:
+            ARCHIVE_JOB.finish(
+                "未找到 Bandizip 命令行工具 bz.exe，请安装 Bandizip "
+                "或设置环境变量 BZ_EXE。")
+            return
+        conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
+        try:
+            summary = cold_archive.run_archive(
+                lib_root, conn, cfg, bz_exe, months=months, tags=tags or None,
+                emit=ARCHIVE_JOB.update,
+                # 媒体端无 Telegram 引擎：L1 传 None，只走 L2 本地抽帧兜底
+                thumb_l1=None,
+                thumb_policy=policy)
+            with ARCHIVE_JOB.lock:
+                ARCHIVE_JOB.summary = summary
+                thumb_note = ""
+                rep = summary.get("thumbs") or {}
+                if rep.get("failed"):
+                    thumb_note = f"；{rep['failed']} 个内容无缩略图（已记账）"
+                ARCHIVE_JOB.message = (
+                    f"归档完成：{len(summary['packages'])} 个包待上传，"
+                    f"删除本地 {summary['removed_files']} 个文件{thumb_note}")
+            ARCHIVE_JOB.finish()
+        except Exception as exc:
+            ARCHIVE_JOB.finish(str(exc))
+        finally:
+            conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MediaService/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # -- 工具方法 -------------------------------------------------------- #
+    def send_json(self, data, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_error_json(self, message: str, status: int = 400) -> None:
+        self.send_json({"ok": False, "error": message}, status)
+
+    def redirect(self, location: str, status: int = 302) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.end_headers()
+
+    def read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {}
+
+    def _lib_from_body(self, body: dict) -> dict | None:
+        """POST 请求里按 library_id 取库；缺省/不存在时回退活跃库。"""
+        lib_id = body.get("library_id")
+        lib = ml.get_library(lib_id) if lib_id else None
+        if lib_id and lib is None:
+            return None
+        return lib or ml.active_library()
+
+    # -- 路由 ------------------------------------------------------------ #
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            self.redirect("/viewer.html"); return
+
+        if path == "/api/status":
+            self.send_json({
+                "ok": True,
+                "archive": ARCHIVE_JOB.snapshot(),
+                "restore": RESTORE_JOB.snapshot(),
+                "import": IMPORT_JOB.snapshot(),
+                "visual": VISUAL_JOB.snapshot(),
+                "libraries_online": [
+                    {"id": l["id"], "name": l["name"]} for l in online_libraries()],
+            })
+            return
+        if path == "/api/archive/password":
+            cfg = ml.service_config()
+            self.send_json({
+                "ok": True,
+                "set": cold_archive.get_archive_password(cfg) is not None,
+            })
+            return
+        if path == "/api/archive/status":
+            lib_param = query.get("library", [""])[0] or None
+            staging: list[dict] = []
+            archives: list[dict] = []
+            cache: list[dict] = []
+            ledgers: list[dict] = []
+            restore_dir = ""
+            bz_ok = cold_archive.find_bz_exe() is not None
+            lib = (ml.get_library(lib_param) if lib_param else ml.active_library()) \
+                if lib_param != "all" else None
+            if lib:
+                lib_root = Path(ml.library_out_dir(lib))
+                restore_dir = str(cold_archive.restore_dir_of(lib_root))
+                db = lib_root / ml.MEDIA_DB_NAME
+                if db.exists():
+                    conn = ml.open_b_db(db)
+                    try:
+                        staging = cold_archive.list_staging_packages(conn)
+                        archives = cold_archive.list_archives(conn)
+                    finally:
+                        conn.close()
+                cache = cold_archive.restore_cache_files(lib_root)
+                ledgers = cold_archive.ledger_backup_files(lib_root)
+            self.send_json({
+                "ok": True,
+                "job": ARCHIVE_JOB.snapshot(),
+                "restore_job": RESTORE_JOB.snapshot(),
+                "staging": staging,
+                "archives": archives,
+                "restore_cache": cache,
+                "ledger_backups": ledgers,
+                "restore_dir": restore_dir,
+                "bz_available": bz_ok,
+                "password_set": cold_archive.get_archive_password(ml.service_config())
+                is not None,
+            })
+            return
+        if path == "/api/restore/status":
+            self.send_json({"ok": True, "job": RESTORE_JOB.snapshot()})
+            return
+        if path == "/api/import/status":
+            self.send_json({"ok": True, "import": IMPORT_JOB.snapshot()})
+            return
+        if path == "/api/visual/status":
+            self.send_json({"ok": True, "visual": VISUAL_JOB.snapshot()})
+            return
+        if path == "/api/visual/groups":
+            include_done = query.get("include_done", ["0"])[0] in ("1", "true", "yes")
+            vlib = query.get("library", [""])[0] or None
+            self.send_json({"ok": True, **visual_groups(vlib, include_done)})
+            return
+        if path == "/api/libraries":
+            self.send_json({"ok": True, **library_snapshot()})
+            return
+        if path == "/api/migrate/status":
+            self.send_json({"ok": True, "migrate": MIGRATE.snapshot()})
+            return
+
+        lib_param = query.get("library", [""])[0] or None
+        if path == "/api/tags":
+            self.send_json({"ok": True, "tags": tag_counts(lib_param)})
+            return
+        if path == "/api/collections":
+            self.send_json({"ok": True, "collections": collection_list(lib_param)})
+            return
+        if path == "/api/tag-suggestions":
+            self.send_json({"ok": True, **tag_suggestions(lib_param)})
+            return
+        if path == "/api/tag-versions":
+            try:
+                limit = max(1, min(int(query.get("limit", ["50"])[0]), TAG_VERSION_KEEP))
+            except ValueError:
+                limit = 50
+            self.send_json({"ok": True, "versions": tag_versions(lib_param, limit)})
+            return
+        if path == "/api/stats":
+            self.send_json({"ok": True, "stats": stats(lib_param)})
+            return
+        if path == "/api/files":
+            try:
+                page = int(query.get("page", ["1"])[0])
+                per = int(query.get("per", ["24"])[0])
+            except ValueError:
+                self.send_error_json("page/per 必须是数字")
+                return
+            per = max(1, min(per, 200))
+            gid_raw = query.get("grouped_id", [""])[0]
+            mid_raw = query.get("msg_id", [""])[0]
+            try:
+                gid = int(gid_raw) if gid_raw not in ("", "null") else None
+                mid = int(mid_raw) if mid_raw not in ("", "null") else None
+            except ValueError:
+                self.send_error_json("grouped_id/msg_id 必须是整数")
+                return
+            self.send_json({
+                "ok": True,
+                **list_files(lib_param, page, per, query.get("tag", [""])[0],
+                             query.get("kind", [""])[0], query.get("q", [""])[0].strip(),
+                             since=query.get("since", [""])[0],
+                             until=query.get("until", [""])[0],
+                             order=query.get("sort", ["desc"])[0],
+                             grouped_id=gid, msg_id=mid,
+                             collection=query.get("collection", [""])[0] or None,
+                             include_hidden=query.get("include_hidden", ["0"])[0]
+                             in ("1", "true", "yes")),
+            })
+            return
+        if path == "/api/group-neighbors":
+            gid_raw = query.get("grouped_id", [""])[0]
+            try:
+                mid = int(query.get("msg_id", ["0"])[0])
+                gid = int(gid_raw) if gid_raw not in ("", "null", "0") else None
+                per = int(query.get("per", ["48"])[0])
+            except (TypeError, ValueError):
+                self.send_error_json("参数不合法")
+                return
+            self.send_json({"ok": True, **group_neighbors(
+                lib_param, gid, mid, query.get("sort", ["desc"])[0],
+                query.get("tag", [""])[0], query.get("kind", [""])[0],
+                query.get("q", [""])[0].strip(),
+                since=query.get("since", [""])[0],
+                until=query.get("until", [""])[0],
+                per=max(1, min(per, 200)))})
+            return
+        if path == "/api/related":
+            sha = query.get("sha256", [""])[0].lower()
+            if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+                self.send_error_json("sha256 不合法")
+                return
+            self.send_json({"ok": True, **related_messages(lib_param, sha)})
+            return
+
+        if path.startswith("/thumb/"):
+            rel = path[len("/thumb/"):]
+            parts = rel.split("/", 1)
+            sha = parts[1].lower() if len(parts) == 2 else ""
+            if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+                self.send_error(404)
+                return
+            lib = ml.get_library(parts[0])
+            if lib is None:
+                self.send_error(404)
+                return
+            fp = ml.thumb_path(ml.library_out_dir(lib), sha)
+            if not fp.is_file():
+                self.send_error(404)
+                return
+            self.serve_thumb(fp)
+            return
+
+        if path.startswith("/media/"):
+            rel = path[len("/media/"):]
+            lib = None
+            parts = rel.split("/", 1)
+            if len(parts) == 2:
+                lib = ml.get_library(parts[0])
+            if lib is not None:
+                root = ml.library_out_dir(lib)
+                sub = parts[1]
+            else:
+                root = ml.library_out_dir(ml.active_library())
+                sub = rel
+            root_resolved = root.resolve()
+            target = (root / sub).resolve()
+            try:
+                target.relative_to(root_resolved)
+            except ValueError:
+                self.send_error(404)
+                return
+            if not target.is_file():
+                self.send_error(404)
+                return
+            self.serve_file(target)
+            return
+
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if path.endswith(".html") or path.endswith(".css") or path.endswith(".js"):
+            target = (WEB_DIR / path.lstrip("/")).resolve()
+            if target.is_relative_to(WEB_DIR) and target.is_file():
+                self.serve_file(target)
+                return
+
+        self.send_error(404)
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/archive/password":
+            body = self.read_json()
+            cfg = ml.service_config()
+            try:
+                cold_archive.set_archive_password(
+                    cfg, body.get("password") or "",
+                    old_password=body.get("old_password"),
+                    confirm_risk=bool(body.get("confirm_risk")))
+            except cold_archive.ArchiveError as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            ml.save_media_config(cfg)
+            self.send_json({"ok": True})
+            return
+        if path == "/api/archive/start":
+            if ARCHIVE_JOB.running:
+                self.send_error_json("归档任务正在进行中")
+                return
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            run_archive_job(body, lib)
+            self.send_json({"ok": True})
+            return
+        if path == "/api/restore/start":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            problem = run_restore_job(body, lib)
+            if problem:
+                if problem.get("need_download"):
+                    self.send_json({"ok": False, **problem})
+                else:
+                    self.send_error_json(problem.get("error") or "还原请求无效", 400)
+                return
+            self.send_json({"ok": True})
+            return
+        if path == "/api/restore/rebuild":
+            body = self.read_json()
+            zip_arg = (body.get("zip") or "").strip()
+            if not zip_arg:
+                self.send_error_json("缺少归档包路径（zip）")
+                return
+            zip_path = Path(zip_arg).expanduser()
+            if not zip_path.is_file():
+                self.send_error_json(f"归档包不存在: {zip_path}")
+                return
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            lib_root = ml.library_out_dir(lib)
+            cfg = ml.service_config()
+            bz_exe = cold_archive.find_bz_exe()
+            if bz_exe is None:
+                self.send_error_json("未找到 Bandizip 命令行工具 bz.exe")
+                return
+            try:
+                cold_archive.require_archive_password(cfg)
+                conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
+                try:
+                    result = cold_archive.rebuild_from_package(
+                        conn, Path(lib_root), bz_exe, zip_path,
+                        cold_archive.require_archive_password(cfg))
+                finally:
+                    conn.close()
+            except cold_archive.ArchiveError as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/ledger/export":
+            if ARCHIVE_JOB.running:
+                self.send_error_json("归档任务正在进行中，请等它结束再导出账本")
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            lib_root = Path(ml.library_out_dir(lib))
+            db = lib_root / ml.MEDIA_DB_NAME
+            if not db.exists():
+                self.send_error_json("该媒体库还没有账本（media.sqlite）")
+                return
+            conn = ml.open_b_db(db)
+            try:
+                result = cold_archive.export_ledger_backup(
+                    lib_root, conn, ml.service_config(), library_id=lib.get("id"))
+            except Exception as exc:
+                self.send_error_json(f"导出失败：{exc}")
+                return
+            finally:
+                conn.close()
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/restore/clear":
+            if RESTORE_JOB.running:
+                self.send_error_json("还原任务正在进行中，请等它结束再清理缓存")
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            names = [str(n) for n in (body.get("names") or [])] or None
+            result = cold_archive.clear_restore_cache(
+                Path(ml.library_out_dir(lib)), names)
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/archive/confirm":
+            body = self.read_json()
+            if ARCHIVE_JOB.running:
+                self.send_error_json("归档任务正在进行中，请等它结束再确认上传")
+                return
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            archive_id = (body.get("archive_id") or "").strip()
+            if not archive_id:
+                self.send_error_json("缺少归档包 ID（archive_id）")
+                return
+            lib_root = ml.library_out_dir(lib)
+            conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
+            try:
+                result = cold_archive.confirm_uploaded(conn, lib_root, archive_id)
+            except cold_archive.ArchiveError as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            finally:
+                conn.close()
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/visual/scan":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            if not ml.library_out_dir(lib).exists():
+                self.send_error_json("该媒体库目录不可用（离线？）")
+                return
+            run_visual_scan(lib)
+            self.send_json({"ok": True, "started": True})
+            return
+        if path == "/api/visual/apply":
+            body = self.read_json()
+            groups = body.get("groups") or []
+            if not groups:
+                self.send_error_json("缺少分组决定（groups）")
+                return
+            try:
+                result = visual_apply(body.get("library_id"), groups)
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/visual/restore":
+            body = self.read_json()
+            shas = body.get("shas") or []
+            if not shas:
+                self.send_error_json("缺少要恢复的 sha256（shas）")
+                return
+            try:
+                result = visual_restore(body.get("library_id"), shas)
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/visual/trash":
+            body = self.read_json()
+            groups = body.get("groups") or []
+            shas = body.get("shas") or []
+            if not groups and not shas:
+                self.send_error_json("缺少要清理的内容（groups 或 shas）")
+                return
+            try:
+                result = visual_trash(body.get("library_id"), groups, shas)
+            except VisualDependencyError as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/import":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            # root：单目录绝对路径；兼容旧 paths（列表）取首个目录
+            raw_root = body.get("root") or ""
+            if not raw_root:
+                raw_paths = body.get("paths") or []
+                if isinstance(raw_paths, str):
+                    raw_paths = [raw_paths]
+                raw_root = raw_paths[0] if raw_paths else ""
+            if not raw_root:
+                self.send_error_json("缺少要导入的目录（root）")
+                return
+            try:
+                root_path = Path(str(raw_root)).expanduser().resolve()
+            except Exception:
+                self.send_error_json("目录路径不合法")
+                return
+            if not root_path.is_absolute() or not root_path.is_dir():
+                self.send_error_json(f"目录不存在或不是绝对路径：{root_path}")
+                return
+            source_action = (body.get("source_action") or "delete").strip().lower()
+            # 兼容旧 move 布尔
+            if "source_action" not in body and "move" in body:
+                source_action = "delete" if body.get("move") else "keep"
+            if source_action not in ("delete", "keep", "recycle"):
+                source_action = "delete"
+            manual_tags = [t for t in (normalize_tag(x) for x in (body.get("manual_tags")
+                            or body.get("tags") or [])) if t]
+            params = {
+                "manual_tags": manual_tags,
+                "caption": body.get("caption") or "",
+                "source_action": source_action,
+                "recursive": body.get("recursive", True) is not False,
+            }
+            res = enqueue_import(str(root_path), lib, params)
+            self.send_json({"ok": True, "started": True, **res})
+            return
+        if path == "/api/pick-folder":
+            # 用子进程跑 tkinter 弹原生目录选择框（规避需 GUI 主线程的问题）
+            folder = pick_folder()
+            self.send_json({"ok": True, "path": folder})
+            return
+        if path == "/api/collections/create":
+            body = self.read_json()
+            try:
+                result = create_collection(body.get("library"), body.get("name") or "")
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有下载任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, "collection": result})
+            return
+        if path == "/api/collections/delete":
+            body = self.read_json()
+            try:
+                cid = int(body.get("id"))
+            except (TypeError, ValueError):
+                self.send_error_json("收藏夹 ID 不合法")
+                return
+            try:
+                result = delete_collection(body.get("library"), cid)
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有下载任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/collections/update":
+            body = self.read_json()
+            targets = body.get("targets") or []
+            if not targets:
+                self.send_error_json("请先选择要收藏的文件")
+                return
+            try:
+                result = update_collection(targets, body.get("add") or [],
+                                           body.get("remove") or [])
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有下载任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/tags/delete":
+            body = self.read_json()
+            tag = normalize_tag(body.get("tag"))
+            if not tag:
+                self.send_error_json("缺少要删除的标签")
+                return
+            try:
+                result = delete_tag(body.get("library"), tag)
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有下载任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/tags/reparent":
+            body = self.read_json()
+            tag = normalize_tag(body.get("tag"))
+            parent = normalize_tag(body.get("parent"))
+            if not tag or not parent:
+                self.send_error_json("缺少要迁级的标签或上级标签")
+                return
+            confirm = bool(body.get("confirm"))
+            try:
+                result = reparent_tag(body.get("library"), tag, parent, confirm=confirm)
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有下载任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/tags":
+            body = self.read_json()
+            targets = body.get("targets") or []
+            add = [x for x in (normalize_tag(v) for v in (body.get("add") or [])) if x]
+            remove = [x for x in (normalize_tag(v) for v in (body.get("remove") or [])) if x]
+            if not targets:
+                self.send_error_json("请先选择要打标的文件")
+                return
+            if not add and not remove:
+                self.send_error_json("请填写标签")
+                return
+            try:
+                result = update_tags(targets, add, remove)
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有下载任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/tag-suggestions/dismiss":
+            body = self.read_json()
+            ids = [str(x) for x in (body.get("ids") or []) if x]
+            if not ids:
+                self.send_error_json("缺少建议 ID")
+                return
+            self.send_json({"ok": True, **dismiss_suggestions(ids)})
+            return
+        if path == "/api/tag-suggestions/restore":
+            body = self.read_json()
+            self.send_json(
+                {"ok": True, **restore_dismissed_suggestions(body.get("library"))})
+            return
+        if path == "/api/tag-restore":
+            body = self.read_json()
+            lib_id = body.get("library_id")
+            try:
+                version_id = int(body.get("version"))
+            except (TypeError, ValueError):
+                self.send_error_json("缺少版本号")
+                return
+            if not lib_id:
+                self.send_error_json("缺少媒体库")
+                return
+            try:
+                result = restore_tag_version(str(lib_id), version_id)
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有下载任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/libraries":
+            body = self.read_json()
+            try:
+                lib = ml.add_library(body.get("name"), body.get("path"))
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            self.send_json({"ok": True, "library": lib})
+            return
+        if path in ("/api/migrate/preview", "/api/migrate/start"):
+            if MIGRATE.status == "running":
+                self.send_error_json("已有迁移任务在运行")
+                return
+            body = self.read_json()
+            source = (body.get("source") or "").strip()
+            target = (body.get("target") or "").strip()
+            if not source or not target:
+                self.send_error_json("source 与 target 不能为空（库 id 或绝对路径）")
+                return
+            copy = bool(body.get("copy"))
+            if path == "/api/migrate/preview":
+                try:
+                    result = migrate_library.run_migration(
+                        source, target, preview=True, log_cb=lambda m: None)
+                except Exception as exc:
+                    self.send_error_json(str(exc))
+                    return
+                self.send_json({"ok": True, **result})
+                return
+            if not copy and (body.get("confirm") or "").strip() != "迁移":
+                self.send_error_json("二次确认未通过：迁移会删除源库文件，请在确认框输入「迁移」")
+                return
+            run_migration_job(source, target, copy, bool(body.get("verify_hash")))
+            self.send_json({"ok": True})
+            return
+        if path.startswith("/api/libraries/"):
+            rest = path[len("/api/libraries/"):]
+            if rest.endswith("/activate"):
+                lib_id = rest[:-len("/activate")]
+                try:
+                    ml.activate_library(lib_id)
+                except ValueError as exc:
+                    self.send_error_json(str(exc))
+                    return
+                self.send_json({"ok": True})
+                return
+        self.send_error_json("未知接口", 404)
+
+    def do_DELETE(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/api/libraries/"):
+            lib_id = path[len("/api/libraries/"):]
+            try:
+                ml.remove_library(lib_id)
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            self.send_json({"ok": True})
+            return
+        self.send_error_json("未知接口", 404)
+
+    # -- 缩略图输出（小文件，按魔数判类型，长缓存） ------------------------ #
+    def serve_thumb(self, path: Path) -> None:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            self.send_error(404)
+            return
+        if data.startswith(b"\xff\xd8\xff"):
+            ctype = "image/jpeg"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            ctype = "image/webp"
+        elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+            ctype = "image/png"
+        elif data.startswith(b"GIF8"):
+            ctype = "image/gif"
+        else:
+            ctype = "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    # -- 文件输出（支持 Range，视频可拖动进度） --------------------------- #
+    def serve_file(self, path: Path) -> None:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            self.send_error(404)
+            return
+        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript",):
+            ctype += "; charset=utf-8"
+
+        start, end = 0, size - 1
+        partial = False
+        header = self.headers.get("Range", "")
+        if header.startswith("bytes="):
+            spec = header[6:].split(",")[0].strip()
+            first, _, last = spec.partition("-")
+            try:
+                if first:
+                    start = int(first)
+                    end = int(last) if last else size - 1
+                elif last:
+                    start = max(0, size - int(last))
+                partial = True
+            except ValueError:
+                partial = False
+        start = max(0, min(start, max(size - 1, 0)))
+        end = max(start, min(end, size - 1))
+        length = end - start + 1 if size else 0
+
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-cache" if path.suffix.lower() in
+                         (".html", ".css", ".js") else "public, max-age=3600")
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# 离线 CLI：归档 / 还原 / 账本 / 归档密码（不需要 Telegram 登录）
+#
+# 方案 §10.2 #2：这组入口从下载端迁到媒体端，媒体端能力不再白挂在
+# 下载主程序上。媒体端无 Telegram 引擎，缩略图只走 L2 本地抽帧（thumb_l1=None）。
+# --------------------------------------------------------------------------- #
+def _cli_library_dir(library: str | None) -> tuple[Path, str]:
+    """把 --library（库 id / 路径 / 省略=活跃库）解析成 (库目录, 库 id)。"""
+    if library and ml.get_library(library) is None:
+        out_dir = ml.normalize_lib_path(library)
+        return out_dir, ml.library_id_for_dir(out_dir)
+    lib, all_multi = ml.resolve_library(library)
+    if all_multi or lib is None:
+        raise SystemExit("请用 --library 指定一个库（归档/还原不支持下 all 聚合）")
+    return ml.library_out_dir(lib), lib.get("id", "")
+
+
+def set_archive_password_cli() -> None:
+    """交互式设置/修改归档密码（--set-archive-password，无需登录）。"""
+    cfg = ml.service_config()
+    changing = cold_archive.get_archive_password(cfg) is not None
+    if changing:
+        print("已设置过归档密码，本次为修改（只影响之后新打的包，旧包仍用旧密码）。")
+        old = _prompt_secret("原密码: ")
+    else:
+        print(f"\n{'!' * 3} {cold_archive.RISK_NOTICE}\n")
+        old = None
+    pwd1 = _prompt_secret("新密码（>=6 字符）: ")
+    pwd2 = _prompt_secret("再输入一遍: ")
+    if pwd1 != pwd2:
+        raise SystemExit("两次输入不一致，未修改。")
+    try:
+        # CLI 交互已经当面展示过风险提示并要求二次输入，视为已确认
+        cold_archive.set_archive_password(
+            cfg, pwd1, old_password=old, confirm_risk=True)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(str(exc))
+    ml.save_media_config(cfg)
+    print("归档密码已保存到 libraries.json。请务必离线记录（密码管理器/纸质），"
+          "丢失后云端包永久无法解密。")
+
+
+def archive_cli(out_dir: Path, *, months: int, tags: list[str] | None = None) -> None:
+    """CLI 归档入口：--archive N 或 --archive-tags（无需登录）。"""
+    cfg = ml.service_config()
+    bz_exe = cold_archive.find_bz_exe()
+    if bz_exe is None:
+        raise SystemExit(
+            "未找到 Bandizip 命令行工具 bz.exe。请安装 Bandizip，"
+            "或设置环境变量 BZ_EXE 指向 bz.exe 的完整路径。")
+    tags = [t.strip() for t in (tags or []) if t and t.strip()]
+    if tags:
+        print(f"归档命中任一标签的文件（忽略时间）: {', '.join(tags)} → {out_dir}")
+    else:
+        print(f"归档早于 {months} 个月的文件: {out_dir}")
+
+    def archive_emit(name, payload):
+        if name == "archive_start":
+            print(f"  符合条件 {payload['candidates']} 个文件，"
+                  f"将打成 {payload['packages']} 个包，共 {payload['bytes']/1e9:.2f}GB", flush=True)
+        elif name == "pack_progress":
+            print(f"  [{payload.get('archive_id', '')}] 打包 {payload['done']}/{payload['total']}",
+                  flush=True)
+        elif name == "archived":
+            print(f"  包 {payload['name']} 完成：{payload['file_count']} 个文件，"
+                  f"{payload['size']/1e6:.1f}MB，删除本地 {payload['removed_files']} 个文件", flush=True)
+
+    conn = ml.open_b_db(out_dir / ml.MEDIA_DB_NAME)
+    try:
+        summary = cold_archive.run_archive(
+            out_dir, conn, cfg, bz_exe, months=months, tags=tags or None,
+            emit=archive_emit,
+            # 媒体端无 Telegram 引擎：L1 传 None，只走 L2 本地抽帧兜底
+            thumb_l1=None)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(f"归档失败：{exc}")
+    finally:
+        conn.close()
+
+    import thumbs  # 延迟导入：仅在 CLI 归档路径需要 summarize
+    rep = summary.get("thumbs") or {}
+    if rep.get("checked"):
+        print("缩略图门禁：" + thumbs.summarize(rep))
+        if rep.get("blocked") and rep.get("policy") == thumbs.POLICY_BLOCK:
+            print(f"  已跳过 {len(rep['blocked'])} 个无图内容（留在本地，下次归档再试）：")
+            for b in rep["blocked"][:20]:
+                print(f"    {b['name']}  [{b['reason']}]")
+    if not summary["packages"]:
+        print(f"  没有符合归档条件的文件（分界线 {summary['cutoff']}）。")
+        return
+    print(f"归档完成：{len(summary['packages'])} 个包在 {out_dir / cold_archive.ARCHIVES_DIR_NAME}/，"
+          f"删除本地 {summary['removed_files']} 个文件，"
+          f"释放约 {summary['archived_bytes']/1e9:.2f}GB。")
+    print("下一步：把 archives/ 里的包（连同 .sha256 侧车）上传到百度网盘，"
+          "然后运行 --archive-confirm <包ID> 确认（包ID 如 "
+          f"{summary['packages'][0]['archive_id']}）。")
+
+
+def archive_confirm_cli(out_dir: Path, archive_id: str) -> None:
+    """CLI 确认已上传：--archive-confirm ID（staging 包清理 + 记账 uploaded）。"""
+    conn = ml.open_b_db(out_dir / ml.MEDIA_DB_NAME)
+    try:
+        result = cold_archive.confirm_uploaded(conn, out_dir, archive_id)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(f"确认失败：{exc}")
+    finally:
+        conn.close()
+    if result["missing"]:
+        print(f"注意：staging 中未找到 {result['missing']}（可能已被移动）。")
+    print(f"已确认 {archive_id} 上传，staging 清理完成：{result['deleted']}。")
+
+
+def export_ledger_cli(out_dir: Path, library_id: str) -> None:
+    """CLI 导出账本备份：--export-ledger（无需登录）。"""
+    conn = ml.open_b_db(out_dir / ml.MEDIA_DB_NAME)
+    try:
+        result = cold_archive.export_ledger_backup(
+            out_dir, conn, ml.service_config(), library_id=library_id)
+    finally:
+        conn.close()
+    print(f"账本备份已导出：{result['path']}")
+    print(f"  大小 {result['size']} 字节 · 成员 {', '.join(result['members'])}")
+    print(f"  SHA256 {result['sha256']}")
+    print("  请连同归档包一起上传网盘；本包不含明文归档密码。")
+
+
+def parse_id_list(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    try:
+        return [int(x) for x in raw.split(",") if x.strip()]
+    except ValueError:
+        raise SystemExit(f"--restore 的 ID 列表格式有误: {raw}（示例: 101,102,103）")
+
+
+def restore_cli(out_dir: Path, *, msg_ids: list[int], archive_id: str | None) -> None:
+    """CLI 还原入口：--restore IDS / --restore-package ID（无需登录）。"""
+    cfg = ml.service_config()
+    bz_exe = cold_archive.find_bz_exe()
+    if bz_exe is None:
+        raise SystemExit("未找到 Bandizip 命令行工具 bz.exe（或设置环境变量 BZ_EXE）。")
+    try:
+        password = cold_archive.require_archive_password(cfg)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(str(exc))
+    conn = ml.open_b_db(out_dir / ml.MEDIA_DB_NAME)
+    try:
+        plan = cold_archive.collect_restore_plan(
+            conn, archive_id=archive_id, msg_ids=msg_ids or None)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(str(exc))
+    finally:
+        conn.close()
+
+    restore_dir = cold_archive.restore_dir_of(out_dir)
+    missing = cold_archive.check_restore_packages(out_dir, plan)
+    if missing:
+        print(f"缺少归档包，请先从百度网盘下载放入 {restore_dir}：")
+        for name in missing:
+            print(f"  {name}")
+        return
+
+    print(f"还原 {sum(len(p['entries']) for p in plan['packages'])} 个文件"
+          f"（{len(plan['packages'])} 个包，缓存目录 {restore_dir}）...")
+
+    def restore_emit(name, payload):
+        if name == "restore_progress":
+            print(f"  [{payload['package']}] 解包 {payload['done']}/{payload['total']}",
+                  flush=True)
+
+    conn = ml.open_b_db(out_dir / ml.MEDIA_DB_NAME)
+    try:
+        result = cold_archive.execute_restore(
+            conn, out_dir, bz_exe, password, plan, emit=restore_emit,
+            # 媒体端无 Telegram 引擎：还原后补图只走 L2 本地抽帧
+            thumb_cfg=cfg, thumb_l1=None)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(f"还原失败（未完成的文件留在 restoring 状态，可重试）：{exc}")
+    finally:
+        conn.close()
+    print(f"还原完成：{result['files']} 个文件已回到本地（state=local），"
+          f"包文件保留在 {restore_dir} 作缓存，可手动清理。")
+
+
+def rebuild_cli(out_dir: Path, zip_path: Path) -> None:
+    """CLI 账本兜底重建：--rebuild-from-package <zip>。"""
+    cfg = ml.service_config()
+    bz_exe = cold_archive.find_bz_exe()
+    if bz_exe is None:
+        raise SystemExit("未找到 Bandizip 命令行工具 bz.exe（或设置环境变量 BZ_EXE）。")
+    try:
+        password = cold_archive.require_archive_password(cfg)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(str(exc))
+    if not zip_path.is_file():
+        raise SystemExit(f"归档包不存在: {zip_path}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    conn = ml.open_b_db(out_dir / ml.MEDIA_DB_NAME)
+    try:
+        result = cold_archive.rebuild_from_package(
+            conn, out_dir, bz_exe, zip_path, password)
+    except cold_archive.ArchiveError as exc:
+        raise SystemExit(f"重建失败：{exc}")
+    finally:
+        conn.close()
+    print(f"已从包内 manifest 重建索引：包 {result['archive_id']}，"
+          f"新增 {result['files_added']} 条 files 记录（state=cold，缩略图可后续补生成）。")
+
+
+def _prompt_secret(prompt: str) -> str:
+    """交互环境走 getpass（不回显）；管道/重定向场景回退普通 input（仅供脚本测试）。"""
+    import getpass
+    import sys
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    return input(prompt)
+
+
+def run_cli(args) -> bool:
+    """处理离线 CLI 子命令；返回 True 表示已处理、不再启动 HTTP 服务。"""
+    if getattr(args, "set_archive_password", False):
+        set_archive_password_cli()
+        return True
+    months = getattr(args, "archive_months", None)
+    raw_tags = getattr(args, "archive_tags", None)
+    if months is not None or raw_tags:
+        tags = [t for t in raw_tags.split(",") if t.strip()] if raw_tags else None
+        out_dir, _ = _cli_library_dir(getattr(args, "library", None))
+        archive_cli(out_dir, months=months or 3, tags=tags)
+        return True
+    if getattr(args, "archive_confirm", None):
+        out_dir, _ = _cli_library_dir(getattr(args, "library", None))
+        archive_confirm_cli(out_dir, args.archive_confirm)
+        return True
+    if getattr(args, "restore_ids", None) or getattr(args, "restore_package", None):
+        out_dir, _ = _cli_library_dir(getattr(args, "library", None))
+        restore_cli(out_dir,
+                    msg_ids=parse_id_list(args.restore_ids),
+                    archive_id=args.restore_package)
+        return True
+    if getattr(args, "export_ledger", False):
+        out_dir, lib_id = _cli_library_dir(getattr(args, "library", None))
+        export_ledger_cli(out_dir, lib_id)
+        return True
+    if getattr(args, "rebuild_zip", None):
+        out_dir, _ = _cli_library_dir(getattr(args, "library", None))
+        rebuild_cli(out_dir, Path(args.rebuild_zip).expanduser().resolve())
+        return True
+    return False
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="收藏媒体库服务（浏览/归档）")
+    parser.add_argument("--host", default="0.0.0.0",
+                        help="监听地址，默认 0.0.0.0（局域网可访问）；仅本机访问用 127.0.0.1")
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    # 离线归档 CLI（方案 §10.2 #2：从下载端迁入媒体端）
+    parser.add_argument("--library", metavar="ID",
+                        help="离线 CLI 操作的库（库 id / 路径；省略=当前活跃库）")
+    parser.add_argument("--set-archive-password", action="store_true",
+                        help="设置或修改归档密码（AES 加密包用，不需要登录 Telegram）")
+    parser.add_argument("--archive", type=int, metavar="N", dest="archive_months",
+                        help="归档早于 N 个月的本地文件到 archives/（不需要登录 Telegram）")
+    parser.add_argument("--archive-tags", metavar="TAGS", dest="archive_tags",
+                        help="归档命中任一标签的本地文件（逗号分隔，忽略时间条件）")
+    parser.add_argument("--archive-confirm", metavar="ID", dest="archive_confirm",
+                        help="确认归档包 ID 已上传网盘（清理 staging 并记账）")
+    parser.add_argument("--restore", metavar="IDS", dest="restore_ids",
+                        help="还原消息文件：逗号分隔的 msg_id 列表（不需要登录）")
+    parser.add_argument("--restore-package", metavar="ID", dest="restore_package",
+                        help="整包还原：归档包 ID（包文件需已在 restore/ 目录）")
+    parser.add_argument("--rebuild-from-package", metavar="ZIP", dest="rebuild_zip",
+                        help="账本丢失兜底：从归档包内 manifest 重建索引记录")
+    parser.add_argument("--export-ledger", action="store_true",
+                        help="导出账本备份 ledger_<库ID>_<日期>.zip 到 archives/")
+    args = parser.parse_args()
+
+    if run_cli(args):
+        return
+
+    # 首次启动种子默认库；离线库（移动盘已拔掉）只告警不创建。
+    libs, _ = ml.load_libraries()
+    for lib in libs:
+        try:
+            ml.library_out_dir(lib).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"  ! 库「{lib['name']}」当前不可用（{exc}），按离线处理")
+
+    # Windows 的 SO_REUSEADDR 允许两个进程同时绑定同端口，启动前探测一次。
+    # 监听 0.0.0.0 时用 127.0.0.1 探测，避免把通配地址当目标去连。
+    probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(0.3)
+        if probe.connect_ex((probe_host, args.port)) == 0:
+            raise SystemExit(
+                f"端口 {args.port} 已被占用：请先停止已有的媒体服务进程后再启动")
+    finally:
+        probe.close()
+
+    # 启动时统一升级各库索引结构，避免浏览页读到旧表。
+    for lib in ml.load_libraries()[0]:
+        db_path = ml.library_db_path(lib)
+        if db_path.exists():
+            try:
+                ml.open_b_db(db_path).close()
+            except Exception as exc:
+                print(f"  ! 库「{lib['name']}」索引升级失败：{exc}")
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    # 0.0.0.0 不能直接当浏览器地址，本机用 127.0.0.1，另列出局域网地址供其他设备访问。
+    local_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
+    url = f"http://{local_host}:{args.port}/viewer.html"
+    print(f"媒体服务已启动: {url}")
+    if args.host in ("0.0.0.0", ""):
+        for ip in lan_addresses():
+            print(f"  局域网访问: http://{ip}:{args.port}/viewer.html")
+    print("  /viewer.html    媒体浏览（默认首页）")
+    print("  /archive.html   冷归档与还原")
+    libs, active_id = ml.load_libraries()
+    print("媒体库（可在网页中新增/切换）：")
+    for lib in libs:
+        mark = " *活跃" if lib["id"] == active_id else ""
+        print(f"  - {lib['name']}: {lib['path']}{mark}")
+    print("媒体浏览与冷归档两页通过左侧栏互相切换。按 Ctrl+C 停止")
+
+    if not args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

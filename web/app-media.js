@@ -1,0 +1,106 @@
+/* 收藏媒体库 —— 媒体端（media_service.py, 8766）页面脚本。
+ * 依赖 app-common.js 的 $ / KINDS / KIND_LABEL / fmtSize / fmtDate / escapeHtml / toast 等纯工具。
+ * viewer / archive 两页共用：媒体库下拉、精简状态轮询、库管理（新建/设为当前/删除）。
+ */
+
+/* ===================== 媒体库（媒体端独占管理） ===================== */
+async function fetchLibraries(){
+  const r = await fetch("/api/libraries");
+  const d = await r.json();
+  return d.ok ? d : {libraries: [], active: null};
+}
+
+/* 渲染一个 <select> 为库列表。opts: { value, includeAll, onChange } */
+function fillLibrarySelect(select, opts={}){
+  return fetchLibraries().then(({libraries, active})=>{
+    const val = opts.value || active;
+    select.innerHTML = "";
+    if(opts.includeAll){
+      const o = document.createElement("option");
+      o.value = "all"; o.textContent = "全部库（聚合）";
+      if(val === "all") o.selected = true;
+      select.appendChild(o);
+    }
+    libraries.forEach(l=>{
+      const o = document.createElement("option");
+      o.value = l.id;
+      o.textContent = l.name + (l.exists ? "" : "（离线）") + (l.id === active ? " ★" : "");
+      if(val === l.id) o.selected = true;
+      select.appendChild(o);
+    });
+    if(opts.onChange) select.onchange = () => opts.onChange(select.value);
+    select._libs = libraries;
+    return {libraries, active};
+  });
+}
+
+async function createLibrary(name, path){
+  const r = await fetch("/api/libraries", {method:"POST",
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify({name, path})});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "创建失败");
+  return d.library;
+}
+async function activateLibrary(id){
+  const r = await fetch("/api/libraries/" + encodeURIComponent(id) + "/activate", {method:"POST"});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "切换失败");
+  return d;
+}
+async function deleteLibrary(id){
+  const r = await fetch("/api/libraries/" + encodeURIComponent(id), {method:"DELETE"});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "删除失败");
+  return d;
+}
+
+/* ===================== 精简状态轮询 ===================== */
+async function fetchStatus(){
+  try {
+    const r = await fetch("/api/status");
+    const d = await r.json();
+    return d.ok ? d : null;
+  } catch(e){ return null; }
+}
+
+/* 每 interval 毫秒拉一次 /api/status（精简版），把整个对象交给回调。返回停止函数。 */
+function startPolling(cb, interval=1500){
+  const tick = async ()=>{ const st = await fetchStatus(); if(st) cb(st); };
+  tick();
+  const id = setInterval(tick, interval);
+  return ()=>clearInterval(id);
+}
+
+/* 媒体端侧边栏：归档/还原/导入任务状态 + 在线库数（无下载字段）。 */
+function renderSidebarLive(st){
+  st = st || {};
+  const a = st.archive || {}, r = st.restore || {}, im = st.import || {};
+  let label = "空闲", busy = false;
+  if(a.status === "running"){ label = "归档中"; busy = true; }
+  else if(r.status === "running"){ label = "还原中"; busy = true; }
+  else if(im.status === "running"){
+    const p = im.progress || {};
+    label = p.total ? `导入中 ${p.done||0}/${p.total}` : "导入中";
+    const q = im.queued || 0;
+    if(q > 0) label += `（排队 ${q}）`;
+    busy = true;
+  }
+  // 供页面判断后台导入是否在跑（据此开放“查看进度”入口）
+  window.__importRunning = (im.status === "running");
+  // 工具栏按钮随后台任务高亮，关闭弹窗后仍能一眼看到入口
+  const ib = $("btnImport");
+  if(ib){
+    ib.textContent = window.__importRunning ? "导入中… 查看" : "导入文件夹";
+    ib.style.color = window.__importRunning ? "var(--accent, #e0b24a)" : "";
+    ib.style.borderColor = window.__importRunning ? "var(--accent, #e0b24a)" : "";
+  }
+  const box = $("sideLive");
+  if(box){
+    box.classList.toggle("on", busy);
+    box.title = window.__importRunning ? "点击查看导入进度" : "";
+    box.style.cursor = window.__importRunning ? "pointer" : "";
+  }
+  if($("liveState")) $("liveState").textContent = label;
+  const n = (st.libraries_online || []).length;
+  if($("liveLibs")) $("liveLibs").textContent = `在线库 ${n}`;
+}

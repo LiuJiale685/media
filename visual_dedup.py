@@ -1,0 +1,348 @@
+"""视觉判重（媒体端）：缩略图 dHash + 双闸过滤 + 并查集聚类。
+
+方案见 docs/plans/视觉判重方案.md。与 thumbs.py 平级、零 Telegram 依赖：
+  - 指纹只读库内已落盘的缩略图 <库>/.thumbs/<sha>.thumb，不碰原文件；
+  - 不引入 Pillow：用 ffmpeg 把缩略图缩成 9×8 灰度输出裸字节，Python 里算 dHash；
+  - 动作只影响 B 库展示（隐藏 / 移入回收站），绝不参与下载端「下不下」的判定。
+
+状态口径（visual_sigs.status）：
+  ok         指纹可用
+  no_thumb   缩略图缺失（等补图后下次扫描自然纳入）
+  no_ffmpeg  未检测到 ffmpeg（整库不可用，不能冒充「无重复」）
+  failed     缩略图解码失败或边长 <32（dHash 退化）
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import media_store as ml
+from thumbs import find_ffmpeg
+
+# 9×8 灰度裸字节数：9 列 × 8 行
+_RAW_BYTES = ml.DHASH_W * ml.DHASH_H
+_COMPUTE_TIMEOUT = 60.0
+
+# 单独一层进程调用入口，便于单测替换（与 thumbs._run_process 同思路）
+_run_process = subprocess.run
+
+
+class VisualError(Exception):
+    """指纹计算失败（解码失败等），调用方据此记 failed。"""
+
+
+# --------------------------------------------------------------------------- #
+# dHash
+# --------------------------------------------------------------------------- #
+def compute_dhash(thumb: Path, *, ffmpeg: Path) -> bytes:
+    """用 ffmpeg 把缩略图缩成 9×8 灰度，逐行比较相邻像素得 64bit / 8 字节。"""
+    cmd = [str(ffmpeg), "-v", "error", "-nostdin", "-i", str(thumb),
+           "-frames:v", "1",
+           "-vf", f"scale={ml.DHASH_W}:{ml.DHASH_H}:flags=area,format=gray",
+           "-f", "rawvideo", "-"]
+    try:
+        proc = _run_process(cmd, capture_output=True, timeout=_COMPUTE_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise VisualError(str(exc)) from exc
+    if proc.returncode != 0:
+        raise VisualError("decode_failed")
+    data = proc.stdout or b""
+    if len(data) < _RAW_BYTES:
+        raise VisualError("decode_failed")
+    out = bytearray()
+    for row in range(ml.DHASH_H):
+        base = row * ml.DHASH_W
+        bits = 0
+        for col in range(ml.DHASH_W - 1):
+            bits = (bits << 1) | (1 if data[base + col] > data[base + col + 1] else 0)
+        out.append(bits)
+    return bytes(out)
+
+
+def hamming(a: bytes | None, b: bytes | None) -> int:
+    """两个 dHash 的 Hamming 距离；任一缺失返回 64（不相似）。"""
+    if not a or not b or len(a) != len(b):
+        return 64
+    x = int.from_bytes(a, "big") ^ int.from_bytes(b, "big")
+    return bin(x).count("1")
+
+
+# --------------------------------------------------------------------------- #
+# 缩略图尺寸（不依赖 Pillow，按魔数解析 JPEG / PNG / WEBP 头）
+# --------------------------------------------------------------------------- #
+def image_size(path: Path) -> tuple[int, int] | None:
+    """读图片宽高；解析不出返回 None（调用方按可计算处理）。"""
+    try:
+        head = Path(path).read_bytes()[:65536]
+    except OSError:
+        return None
+    if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24:
+        return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+        fourcc = head[12:16]
+        if fourcc == b"VP8X":
+            w = int.from_bytes(head[24:27], "little") + 1
+            h = int.from_bytes(head[27:30], "little") + 1
+            return w, h
+        if fourcc == b"VP8 ":
+            w = int.from_bytes(head[26:28], "little") & 0x3FFF
+            h = int.from_bytes(head[28:30], "little") & 0x3FFF
+            return w, h
+        if fourcc == b"VP8L" and len(head) >= 25:
+            b = head[21:25]
+            w = 1 + (((b[1] & 0x3F) << 8) | b[0])
+            h = 1 + (((b[3] & 0x0F) << 10) | (b[2] << 2) | ((b[1] & 0xC0) >> 6))
+            return w, h
+        return None
+    if head.startswith(b"\xff\xd8"):
+        i = 2
+        n = len(head)
+        while i + 9 < n:
+            if head[i] != 0xFF:
+                i += 1
+                continue
+            marker = head[i + 1]
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            seg_len = int.from_bytes(head[i + 2:i + 4], "big")
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                          0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and i + 9 < n:
+                h = int.from_bytes(head[i + 5:i + 7], "big")
+                w = int.from_bytes(head[i + 7:i + 9], "big")
+                return w, h
+            if seg_len <= 0:
+                return None
+            i += 2 + seg_len
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# 候选与双闸
+# --------------------------------------------------------------------------- #
+def compare(a: dict, b: dict, *, hamming_max: int | None = None,
+            duration_tol: float | None = None) -> bool:
+    """两个内容是否视觉重复。photo/sticker 只比 dHash；video/animation 严格双闸。"""
+    hm = ml.VISUAL_HAMMING_MAX if hamming_max is None else hamming_max
+    tol = ml.VISUAL_DURATION_TOL if duration_tol is None else duration_tol
+    if a.get("kind") != b.get("kind"):
+        return False
+    if hamming(a.get("sig"), b.get("sig")) > hm:
+        return False
+    if a.get("kind") in ml.VISUAL_TIMED_KINDS:
+        if (a.get("width"), a.get("height")) != (b.get("width"), b.get("height")):
+            return False
+        da, db = a.get("duration"), b.get("duration")
+        if da is None or db is None:
+            return False
+        limit = max(2.0, tol * max(float(da), float(db)))
+        if abs(float(da) - float(db)) > limit:
+            return False
+    return True
+
+
+def _bitrate(size: int | None, duration: int | None) -> int | None:
+    if not size or not duration:
+        return None
+    return int(int(size) * 8 / max(1, int(duration)))
+
+
+def _rep_rows(conn: sqlite3.Connection) -> list[dict]:
+    """按 sha 取代表行（MIN(msg_id)），只含参与视觉判重的 kind。"""
+    kinds = ",".join("?" * len(ml.VISUAL_KINDS))
+    rows = conn.execute(
+        f"SELECT sha256, kind, size, duration, width, height, MIN(msg_id) AS msg_id "
+        f"FROM files WHERE sha256 IS NOT NULL AND kind IN ({kinds}) "
+        f"GROUP BY sha256", ml.VISUAL_KINDS).fetchall()
+    out = []
+    for raw in rows:
+        row = dict(raw)
+        row["bitrate"] = _bitrate(row.get("size"), row.get("duration"))
+        out.append(row)
+    return out
+
+
+def generate_candidates(conn: sqlite3.Connection) -> list[tuple[dict, dict]]:
+    """SQL 粗筛候选对：同 kind + size 比区间（毫秒级），细节双闸在 compare()。"""
+    rows = _rep_rows(conn)
+    by_kind: dict[str, list[dict]] = {}
+    for row in rows:
+        by_kind.setdefault(row["kind"], []).append(row)
+    lo, hi = ml.VISUAL_SIZE_RATIO_MIN, ml.VISUAL_SIZE_RATIO_MAX
+    pairs: list[tuple[dict, dict]] = []
+    for group in by_kind.values():
+        group.sort(key=lambda r: r.get("size") or 0)
+        for i in range(len(group)):
+            a = group[i]
+            size_a = a.get("size") or 0
+            if size_a <= 0:
+                continue
+            for j in range(i + 1, len(group)):
+                b = group[j]
+                size_b = b.get("size") or 0
+                if size_b > size_a * hi:
+                    break  # 已按 size 升序，后面的更大
+                if size_b < size_a * lo:
+                    continue
+                if a["sha256"] == b["sha256"]:
+                    continue
+                pairs.append((a, b))
+    return pairs
+
+
+def cluster(pairs: list[tuple[str, str]]) -> list[list[str]]:
+    """并查集传递聚类（A≈B、B≈C 归同组），返回大小 ≥2 的连通分量。"""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in pairs:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+    groups: dict[str, list[str]] = {}
+    for sha in parent:
+        groups.setdefault(find(sha), []).append(sha)
+    return [sorted(members) for members in groups.values() if len(members) >= 2]
+
+
+# --------------------------------------------------------------------------- #
+# 扫描
+# --------------------------------------------------------------------------- #
+def latest_scan_id(conn: sqlite3.Connection) -> str | None:
+    try:
+        row = conn.execute(
+            "SELECT scan_id FROM dup_groups ORDER BY created_at DESC LIMIT 1").fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    return row[0] if row else None
+
+
+def scan_library(lib_root: Path, conn: sqlite3.Connection, cfg: dict | None = None,
+                 emit=None) -> dict:
+    """扫描一个库：算指纹 → 找候选 → 双闸 → 聚类 → 写 dup_groups。
+
+    emit(event, payload)：progress{done,total} / done{summary} 两类事件。
+    """
+    lib_root = Path(lib_root)
+    emit = emit or (lambda *a, **k: None)
+    conn.row_factory = sqlite3.Row  # 调用方可能未设；统一在此保证按列名访问
+    now = datetime.now().isoformat(timespec="seconds")
+    rows = _rep_rows(conn)
+    total = len(rows)
+    emit("progress", {"done": 0, "total": total})
+    ffmpeg = find_ffmpeg(cfg)
+
+    summary = {"scanned": total, "sigs_ok": 0, "no_thumb": 0, "no_ffmpeg": 0,
+               "failed": 0, "groups": 0, "members": 0, "scan_id": None,
+               "unavailable": False}
+
+    # 复用上次已算好的指纹（只复用 ok 且算法一致）；no_thumb 等会重算，补图后自然纳入
+    cached: dict[str, bytes] = {}
+    try:
+        for raw in conn.execute(
+                "SELECT sha256, sig, algo, status FROM visual_sigs").fetchall():
+            if raw["status"] == "ok" and raw["algo"] == ml.DHASH_ALGO and raw["sig"]:
+                cached[raw["sha256"]] = bytes(raw["sig"])
+    except sqlite3.DatabaseError:
+        cached = {}
+
+    sigs: dict[str, dict] = {}
+    pending: list[tuple] = []
+    done = 0
+    for row in rows:
+        sha = row["sha256"]
+        sig = None
+        error = None
+        if ffmpeg is None:
+            status = "no_ffmpeg"
+        elif sha in cached:
+            sig, status = cached[sha], "ok"
+        else:
+            thumb = ml.thumb_path(lib_root, sha)
+            if not thumb.is_file():
+                status = "no_thumb"
+            else:
+                size = image_size(thumb)
+                if size and min(size) < ml.VISUAL_MIN_THUMB_EDGE:
+                    status = "failed"
+                    error = f"thumb_too_small:{size[0]}x{size[1]}"
+                else:
+                    try:
+                        sig, status = compute_dhash(thumb, ffmpeg=ffmpeg), "ok"
+                    except VisualError as exc:
+                        sig, status, error = None, "failed", str(exc)
+        key = {"ok": "sigs_ok", "no_thumb": "no_thumb",
+               "no_ffmpeg": "no_ffmpeg", "failed": "failed"}[status]
+        summary[key] += 1
+        sigs[sha] = {"sha256": sha, "kind": row["kind"], "size": row.get("size"),
+                     "duration": row.get("duration"), "width": row.get("width"),
+                     "height": row.get("height"), "bitrate": row.get("bitrate"),
+                     "sig": sig, "status": status}
+        pending.append(_sig_row(row, sig, status, error, now))
+        done += 1
+        if len(pending) >= ml.VISUAL_SCAN_BATCH:
+            conn.executemany(_UPSERT_SQL, pending)
+            conn.commit()
+            pending = []
+            emit("progress", {"done": done, "total": total})
+    if pending:
+        conn.executemany(_UPSERT_SQL, pending)
+        conn.commit()
+    emit("progress", {"done": done, "total": total})
+
+    if ffmpeg is None:
+        # 绝不产出空结果冒充「无重复」：明确标记不可用，保留上次分组不动
+        summary["unavailable"] = True
+        summary["groups"] = 0
+        emit("done", summary)
+        return summary
+
+    pairs = generate_candidates(conn)
+    links: list[tuple[str, str]] = []
+    for a, b in pairs:
+        sa, sb = sigs.get(a["sha256"]), sigs.get(b["sha256"])
+        if not sa or not sb or sa["status"] != "ok" or sb["status"] != "ok":
+            continue
+        if compare(sa, sb):
+            links.append((a["sha256"], b["sha256"]))
+
+    groups = cluster(links)
+    scan_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    conn.execute("DELETE FROM dup_groups")  # 重扫整体替换（dup_decisions 不动）
+    payload = []
+    for gid, members in enumerate(groups, start=1):
+        rep = members[0]
+        rep_sig = sigs[rep]["sig"]
+        for sha in members:
+            h = hamming(rep_sig, sigs[sha]["sig"]) if sha != rep else 0
+            payload.append((scan_id, gid, sha, h, now))
+        summary["members"] += len(members)
+    if payload:
+        conn.executemany(
+            "INSERT OR REPLACE INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+            "VALUES(?,?,?,?,?)", payload)
+    conn.commit()
+    summary["groups"] = len(groups)
+    summary["scan_id"] = scan_id
+    emit("done", summary)
+    return summary
+
+
+_UPSERT_SQL = ("INSERT OR REPLACE INTO visual_sigs"
+               "(sha256,algo,sig,kind,duration,width,height,bitrate,status,error,created_at) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+
+
+def _sig_row(row: dict, sig, status, error, now) -> tuple:
+    return (row["sha256"], ml.DHASH_ALGO, sig, row["kind"], row.get("duration"),
+            row.get("width"), row.get("height"), row.get("bitrate"), status, error, now)

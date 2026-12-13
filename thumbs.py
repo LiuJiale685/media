@@ -1,0 +1,378 @@
+"""缩略图兜底：本地抽帧（L2）+ 归档前门禁（方案见 docs/plans/缩略图兜底方案.md）。
+
+分工：
+  - L1 Telegram 原生缩略图 —— 由下载端负责（异步、需要引擎），本模块不碰；
+  - L2 本地抽帧 —— 本模块，用 ffmpeg 从还在本地的原文件里取一帧；
+  - 门禁 ensure_thumbs —— 归档/还原前调用：先试 L1（由调用方注入回调），再试 L2，
+    仍失败则按策略处理（默认 warn：照常归档，只记账）。
+
+为什么抽帧必须赶在归档前：冷归档会删掉本地原文件，删掉之后再想要图就只能从网盘
+下回整个加密包。归档前是最后一次廉价机会（每个视频 < 1 秒）。
+
+本模块只依赖 contracts_media（命名）与标准库，避免循环导入。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from contracts_media import THUMBS_DIR_NAME, thumb_file
+
+# files.thumb_state
+THUMB_OK = "ok"            # 有图（磁盘上确实有文件）
+THUMB_MISSING = "missing"  # 还没试过补/上次没补上，值得再试
+THUMB_FAILED = "failed"    # 确认补不上（消息已删 / 无法解码 / 无 ffmpeg）
+
+# files.thumb_source
+SRC_TELEGRAM = "telegram"
+SRC_LOCAL = "local"
+
+# archive_no_thumb_policy
+POLICY_WARN = "warn"    # 默认：照常归档，账本记账 + 摘要提示（用户确认接受无图）
+POLICY_BLOCK = "block"  # 严格：无图条目剔除出本次归档，留在本地下次再试
+
+CONFIG_FFMPEG_KEY = "ffmpeg_path"
+ENV_FFMPEG_KEY = "FFMPEG_EXE"
+THUMB_MAX_EDGE = 320          # 与 L1 的 320 目标一致
+EXTRACT_TIMEOUT = 60.0        # 单个视频抽帧上限；损坏文件不能卡住归档
+# 可以从原文件抽帧的类型；audio/voice/document/text 本就不是"看"的内容
+EXTRACT_KINDS = ("photo", "video", "animation", "sticker")
+
+# 进程调用入口（单独一层，便于测试替换）。故意不直接用 subprocess.run：
+# 归档测试会 mock subprocess.run 来伪造 bz.exe，那样会连带把抽帧也一起假掉。
+_run_process = subprocess.run
+
+
+# --------------------------------------------------------------------------- #
+# ffmpeg 定位：config > 环境变量 > imageio-ffmpeg（可选依赖，wheel 自带 exe）
+# --------------------------------------------------------------------------- #
+def find_ffmpeg(cfg: dict | None = None) -> Path | None:
+    """返回可用的 ffmpeg 路径；找不到返回 None（调用方据此降级，不报错）。"""
+    candidates: list[str] = []
+    if cfg:
+        p = (cfg.get(CONFIG_FFMPEG_KEY) or "").strip()
+        if p:
+            candidates.append(os.path.expandvars(os.path.expanduser(p)))
+    env = (os.environ.get(ENV_FFMPEG_KEY) or "").strip()
+    if env:
+        candidates.append(os.path.expandvars(os.path.expanduser(env)))
+    for c in candidates:
+        path = Path(c)
+        if path.is_file():
+            return path
+    try:  # 可选依赖：装了就用，没装不影响其它功能
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+    return Path(exe) if exe and Path(exe).is_file() else None
+
+
+def ffmpeg_available(cfg: dict | None = None) -> bool:
+    return find_ffmpeg(cfg) is not None
+
+
+# --------------------------------------------------------------------------- #
+# 抽帧（L2）
+# --------------------------------------------------------------------------- #
+def thumb_time_seconds(duration: float | None) -> float:
+    """取帧时间点：min(1s, 10% 时长)。
+
+    首帧常是黑屏/过渡帧，往里面挪一点出图更有代表性；但长视频不能往后挪太多
+    （片头之后可能才出现画面）。时长未知时按 1 秒盲取。
+    """
+    try:
+        d = float(duration or 0)
+    except (TypeError, ValueError):
+        d = 0.0
+    if d <= 0:
+        return 1.0
+    return max(0.0, min(1.0, d * 0.1))
+
+
+def _ffmpeg_cmd(exe: Path, src: Path, out: Path, seek: float) -> list[str]:
+    return [str(exe), "-v", "error", "-nostdin",
+            "-ss", f"{seek:.3f}", "-i", str(src),
+            "-frames:v", "1",
+            "-vf", f"scale='min({THUMB_MAX_EDGE},iw)':-2",
+            "-q:v", "5", "-f", "image2", "-c:v", "mjpeg", "-y", str(out)]
+
+
+def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
+                  cfg: dict | None = None, ffmpeg: Path | None = None,
+                  timeout: float = EXTRACT_TIMEOUT) -> tuple[bool, str]:
+    """从 src 抽一帧存成 dest（JPEG）。返回 (成功, 失败原因)。
+
+    失败原因取值：no_ffmpeg / file_missing / decode_failed / timeout。
+    先写 .tmp 再原子替换，避免留下半张图。
+    """
+    src = Path(src)
+    dest = Path(dest)
+    if not src.is_file():
+        return False, "file_missing"
+    exe = ffmpeg or find_ffmpeg(cfg)
+    if exe is None:
+        return False, "no_ffmpeg"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    seeks = [thumb_time_seconds(duration)]
+    if seeks[0] > 0:
+        seeks.append(0.0)  # 指定时间点取不到（短视频/关键帧问题）就退回首帧
+    last = "decode_failed"
+    for seek in seeks:
+        try:
+            proc = _run_process(_ffmpeg_cmd(exe, src, tmp, seek),
+                                capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            last = "timeout"
+            _unlink_quietly(tmp)
+            continue
+        except OSError:
+            last = "no_ffmpeg"
+            _unlink_quietly(tmp)
+            break
+        if proc.returncode == 0 and _looks_like_image(tmp):
+            os.replace(tmp, dest)
+            return True, ""
+        last = "decode_failed"
+    _unlink_quietly(tmp)
+    return False, last
+
+
+def _looks_like_image(path: Path) -> bool:
+    try:
+        head = path.read_bytes()[:12]
+    except OSError:
+        return False
+    return (head.startswith(b"\xff\xd8\xff")            # JPEG
+            or head.startswith(b"\x89PNG\r\n\x1a\n")    # PNG
+            or head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# 账本记账（files 表三列，按 sha256 写：同内容的所有路径同值）
+# --------------------------------------------------------------------------- #
+def record_thumb(conn, shas, state: str, source: str | None = None,
+                 error: str | None = None) -> None:
+    """把缩略图状态写到 files 表（按 sha256 批量）。
+
+    磁盘上的文件始终是事实来源；这三列只解释"有没有 / 从哪来 / 为什么没有"，
+    所以写失败也不该影响主流程。source/error 传 None 表示"不覆盖已有值"
+    （例如只确认有图、但不知道来源时）。
+    """
+    shas = [s for s in dict.fromkeys(shas or []) if s]
+    if not shas:
+        return
+    sets = ["thumb_state=?"]
+    values: list = [state]
+    if source is not None:
+        sets.append("thumb_source=?")
+        values.append(source)
+    if error is not None:
+        sets.append("thumb_error=?")
+        values.append(error[:200] or None)
+    try:
+        marks = ",".join("?" * len(shas))
+        conn.execute(f"UPDATE files SET {', '.join(sets)} WHERE sha256 IN ({marks})",
+                     [*values, *shas])
+    except Exception:
+        pass
+
+
+def thumb_states(conn, shas) -> dict[str, tuple[str | None, str | None]]:
+    """批量读缩略图状态 → {sha: (thumb_state, thumb_source)}。老库缺列时返回空。"""
+    shas = [s for s in dict.fromkeys(shas or []) if s]
+    if not shas:
+        return {}
+    out: dict[str, tuple[str | None, str | None]] = {}
+    try:
+        for start in range(0, len(shas), 500):
+            chunk = shas[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for sha, state, source in conn.execute(
+                    f"SELECT sha256, thumb_state, thumb_source FROM files "
+                    f"WHERE sha256 IN ({marks})", chunk):
+                out[sha] = (state, source)
+    except Exception:
+        return {}
+    return out
+
+
+def missing_shas(conn, *, limit: int | None = None) -> list[dict]:
+    """列出"还该补图"的内容：磁盘上没图，且账本不是 failed。
+
+    返回 [{sha256, msg_id, kind, path, duration}]，按 sha 去重（同内容只补一次）。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT sha256, msg_id, kind, path, duration FROM files "
+            "WHERE kind IN ('photo','video','animation','sticker','audio',"
+            "'voice','document') AND (thumb_state IS NULL OR thumb_state != 'failed') "
+            "ORDER BY msg_id").fetchall()
+    except Exception:
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for sha, msg_id, kind, path, duration in rows:
+        if not sha or sha in seen:
+            continue
+        seen.add(sha)
+        out.append({"sha256": sha, "msg_id": msg_id, "kind": kind,
+                    "path": path, "duration": duration})
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 归档门禁
+# --------------------------------------------------------------------------- #
+def _entry_kind_map(conn, shas) -> dict[str, tuple[str | None, object, str | None]]:
+    """sha → (kind, duration, head 相对路径)，供抽帧用（entries 里没带 kind）。"""
+    out: dict[str, tuple[str | None, object, str | None]] = {}
+    shas = [s for s in dict.fromkeys(shas or []) if s]
+    for start in range(0, len(shas), 500):
+        chunk = shas[start:start + 500]
+        marks = ",".join("?" * len(chunk))
+        for sha, kind, duration, path in conn.execute(
+                f"SELECT sha256, kind, duration, path FROM files "
+                f"WHERE sha256 IN ({marks})", chunk):
+            if sha not in out:  # 同内容多路径：第一条（任意）就够抽帧
+                out[sha] = (kind, duration, path)
+    return out
+
+
+def ensure_thumbs(library_root: Path, conn, entries: list[dict], *,
+                  l1=None, policy: str = POLICY_WARN, cfg: dict | None = None,
+                  emit=None, ffmpeg: Path | None = None) -> tuple[list[dict], dict]:
+    """归档/还原前的缩略图门禁：有图放过，没图先补，补不上按策略处理。
+
+    entries 用 archive.select_archive_candidates() 的形状（sha256 / member_path /
+    msg_ids / restore_paths）。l1 是可选的回调 (sha, msg_ids) -> (ok, reason)，
+    由调用方注入（引擎在异步侧，本模块保持同步、不依赖 TDLib）。
+
+    返回 (保留下来的 entries, report)。policy=block 时把仍无图的条目剔出 entries。
+    """
+    emit = emit or (lambda name, payload: None)
+    entries = list(entries or [])
+    shas = [e["sha256"] for e in entries if e.get("sha256")]
+    report = {"checked": len(shas), "already": 0, "telegram": 0, "local": 0,
+              "failed": 0, "blocked": [], "warned": 0, "policy": policy,
+              "ffmpeg": bool(ffmpeg or find_ffmpeg(cfg))}
+    if not shas:
+        return entries, report
+
+    root = Path(library_root)
+    kinds = _entry_kind_map(conn, shas)
+    states = thumb_states(conn, shas)
+    todo = [s for s in dict.fromkeys(shas) if not thumb_file(root / THUMBS_DIR_NAME, s).is_file()]
+    report["already"] = report["checked"] - len(todo)
+    emit("thumbs_start", {"total": report["checked"], "missing": len(todo)})
+    if not todo:
+        return entries, report
+
+    fixed: dict[str, str] = {}     # sha -> source
+    errors: dict[str, list[str]] = {}
+    by_sha = {e["sha256"]: e for e in entries if e.get("sha256")}
+
+    for idx, sha in enumerate(todo, 1):
+        errs: list[str] = []
+        entry = by_sha.get(sha) or {}
+        # L1：Telegram 原生缩略图（消息还在收藏里才补得到）
+        if l1 is not None:
+            try:
+                ok, reason = l1(sha, entry.get("msg_ids") or [])
+            except Exception as exc:  # 单条失败不影响整批
+                ok, reason = False, f"l1_error:{exc.__class__.__name__}"
+            if ok:
+                fixed[sha] = SRC_TELEGRAM
+            else:
+                errs.append(f"l1={reason or 'unknown'}")
+        elif states.get(sha, (None, None))[1] == SRC_LOCAL:
+            errs.append("l1=skipped")
+        else:
+            errs.append("l1=engine_unavailable")
+
+        # L2：本地抽帧（此刻原文件还在本地，是最后一次机会）
+        if sha not in fixed:
+            kind, duration, rel = kinds.get(sha, (None, None, None))
+            if kind not in EXTRACT_KINDS:
+                errs.append("l2=not_visual")
+            elif not rel or not (root / rel).is_file():
+                errs.append("l2=file_missing")
+            else:
+                ok, reason = extract_frame(root / rel,
+                                            thumb_file(root / THUMBS_DIR_NAME, sha),
+                                            duration=duration, cfg=cfg, ffmpeg=ffmpeg)
+                if ok:
+                    fixed[sha] = SRC_LOCAL
+                else:
+                    errs.append(f"l2={reason}")
+
+        if sha in fixed:
+            record_thumb(conn, [sha], THUMB_OK, fixed[sha], None)
+            report[fixed[sha]] += 1
+        else:
+            record_thumb(conn, [sha], THUMB_FAILED, None, ";".join(errs))
+            errors[sha] = errs
+            report["failed"] += 1
+
+        if idx % 20 == 0 or idx == len(todo):
+            emit("thumbs_progress", {"done": len(fixed), "failed": report["failed"],
+                                     "total": len(todo),
+                                     "remaining": len(todo) - idx})
+
+    # 策略：block 把仍无图的条目留在本地；warn 照常归档但记账
+    kept = entries
+    if policy == POLICY_BLOCK and errors:
+        kept = [e for e in entries if e.get("sha256") not in errors]
+        report["blocked"] = [
+            {"sha256": sha, "name": Path((by_sha.get(sha) or {}).get("member_path")
+                                         or sha).name,
+             "reason": ";".join(errs)}
+            for sha, errs in errors.items()]
+    else:
+        report["warned"] = len(errors)
+        report["blocked"] = [
+            {"sha256": sha,
+             "name": Path((by_sha.get(sha) or {}).get("member_path") or sha).name,
+             "reason": ";".join(errs)}
+            for sha, errs in errors.items()]
+
+    try:
+        conn.commit()  # 记账立即落盘：归档中途失败也不会丢"哪些没图"
+    except Exception:
+        pass
+    emit("thumbs_done", json.loads(json.dumps(report, default=str)))
+    return kept, report
+
+
+def summarize(report: dict) -> str:
+    """一句话摘要，给 CLI/归档页用。"""
+    parts = [f"检查 {report['checked']} 个内容",
+             f"已有 {report['already']}"]
+    if report["telegram"]:
+        parts.append(f"Telegram 补回 {report['telegram']}")
+    if report["local"]:
+        parts.append(f"本地抽帧 {report['local']}")
+    if report["failed"]:
+        if report["policy"] == POLICY_BLOCK:
+            parts.append(f"仍无图 {report['failed']} 个已跳过归档")
+        else:
+            parts.append(f"仍无图 {report['failed']} 个（已记账，照常归档）")
+    return "；".join(parts) + "。"
+
+
+def elapsed(start: float) -> float:
+    return round(time.monotonic() - start, 1)

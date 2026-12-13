@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>冷归档 · 收藏媒体库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+
+<aside class="side">
+  <div class="logo">收藏媒体库</div>
+  <nav>
+    <a href="/viewer.html"><span class="ic">▦</span><span class="lbl">媒体浏览</span></a>
+    <a href="/archive.html" class="on"><span class="ic">❄</span><span class="lbl">冷归档</span></a>
+  </nav>
+  <div class="live" id="sideLive">
+    <div><span class="pulse"></span><span id="liveState">空闲</span></div>
+    <div class="p" id="liveLibs">在线库 —</div>
+  </div>
+</aside>
+
+<main class="app-main">
+  <div class="topbar">
+    <h2>冷归档</h2>
+    <div class="right">
+      <label class="muted" style="font-size:12px">媒体库</label>
+      <select id="libSelect" style="min-width:160px"></select>
+    </div>
+  </div>
+
+  <div style="padding:20px 22px 70px">
+
+    <!-- 环境检查 -->
+    <section class="card">
+      <div class="stats" id="envRow"><span>检查环境中…</span></div>
+      <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
+        归档把指定月份之前的原文件打进 AES 加密包（<code>archives/</code>），账本与缩略图保留在本地，原文件从本地删除。<br>
+        包需要你手动上传到网盘，回来后点「确认已上传」；未确认前包文件不会被清理（单副本窗口期）。</p>
+      <div id="pwdBox" style="display:none;margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
+        <div class="row">
+          <div class="field" style="min-width:200px"><label for="pwdNew">归档密码（≥6 字符）</label>
+            <input id="pwdNew" type="password" autocomplete="new-password"></div>
+          <div class="field" style="min-width:200px"><label for="pwdNew2">再输入一遍</label>
+            <input id="pwdNew2" type="password" autocomplete="new-password"></div>
+          <div class="field" style="margin-left:auto"><label>&nbsp;</label>
+            <button class="primary" id="btnSetPwd">保存密码</button></div>
+        </div>
+        <p class="muted" style="font-size:12px;margin:10px 0 0;line-height:1.75">
+          <b style="color:var(--warn)">密码只存在本机 config.json，系统无法找回。</b>
+          一旦丢失，云端归档包将永久无法解密——请记录到密码管理器或纸质备份等离线位置。</p>
+      </div>
+    </section>
+
+    <!-- 归档触发 -->
+    <section class="card">
+      <div class="row" style="align-items:flex-end">
+        <div class="field" style="width:150px"><label for="arcMode">归档方式</label>
+          <select id="arcMode">
+            <option value="months" selected>按时间</option>
+            <option value="tags">按标签</option>
+          </select></div>
+        <div class="field" style="width:190px" id="monthsField"><label for="months">归档多久之前的文件</label>
+          <select id="months">
+            <option value="1">1 个月前</option>
+            <option value="3" selected>3 个月前</option>
+            <option value="6">6 个月前</option>
+            <option value="12">12 个月前</option>
+            <option value="24">24 个月前</option>
+          </select></div>
+        <div class="field" style="margin-left:auto"><label>&nbsp;</label>
+          <button class="primary" id="btnArchive">开始归档</button></div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="ghost" id="btnExportLedger">导出账本备份</button></div>
+      </div>
+      <div class="field" id="tagsField" style="display:none;margin-top:12px">
+        <label>选择标签（可多选，命中任一即归档，忽略时间）</label>
+        <div class="chips" id="arcTags"><span class="muted" style="font-size:12px">加载标签中…</span></div>
+      </div>
+      <div class="bar" style="margin-top:14px"><i id="arcBar"></i></div>
+      <div class="stats" style="margin-top:9px"><span id="arcMsg">空闲</span></div>
+    </section>
+
+    <!-- 待上传（staging） -->
+    <section class="card" style="padding:0;overflow:hidden">
+      <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px">
+        <b style="font-size:13px">待上传的归档包</b>
+        <span class="pill warn" id="stagingCount">0 个</span>
+        <span class="muted" style="font-size:12px;margin-left:auto">上传完成后逐个点「确认已上传」，包文件才会被清理</span>
+      </div>
+      <div id="ledgerHint" style="display:none;padding:0 16px 8px;font-size:12px;color:var(--muted)"></div>
+      <div style="max-height:32vh;overflow:auto">
+        <table class="files" style="table-layout:fixed">
+          <thead><tr>
+            <th style="width:320px">包名</th><th style="width:88px">月份</th><th style="width:96px">大小</th>
+            <th style="width:78px">文件数</th><th style="width:150px">SHA256</th><th style="width:118px">操作</th><th></th>
+          </tr></thead>
+          <tbody id="stagingRows"><tr><td colspan="7" class="empty">暂无待上传包</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 归档包总清单 -->
+    <section class="card" style="padding:0;overflow:hidden">
+      <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px">
+        <b style="font-size:13px">归档包清单</b>
+        <span class="pill" id="archivesCount">0 个</span>
+        <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:5px;margin-left:auto;cursor:pointer;user-select:none">
+          <input type="checkbox" id="deleteSource" checked>
+          成功还原后删除 restore/ 源包
+        </label>
+        <span class="muted" style="font-size:12px">整包还原需要先把包放进 restore/ 目录</span>
+      </div>
+      <div style="max-height:34vh;overflow:auto">
+        <table class="files" style="table-layout:fixed">
+          <thead><tr>
+            <th style="width:320px">包名</th><th style="width:88px">月份</th><th style="width:96px">大小</th>
+            <th style="width:78px">文件数</th><th style="width:150px">SHA256</th>
+            <th style="width:88px">状态</th><th style="width:118px">操作</th><th></th>
+          </tr></thead>
+          <tbody id="archiveRows"><tr><td colspan="8" class="empty">尚未归档</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- restore 缓存 -->
+    <section class="card">
+      <div class="row" style="align-items:center">
+        <div>
+          <b style="font-size:13px">restore/ 还原缓存</b>
+          <div class="muted" style="font-size:12px;margin-top:4px" id="restoreDir">—</div>
+        </div>
+        <div style="margin-left:auto;display:flex;gap:10px">
+          <button class="ghost" id="btnClearCache" disabled>清空缓存</button>
+        </div>
+      </div>
+      <div class="stats" id="cacheRow" style="margin-top:12px"><span>无缓存包</span></div>
+      <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
+        <div class="row">
+          <div class="field" style="flex:1;min-width:280px"><label for="rebuildZip">从包扫描重建索引（账本丢失时兜底）</label>
+            <input id="rebuildZip" placeholder="归档包完整路径，如 D:\lib\restore\archive_2026-01_20261208_001.zip"></div>
+          <div class="field"><label>&nbsp;</label>
+            <button class="ghost" id="btnRebuild">扫描重建</button></div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app-common.js"></script>
+<script src="/app-media.js"></script>
+<script src="/archive.js"></script>
+</body>
+</html>

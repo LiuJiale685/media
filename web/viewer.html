@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>媒体浏览 · 收藏媒体库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+
+<aside class="side">
+  <div class="logo">收藏媒体库</div>
+  <nav>
+    <a href="/viewer.html" class="on"><span class="ic">▦</span><span class="lbl">媒体浏览</span></a>
+    <a href="/archive.html"><span class="ic">❄</span><span class="lbl">冷归档</span></a>
+  </nav>
+  <div class="live" id="sideLive">
+    <div><span class="pulse"></span><span id="liveState">空闲</span></div>
+    <div class="p" id="liveLibs">在线库 —</div>
+  </div>
+</aside>
+
+<main class="app-main">
+  <div class="topbar">
+    <h2>媒体浏览</h2>
+    <div class="right">
+      <label class="muted" style="font-size:12px">媒体库</label>
+      <select id="libSelect" style="min-width:160px"></select>
+      <button class="ghost" id="btnNewLib" type="button" style="padding:7px 12px">＋ 新建库</button>
+      <button class="ghost" id="btnActivateLib" type="button" style="padding:7px 12px">设为当前</button>
+      <button class="ghost" id="btnDeleteLib" type="button" style="padding:7px 12px">删除库</button>
+      <div class="stats" id="statsRow"></div>
+    </div>
+  </div>
+  <div class="imp-banner" id="impBanner" style="display:none"></div>
+  <div style="padding:20px 22px 70px">
+    <section class="card">
+      <div class="row">
+        <div class="field" style="flex:1 1 240px"><label for="q">搜索</label>
+          <input id="q" type="search" placeholder="文件名 / 描述 / 标签"></div>
+        <div class="field"><label for="vKind">类型</label>
+          <select id="vKind">
+            <option value="">全部</option><option value="photo">图片</option>
+            <option value="video">视频</option><option value="animation">动图</option>
+            <option value="sticker">贴纸</option><option value="audio">音频</option>
+            <option value="voice">语音</option><option value="document">文件</option>
+            <option value="text">文本</option>
+          </select></div>
+        <div class="field"><label for="vSince">开始日期</label><input type="date" id="vSince"></div>
+        <div class="field"><label for="vUntil">截止日期</label><input type="date" id="vUntil"></div>
+        <div class="field"><label for="vSort">排序</label>
+          <select id="vSort"><option value="desc">时间倒序</option><option value="asc">时间正序</option></select></div>
+        <div class="field"><label for="per">每页</label>
+          <select id="per"><option>24</option><option selected>48</option><option>96</option></select></div>
+        <div class="field"><label>&nbsp;</label>
+          <label class="chk-inline"><input type="checkbox" id="showHidden"> 显示已隐藏</label></div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="ghost" id="btnReset" style="padding:9px 14px">清除筛选</button></div>
+      </div>
+      <div class="row" style="margin-top:14px;align-items:flex-end">
+        <div class="field" style="flex:1 1 200px"><label for="bulkColl">批量收藏</label>
+          <select id="bulkColl"><option value="">选择收藏夹…</option></select></div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="ghost" id="btnBulkCollect" disabled>加入收藏</button></div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="ghost" id="btnBulkUncollect" disabled>移出收藏</button></div>
+      </div>
+      <div class="row" style="margin-top:14px;align-items:flex-end">
+        <div class="field" style="flex:1 1 260px"><label for="bulkTag">批量打标</label>
+          <input id="bulkTag" placeholder="输入标签，多个用逗号或空格分隔"></div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="primary" id="btnBulkAdd" disabled>添加到选中</button></div>
+        <div class="field"><label>已选</label>
+          <span id="selCount" class="muted" style="font-size:12.5px">0 项</span></div>
+        <div class="field" style="margin-left:auto"><label>&nbsp;</label>
+          <div style="display:flex;gap:10px">
+            <button class="ghost" id="btnPick">批量选择</button>
+            <button class="ghost" id="btnClearSel" disabled>清空选择</button>
+            <button class="ghost" id="btnRestore" disabled>还原所选</button>
+            <button class="ghost" id="btnImport">导入文件夹</button>
+            <button class="ghost" id="btnSuggest">补标建议</button>
+            <button class="ghost" id="btnManageTags">管理标签</button>
+            <button class="ghost" id="btnManageColl">管理收藏夹</button>
+            <button class="ghost" id="btnHistory">标签历史</button>
+            <button class="ghost" id="btnVisual">疑似重复<span class="badge-dot" id="visualBadge" style="display:none"></span></button>
+          </div></div>
+      </div>
+      <div class="chips" id="collChips" style="margin-top:14px"></div>
+      <div class="chips" id="tagChips" style="margin-top:8px"></div>
+    </section>
+    <section style="margin-top:16px">
+      <div class="grid" id="grid"></div>
+      <div class="pager" id="pager"></div>
+    </section>
+  </div>
+</main>
+
+<dialog class="modal" id="modal">
+  <div class="head">
+    <h3 id="mTitle"></h3>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="mClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="media" id="mMedia"></div>
+    <div class="mgroup" id="mGroup"></div>
+    <dl id="mMeta"></dl>
+    <div id="mRelated"></div>
+    <div style="margin-top:14px">
+      <div class="muted" style="font-size:12px;margin-bottom:6px">
+        打标：回车或「添加到当前文件」只作用于当前文件；给整组打标请点上方「给本组 N 个打标」。点已有标签上的 × 可删除</div>
+      <div style="display:flex;gap:8px">
+        <input id="mTagInput" placeholder="输入标签，多个用逗号或空格分隔" style="flex:1">
+        <button class="primary" id="mTagAdd">添加到当前文件</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="histModal">
+  <div class="head">
+    <h3>标签历史</h3>
+    <span class="muted" id="histLib" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="histClose">关闭</button>
+  </div>
+  <div class="body">
+    <p class="muted" style="font-size:12px;margin:0 0 10px;line-height:1.6">
+      每次打标 / 去标都会存一个版本（每个库保留最近 100 个）。点某一行的「恢复」会撤销<b>该次及之后</b>的所有打标，
+      回到那次操作之前的状态；恢复本身也会记一个版本，可以再恢复回来。</p>
+    <div style="max-height:52vh;overflow:auto">
+      <table class="files">
+        <thead><tr>
+          <th style="width:158px">时间</th><th>操作</th>
+          <th style="width:70px">影响</th><th style="width:96px"></th>
+        </tr></thead>
+        <tbody id="histRows"></tbody>
+      </table>
+    </div>
+    <div id="histConfirm" style="display:none;margin-top:12px;padding:11px 13px;
+         border:1px solid var(--line);border-radius:10px">
+      <div id="histConfirmText" style="font-size:12.5px"></div>
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:10px">
+        <button class="ghost" id="histCancel">取消</button>
+        <button class="danger" id="histDo">确认恢复</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="tagModal">
+  <div class="head">
+    <h3>标签管理</h3>
+    <span class="muted" id="tagLib" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="tagClose">关闭</button>
+  </div>
+  <div class="body">
+    <p class="muted" style="font-size:12px;margin:0 0 10px;line-height:1.6">
+      删除只移除索引里的标签，<b>不会删除任何媒体文件</b>；删除会记入标签历史，可从「标签历史」恢复。</p>
+    <div style="max-height:56vh;overflow:auto">
+      <table class="files">
+        <thead><tr><th>标签</th><th style="width:100px">内容数</th><th style="width:96px"></th></tr></thead>
+        <tbody id="tagRows"></tbody>
+      </table>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="collModal">
+  <div class="head">
+    <h3>收藏夹管理</h3>
+    <span class="muted" id="collLib" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="collClose">关闭</button>
+  </div>
+  <div class="body">
+    <p class="muted" style="font-size:12px;margin:0 0 10px;line-height:1.6">
+      收藏夹是库内的命名集合，收藏按内容（SHA256）生效。删除收藏夹只移除收藏关系，
+      <b>不会删除任何媒体文件，也不影响标签</b>。</p>
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <input id="newCollName" placeholder="新收藏夹名称" style="flex:1">
+      <button class="primary" id="btnCreateColl">新建</button>
+    </div>
+    <div style="max-height:50vh;overflow:auto">
+      <table class="files">
+        <thead><tr><th>收藏夹</th><th style="width:100px">内容数</th><th style="width:96px"></th></tr></thead>
+        <tbody id="collRows"></tbody>
+      </table>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="sugModal">
+  <div class="head">
+    <h3>补标建议</h3>
+    <span class="muted" id="sugCount" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="sugClose">关闭</button>
+  </div>
+  <div class="body">
+    <p class="muted" style="font-size:12px;margin:0 0 10px;line-height:1.6">
+      根据消息顺序、相册数量和媒体类型，找出「上一组有标签、紧接着的下一组没有描述且空标签」的续组。
+      请核对来源与目标后再应用；应用会写入标签历史，可撤销。</p>
+    <div id="sugList" style="max-height:56vh;overflow:auto"></div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px">
+      <button class="ghost" id="sugRestore" style="display:none">恢复已忽略</button>
+      <button class="ghost" id="sugSelectAll">全选 / 反选</button>
+      <button class="primary" id="sugApply" disabled>应用选中</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="cmpModal" style="max-width:min(1120px,95vw)">
+  <div class="head">
+    <h3>两组资源对比</h3>
+    <span class="muted" id="cmpSub" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="cmpClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="cmp-wrap">
+      <div class="cmp-col" id="cmpLeft"></div>
+      <div class="cmp-col" id="cmpRight"></div>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="libModal">
+  <div class="head">
+    <h3>新建媒体库</h3>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="libModalClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="field"><label for="newLibName">库名称</label>
+      <input id="newLibName" placeholder="例如：工作素材"></div>
+    <div class="field"><label for="newLibPath">目录路径（必须是绝对路径）</label>
+      <input id="newLibPath" placeholder="例如 D:\Telegram\工作"></div>
+    <p class="muted" style="font-size:12px;margin-top:8px;line-height:1.6">
+      目录会自动创建并测试可写。每个库目录自带索引与媒体文件，可整体搬运/备份；浏览页可单库查看或聚合全部库。</p>
+    <div style="margin-top:14px;text-align:right">
+      <button class="primary" id="btnCreateLib">创建并设为当前</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="visualModal" style="max-width:min(1180px,95vw)">
+  <div class="head">
+    <h3>疑似重复（视觉分组）</h3>
+    <span class="muted" id="visualSub" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="visualClose">关闭</button>
+  </div>
+  <div class="body">
+    <p class="muted" style="font-size:12px;margin:0 0 12px;line-height:1.6">
+      按缩略图 dHash 视觉相似度分组，仅影响展示与整理，<b>不阻断下载、不删除内容</b>。
+      默认勾选推荐保留项（本地存在 → 分辨率 → 码率 → 大小），其余勾选「隐藏」。</p>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+      <button class="primary" id="visualScan">开始扫描</button>
+      <label class="chk-inline"><input type="checkbox" id="visualIncludeDone"> 显示已处置组</label>
+      <span class="muted" id="visualStatus" style="font-size:12.5px"></span>
+      <div style="margin-left:auto;display:flex;gap:10px">
+        <button class="ghost" id="visualApply">应用筛选（隐藏未选）</button>
+        <button class="ghost" id="visualRestore">恢复全部</button>
+        <button class="danger" id="visualTrash">清理已隐藏</button>
+      </div>
+    </div>
+    <div id="visualList" style="max-height:62vh;overflow:auto"></div>
+    <div id="visualConfirm" style="display:none;margin-top:14px;padding:12px 14px;
+         border:1px solid var(--line);border-radius:10px">
+      <div id="visualConfirmText" style="font-size:12.5px;line-height:1.7"></div>
+      <label class="chk-inline" style="margin-top:8px">
+        <input type="checkbox" id="visualConfirmChk"> 我已确认，把上述内容移入回收站（可还原）</label>
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:10px">
+        <button class="ghost" id="visualConfirmCancel">取消</button>
+        <button class="danger" id="visualConfirmDo" disabled>确认清理</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<dialog class="modal" id="importModal">
+  <div class="head">
+    <h3>导入文件夹</h3>
+    <span class="muted" id="impLib" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="impClose">关闭</button>
+  </div>
+  <div class="body">
+    <p class="muted" style="font-size:12px;margin:0 0 10px;line-height:1.6">
+      选择文件夹后，其中的图片/视频会导入当前库，并按目录层级自动打标（每层目录名各算一个标签），
+      同一父目录的文件自动归为一组。其余类型的文件会被跳过并列出清单。</p>
+    <div class="field"><label for="impDir">目录（绝对路径）</label>
+      <div style="display:flex;gap:8px">
+        <input id="impDir" placeholder="例如 D:\素材\旅行" style="flex:1">
+        <button class="ghost" id="impBrowse" style="white-space:nowrap">浏览…</button>
+      </div></div>
+    <div class="field"><label for="impTags">手动标签（逗号或空格分隔，追加到每个文件）</label>
+      <input id="impTags" placeholder="例如 旅行, 风景"></div>
+    <div class="field"><label for="impAction">源文件处置</label>
+      <select id="impAction">
+        <option value="delete" selected>删除（移动到库，不可恢复）</option>
+        <option value="keep">不删除（复制进库，源保留）</option>
+        <option value="recycle">移入回收站（可恢复）</option>
+      </select></div>
+    <div id="impProgress" style="display:none;margin-top:12px;padding:10px 12px;
+         border:1px solid var(--line);border-radius:10px;font-size:12.5px"></div>
+    <div id="impResult" style="margin-top:12px"></div>
+    <div style="margin-top:14px;text-align:right">
+      <button class="primary" id="impStart">开始导入</button>
+    </div>
+  </div>
+</dialog>
+
+<script src="/app-common.js"></script>
+<script src="/app-media.js"></script>
+<script src="/viewer.js"></script>
+</body>
+</html>
