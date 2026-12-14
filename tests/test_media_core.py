@@ -2436,16 +2436,30 @@ class RunExportTest(_LibFixture):
         self.assertEqual(self.conn.execute(
             "SELECT COUNT(*) FROM files").fetchone()[0], 1)
 
-    def test_mv_verify_failure_keeps_library(self):
+    def test_mv_moves_file_out_of_library(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"hello", tags=["A"],
+                         thumb=True)
+        plan = self._plan()
+        with mock.patch.object(mlib, "require_send2trash"), \
+                mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            res = xm.run_export(plan, mode="mv", delete_source=True,
+                                emit=lambda *a: None)
+        self.assertEqual(res["verified"], 1)
+        self.assertEqual((self.out / "A" / "a.jpg").read_bytes(), b"hello")
+        self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
+        self.assertFalse(mlib.thumb_path(self.root, sha).exists())
+        self.assertEqual(res["purged"]["removed_paths"], 0)
+        self.assertEqual(res["purged"]["removed_thumbs"], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 0)
+
+    def test_mv_move_failure_keeps_library(self):
         sha = "a" * 64
         self.add_content(sha, ["media/2026/01/a.jpg"], data=b"hello", tags=["A"])
         plan = self._plan()
-
-        def bad_copy(src, dst, *a, **kw):
-            Path(dst).parent.mkdir(parents=True, exist_ok=True)
-            Path(dst).write_bytes(b"truncated")
-
-        with mock.patch.object(xm.shutil, "copy2", bad_copy):
+        with mock.patch.object(mlib, "require_send2trash"), \
+                mock.patch.object(xm, "_move_file", side_effect=OSError("locked")):
             res = xm.run_export(plan, mode="mv", delete_source=True,
                                 emit=lambda *a: None)
         self.assertEqual(res["verified"], 0)
@@ -2455,19 +2469,33 @@ class RunExportTest(_LibFixture):
             "SELECT COUNT(*) FROM files").fetchone()[0], 1)
         self.assertTrue(res["failed"])
 
+    def test_mv_missing_send2trash_changes_nothing(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"hello", tags=["A"])
+        plan = self._plan()
+        with mock.patch.dict(sys.modules, {"send2trash": None}):
+            with self.assertRaises(mlib.DependencyError):
+                xm.run_export(plan, mode="mv", delete_source=True)
+        self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+        self.assertFalse((self.out / "A" / "a.jpg").exists())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
     def test_mv_deletes_all_hardlinks(self):
         data = b"hello"
         sha = hashlib.sha256(data).hexdigest()
         self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/02/a-copy.jpg"],
                          data=data, tags=["A"], thumb=True)
         plan = self._plan()
-        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+        with mock.patch.object(mlib, "require_send2trash"), \
+                mock.patch.object(mlib, "send_to_trash", _fake_trash):
             res = xm.run_export(plan, mode="mv", delete_source=True,
                                 emit=lambda *a: None)
         self.assertEqual(res["verified"], 1)
-        self.assertEqual(res["purged"]["removed_paths"], 2)
+        self.assertEqual(res["purged"]["removed_paths"], 1)   # 移走 1 条，剩 1 条进回收站
         self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
         self.assertFalse((self.root / "media/2026/02/a-copy.jpg").exists())
+        self.assertEqual((self.out / "A" / "a.jpg").read_bytes(), data)
         self.assertFalse(mlib.thumb_path(self.root, sha).exists())
         self.assertEqual(self.conn.execute(
             "SELECT COUNT(*) FROM files").fetchone()[0], 0)
@@ -2636,13 +2664,14 @@ class ServiceExportDeleteTest(_LibFixture):
         sha = hashlib.sha256(data).hexdigest()
         self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/02/a2.jpg"],
                          data=data, tags=["A"], thumb=True)
-        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+        with mock.patch.object(mlib, "require_send2trash"), \
+                mock.patch.object(mlib, "send_to_trash", _fake_trash):
             self.svc.start_export_job(self._lib(), ["A"], str(self.out), "mv", True)
             self._wait(self.svc.EXPORT_JOB)
         snap = self.svc.EXPORT_JOB.snapshot()
         self.assertEqual(snap["status"], "done", snap.get("error"))
         self.assertEqual(snap["summary"]["exported"], 1)
-        self.assertEqual(snap["summary"]["purged"]["removed_paths"], 2)
+        self.assertEqual(snap["summary"]["purged"]["removed_paths"], 1)
         self.assertEqual((self.out / "A" / "a.jpg").read_bytes(), data)
         self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
         self.assertFalse(mlib.thumb_path(self.root, sha).exists())

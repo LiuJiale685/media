@@ -1714,7 +1714,7 @@ async function openExportModal(tags){
   if($("expDir").value.trim()) loadExportPreview();
 }
 function expModeLabel(m){
-  return m==="mv" ? "移动（复制并校验后删除库内文件）" : "复制（库内文件不动）";
+  return m==="mv" ? "移动（直接移出库内文件，不可撤销）" : "复制（库内文件不动）";
 }
 async function loadExportPreview(){
   const target = $("expDir").value.trim();
@@ -1773,7 +1773,7 @@ function renderExportResult(res){
     已导出 <b>${res.exported||0}</b> 个文件 · <b>${fmtSize(res.bytes||0)}</b><br>
     目标：<span class="dir">${escapeHtml(res.target||"")}</span>`;
   if(res.mode==="mv"){
-    html += `<br>校验通过 <b>${res.verified||0}</b> · 库内清理
+    html += `<br>已移动 <b>${res.verified||0}</b> · 库内清理
       <b>${p.removed_paths||0}</b> 条路径 / <b>${p.removed_thumbs||0}</b> 个缩略图 ·
       释放 <b>${fmtSize(p.freed||0)}</b>`;
   }
@@ -1848,7 +1848,7 @@ $("expStart").onclick=async ()=>{
   const target = $("expDir").value.trim();
   if(!target){ toast("请填写或选择导出目标目录"); return; }
   const mode = expMode();
-  if(mode==="mv" && !confirm("移动导出会在校验通过后删除库内原文件（移入回收站）。\n继续？")) return;
+  if(mode==="mv" && !confirm("移动导出会直接把库内文件移到目标目录并清理库索引（不可撤销）；\n库内同一内容的其它硬链接与缩略图会移入回收站。\n继续？")) return;
   $("expStart").disabled = true;
   $("expProgress").style.display = "block";
   $("expProgress").textContent = "正在提交…";

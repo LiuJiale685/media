@@ -1518,7 +1518,7 @@ DARK_THUMB_JOB = DarkThumbJob()
 # 导出 / 删除（方案 docs/plans/导出与删除方案.md §2.3）
 # --------------------------------------------------------------------------- #
 class ExportJob(ArchiveJob):
-    """导出后台任务：plan → copy(done/total) → verify → purge → done。"""
+    """导出后台任务：plan → copy/move(done/total) → purge → done。"""
 
     def update(self, name: str, payload: dict) -> None:
         with self.lock:
@@ -1530,12 +1530,9 @@ class ExportJob(ArchiveJob):
                 self.progress = dict(payload)
                 self.message = (f"导出 {payload.get('done', 0)}/{payload.get('total', 0)}"
                                 f" · {payload.get('name', '')}")
-            elif name == "verify":
-                self.progress = {"done": 0, "total": payload.get("total", 0)}
-                self.message = f"校验导出文件 {payload.get('total', 0)} 个"
             elif name == "purge":
                 self.progress = {"done": 0, "total": payload.get("total", 0)}
-                self.message = "校验通过，正在清理库内文件"
+                self.message = "已移动，正在清理库内剩余文件"
             elif name == "done":
                 self.progress = {}
                 self.summary = payload
@@ -1641,7 +1638,7 @@ def start_export_job(lib: dict, tags, target: str, mode: str,
             EXPORT_JOB.update("done", result)
             EXPORT_JOB.finish()
         except xm.Cancelled:
-            EXPORT_JOB.finish(None, "已取消（已复制的文件保留，未处理的内容仍在库内）")
+            EXPORT_JOB.finish(None, "已取消（已导出的文件保留在目标目录，未处理的内容仍在库内）")
         except Exception as exc:
             EXPORT_JOB.finish(str(exc))
         finally:

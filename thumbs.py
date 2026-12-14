@@ -103,11 +103,15 @@ def thumb_time_seconds(duration: float | None) -> float:
 
 
 def _ffmpeg_cmd(exe: Path, src: Path, out: Path, seek: float) -> list[str]:
-    return [str(exe), "-v", "error", "-nostdin",
-            "-ss", f"{seek:.3f}", "-i", str(src),
+    cmd = [str(exe), "-v", "error", "-nostdin"]
+    if seek > 0:
+        # -ss 仅用于视频取帧；seek=0 时对静态图片会让 ffmpeg 9 取不到帧（rc=0 但无输出）
+        cmd += ["-ss", f"{seek:.3f}"]
+    cmd += ["-i", str(src),
             "-frames:v", "1",
             "-vf", f"scale='min({THUMB_MAX_EDGE},iw)':-2",
             "-q:v", "5", "-f", "image2", "-c:v", "mjpeg", "-y", str(out)]
+    return cmd
 
 
 # --------------------------------------------------------------------------- #

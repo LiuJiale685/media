@@ -5,7 +5,7 @@
 
     标签树 → 目录映射    plan_tag_dirs
     导出计划             build_export_plan（只读库与磁盘）
-    导出执行             run_export（cp / mv，mv 校验通过才删库内内容）
+    导出执行             run_export（cp 复制；mv 直接移动，成功后清理库内剩余内容）
     删除计划             build_delete_plan（SQL 聚合，不 stat 磁盘）
 
 三条硬约束（方案 §1.1）：
@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -205,12 +206,38 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
 # --------------------------------------------------------------------------- #
 # 导出执行
 # --------------------------------------------------------------------------- #
+def _move_file(src: Path, dst: Path) -> None:
+    """同卷直接 rename（零拷贝、原子，保留 inode/mtime）；跨卷回退 copy2 + unlink。"""
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.move(str(src), str(dst))
+
+
+def _needs_copy_bytes(entries: list[dict], lib_root: Path, target: Path) -> int:
+    """跨卷条目才需要复制落盘，同卷 rename 不占新空间。"""
+    try:
+        target_dev = target.stat().st_dev
+    except OSError:
+        return sum(int(e.get("size") or 0) for e in entries)
+    need = 0
+    for entry in entries:
+        try:
+            same_vol = (lib_root / entry["src_rel"]).stat().st_dev == target_dev
+        except OSError:
+            same_vol = False
+        if not same_vol:
+            need += int(entry.get("size") or 0)
+    return need
+
+
 def run_export(plan: dict, *, mode: str = "cp", target=None,
                delete_source: bool = False, emit=None, cancel=None) -> dict:
     """执行导出。
 
-    mode='cp'：只复制。mode='mv'：复制 → 逐条 sha256 校验 → 只删校验通过的内容。
-    emit(name, payload) 返回 False 或 cancel() 为真时抛 Cancelled，已复制文件保留。
+    mode='cp'：只复制。mode='mv'：直接移动（同卷 os.replace，跨卷 copy2+unlink），
+    移动成功的按内容 sha 清理库内剩余硬链接与缩略图；失败条目原样留库。
+    emit(name, payload) 返回 False 或 cancel() 为真时抛 Cancelled，已移动文件保留。
     """
     mode = (mode or "cp").strip().lower()
     if mode not in ("cp", "mv"):
@@ -224,6 +251,9 @@ def run_export(plan: dict, *, mode: str = "cp", target=None,
     entries = plan.get("entries") or []
     total = len(entries)
     total_bytes = sum(int(e.get("size") or 0) for e in entries)
+    move = mode == "mv" and bool(delete_source)
+    if move:
+        ml.require_send2trash()   # 清理剩余硬链接/缩略图要用；缺失则零动作报错
 
     def _emit(name: str, payload: dict) -> None:
         if emit is not None and emit(name, payload) is False:
@@ -234,14 +264,15 @@ def run_export(plan: dict, *, mode: str = "cp", target=None,
             raise Cancelled("已取消")
 
     target.mkdir(parents=True, exist_ok=True)
+    need_bytes = _needs_copy_bytes(entries, lib_root, target) if move else total_bytes
     free = shutil.disk_usage(target).free
-    if total_bytes and free < total_bytes:
+    if need_bytes and free < need_bytes:
         raise ExportError(
-            f"目标盘可用空间不足：需要 {total_bytes} 字节，可用 {free} 字节")
+            f"目标盘可用空间不足：需要 {need_bytes} 字节，可用 {free} 字节")
     _emit("plan", {"total": total, "bytes": total_bytes, "target": str(target),
                    "mode": mode})
 
-    copied: list[dict] = []
+    moved: list[dict] = []
     failed: list[dict] = []
     for idx, entry in enumerate(entries, 1):
         _check_cancel()
@@ -249,45 +280,34 @@ def run_export(plan: dict, *, mode: str = "cp", target=None,
         dst = target / entry["dst_rel"]
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            if move:
+                _move_file(src, dst)
+            else:
+                shutil.copy2(src, dst)
         except OSError as exc:
             failed.append({"sha256": entry["sha256"], "src": entry["src_rel"],
                            "dst": entry["dst_rel"], "error": str(exc)})
             _emit("copy", {"done": idx, "total": total, "failed": len(failed),
                            "name": Path(entry["dst_rel"]).name})
             continue
-        copied.append(entry)
+        moved.append(entry)
         _emit("copy", {"done": idx, "total": total, "failed": len(failed),
                        "name": Path(entry["dst_rel"]).name})
 
-    verified: list[dict] = []
-    if mode == "mv" and delete_source and copied:
-        _emit("verify", {"total": len(copied)})
-        for entry in copied:
-            _check_cancel()
-            dst = target / entry["dst_rel"]
-            try:
-                ok = dst.is_file() and dst.stat().st_size == int(entry.get("size") or 0) \
-                    and ml.sha256_file(dst) == entry["sha256"]
-            except OSError:
-                ok = False
-            if ok:
-                verified.append(entry)
-            else:
-                failed.append({"sha256": entry["sha256"], "src": entry["src_rel"],
-                               "dst": entry["dst_rel"],
-                               "error": "导出文件 sha256 校验失败，库内内容已保留"})
-
+    verified = moved if move else []
     purge = {"removed_paths": 0, "removed_thumbs": 0, "shas": [], "freed": 0,
              "failed": []}
-    if mode == "mv" and delete_source and verified:
-        _emit("purge", {"total": len(verified)})
+    if move and moved:
+        _emit("purge", {"total": len(moved)})
         purge = ml.purge_contents(
-            plan["conn"], lib_root, [e["sha256"] for e in verified], permanent=False)
+            plan["conn"], lib_root, [e["sha256"] for e in moved], permanent=False)
+        # 移走的 path 已不在库内，purge 统计不到它，这里补上
+        purge["freed"] = int(purge.get("freed") or 0) + sum(
+            int(e.get("size") or 0) for e in moved)
 
-    return {"exported": len(copied), "verified": len(verified), "purged": purge,
+    return {"exported": len(moved), "verified": len(verified), "purged": purge,
             "skipped": plan.get("skipped") or {}, "failed": failed,
-            "bytes": sum(int(e.get("size") or 0) for e in copied),
+            "bytes": sum(int(e.get("size") or 0) for e in moved),
             "target": str(target), "mode": mode}
 
 

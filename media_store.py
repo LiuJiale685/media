@@ -1076,17 +1076,23 @@ class DependencyError(Exception):
     """可选依赖缺失（如 Send2Trash）。缺失时一律报错，绝不降级成永久删除。"""
 
 
+def require_send2trash() -> None:
+    """预检 Send2Trash 依赖；缺失直接抛 DependencyError，不做任何动作。"""
+    try:
+        from send2trash import send2trash  # noqa: F401
+    except ImportError as exc:
+        raise DependencyError(
+            "未安装 Send2Trash，无法移入回收站（请 pip install Send2Trash）。"
+            "已拒绝执行，未删除任何文件。") from exc
+
+
 def send_to_trash(paths: list[str]) -> tuple[list[str], list[dict]]:
     """把路径移入回收站。缺 send2trash 直接报错，绝不回退成 os.remove（永久删除）。
 
     返回 (已移动路径, 失败明细)；缺依赖抛 DependencyError 且一个文件都不动。
     """
-    try:
-        from send2trash import send2trash  # 可选依赖
-    except ImportError as exc:
-        raise DependencyError(
-            "未安装 Send2Trash，无法移入回收站（请 pip install Send2Trash）。"
-            "已拒绝执行，未删除任何文件。") from exc
+    require_send2trash()
+    from send2trash import send2trash  # 可选依赖
     moved: list[str] = []
     failed: list[dict] = []
     for p in paths:
