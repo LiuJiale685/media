@@ -128,16 +128,17 @@ button.ghost { background: transparent; }
 
 .chip .n { opacity: .65; margin-left: 5px; font-size: 11.5px; }
 
-/* 标签树：标签面板改为竖向可折叠树，默认只展开一级 */
-#tagChips { flex-direction: column; align-items: flex-start; }
-.tag-tree { display: flex; flex-direction: column; gap: 4px; width: 100%; }
-.tag-node { display: flex; align-items: center; gap: 6px; }
-.tag-arrow {
-  width: 14px; text-align: center; cursor: pointer; color: var(--muted);
-  font-size: 11px; user-select: none; flex: none;
+/* 标签面板：一级标签横向顺序排列、超宽自动换行；选中后下方单独一行展示子标签 */
+#tagChips { display: block; }
+.tag-sub {
+  margin-top: 8px; padding: 8px 10px; border-radius: 10px;
+  background: var(--panel-2); border: 1px solid var(--line);
 }
-.tag-arrow:hover { color: var(--text); }
-.tag-node .chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-sub-label {
+  font-size: 11.5px; color: var(--muted); align-self: center;
+  margin-right: 2px; flex: none;
+}
+#tagChips .chip { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 收藏夹 chip：与标签区分色（金色描边） */
 .chip.coll { border-color: rgba(240,180,41,.45); color: #e5c368; }

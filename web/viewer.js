@@ -105,23 +105,12 @@ async function loadStats(){
     ["视频",stats.videos],["标签",stats.tags],...cold].map(([k,v])=>`<span>${k} <b>${v}</b></span>`).join("");
 }
 
-/* 标签面板：按 `/` 拆层渲染为可折叠的树，默认只展开一级。
-   每个节点显示最后一段，点节点仍以完整路径标签做筛选；计数为子树总量。 */
+/* 标签面板：一级标签横向顺序排列、超宽自动换行；
+   选中某个标签后，在其下方单独一行展示该标签下的直接子标签（子集），不再铺满整棵树。 */
 async function loadTags(){
   const r=await fetch("/api/tags?library="+encodeURIComponent(viewer.state.library||""));
   const {tags}=await r.json();
   const box=$("tagChips"); box.innerHTML="";
-
-  const head=document.createElement("div"); head.className="chips";
-  const mkHead=(label,tag,on)=>{
-    const el=document.createElement("span"); el.className="chip"+(on?" on":"");
-    el.textContent=label;
-    el.onclick=()=>{ viewer.state.tag=tag; viewer.state.page=1; loadTags(); load(); };
-    head.appendChild(el);
-  };
-  mkHead("全部","",viewer.state.tag==="");
-  mkHead("无标签","__untagged__",viewer.state.tag==="__untagged__");
-  box.appendChild(head);
 
   // 构建树：path -> {label, count, children:Set}
   const nodes=new Map();
@@ -138,36 +127,42 @@ async function loadTags(){
   tags.forEach(t=>{ ensure(t.tag).count=t.count; });
   const roots=[...nodes.keys()].filter(f=>!f.includes("/")).sort();
 
-  // 展开状态：默认只展开一级（根节点展开、更深层折叠）；用户点箭头切换，
-  // toggled 记录与默认状态相反的路径。
-  const toggled=viewer.state.tagToggled || (viewer.state.tagToggled=new Set());
-
-  const tree=document.createElement("div"); tree.className="tag-tree";
-  const render=(full,depth)=>{
-    const n=nodes.get(full);
-    const kids=[...n.children].sort();
-    const hasKids=kids.length>0;
-    const dfltOpen = depth===0;
-    const open=hasKids && (toggled.has(full) ? !dfltOpen : dfltOpen);
-    const row=document.createElement("div");
-    row.className="tag-node"; row.style.paddingLeft=`${depth*14}px`;
-    const arrow=document.createElement("span");
-    arrow.className="tag-arrow";
-    arrow.textContent=hasKids?(open?"▾":"▸"):"·";
-    arrow.onclick=(e)=>{ e.stopPropagation(); if(!hasKids) return;
-      if(toggled.has(full)) toggled.delete(full); else toggled.add(full);
-      loadTags(); };
-    const chip=document.createElement("span");
-    chip.className="chip"+(viewer.state.tag===full?" on":"");
-    chip.innerHTML=escapeHtml(n.label)+`<span class="n">${n.count}</span>`;
-    chip.title=full;
-    chip.onclick=()=>{ viewer.state.tag=full; viewer.state.page=1; loadTags(); load(); };
-    row.appendChild(arrow); row.appendChild(chip);
-    tree.appendChild(row);
-    if(open) kids.forEach(k=>render(k,depth+1));
+  const pick=(tag)=>{ viewer.state.tag=tag; viewer.state.page=1; loadTags(); load(); };
+  const mkChip=(parent,label,tag,on,count,title)=>{
+    const el=document.createElement("span");
+    el.className="chip"+(on?" on":"");
+    el.innerHTML=escapeHtml(label)+(count!=null?`<span class="n">${count}</span>`:"");
+    if(title) el.title=title;
+    el.onclick=()=>pick(tag);
+    parent.appendChild(el);
+    return el;
   };
-  roots.forEach(full=>render(full,0));
-  box.appendChild(tree);
+
+  // 一级标签行：全部 / 无标签 + 各根标签，横向排列并自动换行
+  const rootRow=document.createElement("div"); rootRow.className="chips";
+  mkChip(rootRow,"全部","",viewer.state.tag==="");
+  mkChip(rootRow,"无标签","__untagged__",viewer.state.tag==="__untagged__");
+  roots.forEach(full=>{
+    const on=viewer.state.tag===full || viewer.state.tag.startsWith(full+"/");
+    mkChip(rootRow,nodes.get(full).label,full,on,nodes.get(full).count,full);
+  });
+  box.appendChild(rootRow);
+
+  // 子标签行：展示当前选中标签的直接子标签（选中叶子时展示其所在层的同级标签，便于逐层下钻）
+  const sel=viewer.state.tag;
+  if(sel && sel!=="__untagged__"){
+    const parentPath=sel.includes("/") ? sel.split("/").slice(0,-1).join("/") : sel;
+    const parent=nodes.get(parentPath);
+    const kids=parent ? [...parent.children].sort() : [];
+    if(kids.length){
+      const subRow=document.createElement("div"); subRow.className="chips tag-sub";
+      const label=document.createElement("span");
+      label.className="tag-sub-label"; label.textContent="子标签";
+      subRow.appendChild(label);
+      kids.forEach(full=>mkChip(subRow,nodes.get(full).label,full,viewer.state.tag===full,nodes.get(full).count,full));
+      box.appendChild(subRow);
+    }
+  }
 }
 
 async function loadCollections(){
