@@ -77,6 +77,8 @@
             <button class="ghost" id="btnPick">批量选择</button>
             <button class="ghost" id="btnClearSel" disabled>清空选择</button>
             <button class="ghost" id="btnRestore" disabled>还原所选</button>
+            <button class="ghost" id="btnExport" disabled>导出</button>
+            <button class="ghost" id="btnDelete" disabled>删除</button>
             <button class="ghost" id="btnImport">导入文件夹</button>
             <button class="ghost" id="btnSuggest">补标建议</button>
             <button class="ghost" id="btnManageTags">管理标签</button>
@@ -302,6 +304,63 @@
     <div id="impResult" style="margin-top:12px"></div>
     <div style="margin-top:14px;text-align:right">
       <button class="primary" id="impStart">开始导入</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="exportModal">
+  <div class="head">
+    <h3>导出</h3>
+    <span class="muted" id="expScope" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="expClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="field"><label for="expDir">目标目录（库外绝对路径）</label>
+      <div style="display:flex;gap:8px">
+        <input id="expDir" placeholder="例如 D:\导出\旅行" style="flex:1">
+        <button class="ghost" id="expBrowse" style="white-space:nowrap">浏览…</button>
+      </div></div>
+    <div class="field"><label>导出方式</label>
+      <label class="chk-inline"><input type="radio" name="expMode" value="cp" checked> 复制导出（保留库内文件）</label>
+      <label class="chk-inline" style="margin-left:14px"><input type="radio" name="expMode" value="mv"> 移动导出（复制并校验后删除库内文件）</label>
+    </div>
+    <div id="expPreview" style="margin-top:12px"></div>
+    <div id="expProgress" style="display:none;margin-top:12px;padding:10px 12px;
+         border:1px solid var(--line);border-radius:10px;font-size:12.5px"></div>
+    <div id="expResult" style="margin-top:12px"></div>
+    <div style="margin-top:14px;text-align:right">
+      <button class="ghost" id="expCancel">取消</button>
+      <button class="primary" id="expStart" style="margin-left:8px" disabled>开始导出</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="deleteModal">
+  <div class="head">
+    <h3>删除</h3>
+    <span class="muted" id="delScope" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="delClose">关闭</button>
+  </div>
+  <div class="body">
+    <div id="delPreview" style="font-size:12.5px;line-height:1.8"></div>
+    <div class="field" style="margin-top:12px"><label>删除方式</label>
+      <label class="chk-inline"><input type="radio" name="delMode" value="trash" checked> 移入回收站（可恢复）</label>
+      <label class="chk-inline" style="margin-left:14px"><input type="radio" name="delMode" value="permanent"> 永久删除（不可恢复）</label>
+    </div>
+    <div class="field" id="delConfirmRow" style="display:none">
+      <label for="delConfirm">输入 DELETE 以确认永久删除</label>
+      <input id="delConfirm" placeholder="DELETE" autocomplete="off"></div>
+    <div class="warn-box" style="margin-top:10px">
+      ⚠ 删除后<b>不会自动重新下载</b>（下载库记录仍在，下载端会视为已归档）。<br>
+      如需找回归档内容，只能回 Telegram 手动重新收藏，或从归档包还原。
+    </div>
+    <div id="delColdBox" style="display:none;margin-top:10px"></div>
+    <div id="delProgress" style="display:none;margin-top:12px;padding:10px 12px;
+         border:1px solid var(--line);border-radius:10px;font-size:12.5px"></div>
+    <div id="delResult" style="margin-top:12px"></div>
+    <div style="margin-top:14px;text-align:right">
+      <button class="ghost" id="delCancel">取消</button>
+      <button class="primary" id="delStart" style="margin-left:8px">确认删除</button>
     </div>
   </div>
 </dialog>

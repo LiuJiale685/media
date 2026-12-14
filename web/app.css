@@ -533,6 +533,20 @@ dialog.modal dd { margin: 0; word-break: break-all; }
 }
 .chk-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
 .chk-inline input { accent-color: var(--accent); }
+
+/* 导出/删除弹窗：目录树预览、统计行与固定警告 */
+.exp-tree { font-size: 12.5px; line-height: 1.9; max-height: 200px; overflow: auto;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: rgba(255,255,255,.02); }
+.exp-tree .dir { font-family: ui-monospace, Consolas, monospace; }
+.exp-tree .n { color: var(--muted); margin-left: 8px; }
+.exp-stat { font-size: 12.5px; line-height: 1.8; margin-top: 10px; }
+.exp-stat b { color: var(--text); }
+.warn-box { font-size: 12.5px; line-height: 1.75; padding: 10px 12px;
+  border: 1px solid rgba(240,180,41,.45); border-radius: 10px;
+  background: rgba(240,180,41,.10); color: #e5c368; }
+.cold-box { font-size: 12.5px; line-height: 1.75; padding: 10px 12px;
+  border: 1px solid rgba(239,68,68,.45); border-radius: 10px;
+  background: rgba(239,68,68,.10); color: #f0a3a3; max-height: 160px; overflow: auto; }
 .vgroup { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 14px; }
 .vgroup-head { font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
 .vcards { display: flex; gap: 12px; flex-wrap: wrap; }

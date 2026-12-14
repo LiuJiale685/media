@@ -1067,3 +1067,99 @@ def is_remote_deleted(conn: sqlite3.Connection, msg_id: int) -> bool:
         return row is not None
     except sqlite3.DatabaseError:
         return False
+
+
+# --------------------------------------------------------------------------- #
+# 删除（导出 mv / 手动删除共用）——一切以内容 sha256 为单位
+# --------------------------------------------------------------------------- #
+class DependencyError(Exception):
+    """可选依赖缺失（如 Send2Trash）。缺失时一律报错，绝不降级成永久删除。"""
+
+
+def send_to_trash(paths: list[str]) -> tuple[list[str], list[dict]]:
+    """把路径移入回收站。缺 send2trash 直接报错，绝不回退成 os.remove（永久删除）。
+
+    返回 (已移动路径, 失败明细)；缺依赖抛 DependencyError 且一个文件都不动。
+    """
+    try:
+        from send2trash import send2trash  # 可选依赖
+    except ImportError as exc:
+        raise DependencyError(
+            "未安装 Send2Trash，无法移入回收站（请 pip install Send2Trash）。"
+            "已拒绝执行，未删除任何文件。") from exc
+    moved: list[str] = []
+    failed: list[dict] = []
+    for p in paths:
+        try:
+            send2trash(p)
+            moved.append(p)
+        except OSError as exc:
+            failed.append({"path": p, "error": str(exc)})
+    return moved, failed
+
+
+_BUSINESS_TABLES_BY_SHA = ("file_tags", "collection_files", "visual_sigs",
+                           "dup_decisions", "dup_groups")
+
+
+def purge_contents(conn: sqlite3.Connection, lib_root: Path, shas: list[str], *,
+                   permanent: bool = False, emit=None) -> dict:
+    """按内容 sha 删除：本库全部 path + .thumbs/<sha>.thumb + B 库业务行。
+
+    - 顺序：先删盘（回收站或 unlink）→ 再删 B 行；删盘失败的内容保留行并计入 failed。
+    - 只删 B 库；A 库只读不动（删后下载端视为已归档，不会自动重下）。
+    - 清 files / file_tags / collection_files / visual_sigs / dup_decisions / dup_groups；
+      tag_versions / tag_aliases / archives 保留（属标签体系与归档账本，不在本动作范围）。
+    - 不写 dup_decisions、不动标签体系：这是用户主动删除，不是判重决定。
+    """
+    lib_root = Path(lib_root)
+    uniq = [s for s in dict.fromkeys((x or "").strip().lower() for x in shas) if s]
+    result = {"removed_paths": 0, "removed_thumbs": 0, "shas": [], "freed": 0,
+              "failed": []}
+    if not uniq:
+        return result
+    total = len(uniq)
+    for idx, sha in enumerate(uniq, 1):
+        if emit:
+            emit(idx, total)
+        rows = conn.execute("SELECT path, size FROM files WHERE sha256=?", (sha,)).fetchall()
+        file_paths: list[str] = []
+        freed = 0
+        for r in rows:
+            fp = lib_root / r["path"]
+            if fp.is_file():
+                file_paths.append(str(fp))
+                freed += int(r["size"] or 0)
+        thumb = thumb_path(lib_root, sha)
+        thumb_real = str(thumb) if thumb.is_file() else ""
+
+        # 阶段 1：先删盘（含缩略图）。缺 Send2Trash 时在动任何文件前就抛错。
+        targets = file_paths + ([thumb_real] if thumb_real else [])
+        failed: list[dict] = []
+        if targets:
+            if permanent:
+                for p in targets:
+                    try:
+                        os.remove(p)
+                    except OSError as exc:
+                        failed.append({"path": p, "error": str(exc)})
+            else:
+                _, failed = send_to_trash(targets)
+        if failed:
+            # 该内容尚有文件未删成功 → 保留 B 行，下次可重试
+            result["failed"].extend(failed)
+            continue
+
+        # 阶段 2：删 B 行（files + 所有按 sha 关联的业务行）
+        conn.execute("DELETE FROM files WHERE sha256=?", (sha,))
+        for table in _BUSINESS_TABLES_BY_SHA:
+            if _has_table(conn, table):
+                conn.execute(f"DELETE FROM {table} WHERE sha256=?", (sha,))
+        conn.commit()
+
+        if thumb_real:
+            result["removed_thumbs"] += 1
+        result["removed_paths"] += len(file_paths)
+        result["freed"] += freed
+        result["shas"].append(sha)
+    return result

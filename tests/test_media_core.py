@@ -1,4 +1,4 @@
-"""媒体端单测（media_service / archive / thumbs / 导入 / 视觉去重）。"""
+﻿"""媒体端单测（media_service / archive / thumbs / 导入 / 视觉去重）。"""
 
 
 import asyncio
@@ -2286,3 +2286,401 @@ class MetaExposeTest(unittest.TestCase):
             self.assertIsNone(item[key])
         self.assertNotIn("width", cols)  # 读路径没偷偷建列
 
+
+
+# --------------------------------------------------------------------------- #
+# 导出 / 删除内核（方案 docs/plans/导出与删除方案.md §4 P1）
+# --------------------------------------------------------------------------- #
+import export_media as xm
+
+
+def _fake_trash(paths):
+    """测试替身：不做回收站，直接删盘（等价于 send2trash 成功移走）。"""
+    for p in paths:
+        os.remove(p)
+    return list(paths), []
+
+
+class _LibFixture(unittest.TestCase):
+    """建一个最小媒体库：B 库 + media/ 实体 + .thumbs 缩略图。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "lib"
+        (self.root / mlib.MEDIA_DIR_NAME).mkdir(parents=True)
+        (self.root / mlib.THUMBS_DIR_NAME).mkdir()
+        self.conn = mlib.open_b_db(self.root / mlib.MEDIA_DB_NAME)
+        self.conn.row_factory = sqlite3.Row
+        self.addCleanup(self.conn.close)
+        self.out = self.tmp / "out"
+
+    def add_content(self, sha, rels, data=None, *, tags=(), kind="photo",
+                    msg_id=1, state="local", thumb=False, size=None):
+        """写入一份内容：多条 rel 指向同一份字节（真硬链接）。"""
+        data = data if data is not None else sha.encode()
+        first = self.root / rels[0]
+        first.parent.mkdir(parents=True, exist_ok=True)
+        first.write_bytes(data)
+        for rel in rels[1:]:
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            os.link(first, p)
+        for rel in rels:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO files(path,sha256,name,size,kind,msg_id,date,state)"
+                " VALUES(?,?,?,?,?,?,'2026-01-01',?)",
+                (rel, sha, Path(rel).name, size if size is not None else len(data),
+                 kind, msg_id, state))
+        for tg in mlib.expand_tags(tags):
+            self.conn.execute("INSERT OR IGNORE INTO file_tags(sha256,tag) VALUES(?,?)",
+                              (sha, tg))
+        if thumb:
+            mlib.thumb_path(self.root, sha).write_bytes(b"thumb")
+        self.conn.commit()
+
+
+class PlanTagDirsTest(unittest.TestCase):
+    def test_ancestor_path_and_sanitize(self):
+        dirs, warnings = xm.plan_tag_dirs(["A/B", "A/C"])
+        self.assertEqual(dirs["A/B"], "A/B")
+        self.assertEqual(dirs["A/C"], "A/C")
+        self.assertEqual(warnings, [])
+
+    def test_illegal_chars_sanitized(self):
+        dirs, _ = xm.plan_tag_dirs(["a?b"])
+        self.assertEqual(dirs["a?b"], "a_b")
+
+    def test_casefold_conflict_merged(self):
+        dirs, warnings = xm.plan_tag_dirs(["Trip", "trip"])
+        self.assertEqual(dirs["Trip"], dirs["trip"])
+        self.assertEqual(len(warnings), 1)
+
+
+class CheckTargetTest(unittest.TestCase):
+    def test_reject_inside_library(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.assertIsNotNone(xm.check_target(tmp, tmp))
+        self.assertIsNotNone(xm.check_target(tmp, tmp / "media" / "x"))
+        self.assertIsNotNone(xm.check_target(tmp, tmp / ".thumbs"))
+        self.assertIsNone(xm.check_target(tmp, tmp.parent / "elsewhere"))
+        self.assertIsNotNone(xm.check_target(tmp, ""))
+
+
+class ExportPlanTest(_LibFixture):
+    def test_multi_tag_first_hit_and_conflicts(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/x.jpg"], tags=["A/B", "A/C"])
+        plan = xm.build_export_plan(self.conn, self.root, ["A/B", "A/C"], self.out)
+        self.assertEqual(plan["totals"]["contents"], 1)
+        self.assertEqual(plan["entries"][0]["tag"], "A/B")
+        self.assertEqual(plan["entries"][0]["dst_rel"], "A/B/x.jpg")
+        self.assertEqual(plan["skipped"]["conflict"], 1)
+        self.assertEqual(plan["conflicts"][0]["chosen"], "A/B")
+
+    def test_parent_tag_covers_children(self):
+        self.add_content("b" * 64, ["media/2026/01/y.jpg"], tags=["A/B/C"])
+        plan = xm.build_export_plan(self.conn, self.root, ["A"], self.out)
+        self.assertEqual(plan["totals"]["contents"], 1)
+        self.assertEqual(plan["entries"][0]["dst_rel"], "A/y.jpg")
+
+    def test_untagged_and_text_and_cold_skipped(self):
+        self.add_content("c" * 64, ["media/2026/01/z.jpg"], tags=[])
+        self.add_content("d" * 64, ["@text/9"], tags=["A"], kind="text")
+        self.add_content("e" * 64, ["media/2026/01/cold.jpg"], tags=["A"], state="cold")
+        plan = xm.build_export_plan(self.conn, self.root, ["A"], self.out)
+        self.assertEqual(plan["totals"]["contents"], 0)
+        self.assertEqual(plan["skipped"]["untagged"], 1)
+        self.assertEqual(plan["skipped"]["text"], 1)
+        self.assertEqual(plan["skipped"]["cold"], 1)
+
+    def test_same_name_avoided(self):
+        self.add_content("f" * 64, ["media/2026/01/a.jpg"], tags=["A"], msg_id=1)
+        self.add_content("0" * 64, ["media/2026/02/a.jpg"], tags=["A"], msg_id=2)
+        plan = xm.build_export_plan(self.conn, self.root, ["A"], self.out)
+        names = sorted(e["dst_rel"] for e in plan["entries"])
+        self.assertEqual(names, ["A/a.jpg", "A/a_2.jpg"])
+
+    def test_same_name_avoided_on_disk(self):
+        self.add_content("f" * 64, ["media/2026/01/a.jpg"], tags=["A"], msg_id=1)
+        self.out.mkdir()
+        (self.out / "A").mkdir()
+        (self.out / "A" / "a.jpg").write_bytes(b"old")
+        plan = xm.build_export_plan(self.conn, self.root, ["A"], self.out)
+        self.assertEqual(plan["entries"][0]["dst_rel"], "A/a_1.jpg")
+
+    def test_target_inside_library_rejected(self):
+        self.add_content("f" * 64, ["media/2026/01/a.jpg"], tags=["A"])
+        with self.assertRaises(xm.ExportError):
+            xm.build_export_plan(self.conn, self.root, ["A"], self.root / "media" / "o")
+
+    def test_no_tag_rejected(self):
+        with self.assertRaises(xm.ExportError):
+            xm.build_export_plan(self.conn, self.root, [], self.out)
+
+
+class RunExportTest(_LibFixture):
+    def _plan(self, tags=("A",)):
+        return xm.build_export_plan(self.conn, self.root, list(tags), self.out)
+
+    def test_cp_keeps_library_intact(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"hello", tags=["A"])
+        plan = self._plan()
+        res = xm.run_export(plan, mode="cp")
+        self.assertEqual(res["exported"], 1)
+        self.assertEqual(res["purged"]["removed_paths"], 0)
+        self.assertEqual((self.out / "A" / "a.jpg").read_bytes(), b"hello")
+        self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
+    def test_mv_verify_failure_keeps_library(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"hello", tags=["A"])
+        plan = self._plan()
+
+        def bad_copy(src, dst, *a, **kw):
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_bytes(b"truncated")
+
+        with mock.patch.object(xm.shutil, "copy2", bad_copy):
+            res = xm.run_export(plan, mode="mv", delete_source=True,
+                                emit=lambda *a: None)
+        self.assertEqual(res["verified"], 0)
+        self.assertEqual(res["purged"]["removed_paths"], 0)
+        self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        self.assertTrue(res["failed"])
+
+    def test_mv_deletes_all_hardlinks(self):
+        data = b"hello"
+        sha = hashlib.sha256(data).hexdigest()
+        self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/02/a-copy.jpg"],
+                         data=data, tags=["A"], thumb=True)
+        plan = self._plan()
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            res = xm.run_export(plan, mode="mv", delete_source=True,
+                                emit=lambda *a: None)
+        self.assertEqual(res["verified"], 1)
+        self.assertEqual(res["purged"]["removed_paths"], 2)
+        self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
+        self.assertFalse((self.root / "media/2026/02/a-copy.jpg").exists())
+        self.assertFalse(mlib.thumb_path(self.root, sha).exists())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 0)
+
+    def test_cancel_keeps_copied_files(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], tags=["A"])
+        self.add_content("b" * 64, ["media/2026/01/b.jpg"], tags=["A"])
+        plan = self._plan()
+        with self.assertRaises(xm.Cancelled):
+            xm.run_export(plan, mode="cp", emit=lambda name, p: False)
+        self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+
+
+class PurgeContentsTest(_LibFixture):
+    def test_all_paths_rows_and_thumb_removed(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/02/a2.jpg"],
+                         tags=["A/B"], thumb=True, data=b"payload")
+        self.conn.execute("INSERT INTO collection_files(collection_id,sha256) VALUES(1,?)",
+                          (sha,))
+        self.conn.execute("INSERT INTO visual_sigs(sha256,status) VALUES(?,'ok')", (sha,))
+        self.conn.execute("INSERT INTO dup_decisions(sha256,action) VALUES(?,'hidden')", (sha,))
+        self.conn.execute("INSERT INTO files(path,sha256,name,size,kind,msg_id,date) "
+                          "VALUES('media/2026/01/keep.jpg',?,'keep.jpg',1,'photo',9,'2026-01-01')",
+                          ("b" * 64,))
+        self.conn.commit()
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            res = mlib.purge_contents(self.conn, self.root, [sha], permanent=False)
+        self.assertEqual(res["removed_paths"], 2)
+        self.assertEqual(res["removed_thumbs"], 1)
+        self.assertEqual(res["failed"], [])
+        self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
+        self.assertFalse(mlib.thumb_path(self.root, sha).exists())
+        for table in ("files", "file_tags", "collection_files", "visual_sigs",
+                      "dup_decisions"):
+            col = "path" if table == "files" else "sha256"
+            val = "media/2026/01/a.jpg" if table == "files" else sha
+            n = self.conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {col}=?", (val,)).fetchone()[0]
+            self.assertEqual(n, 0, table)
+        # 其它内容不受影响
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files WHERE sha256=?", ("b" * 64,)).fetchone()[0], 1)
+
+    def test_permanent_removes_without_send2trash(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], tags=["A"], data=b"payload")
+        res = mlib.purge_contents(self.conn, self.root, [sha], permanent=True)
+        self.assertEqual(res["removed_paths"], 1)
+        self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 0)
+
+    def test_missing_send2trash_rejects_and_changes_nothing(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], tags=["A"], data=b"payload")
+        with mock.patch.dict(sys.modules, {"send2trash": None}):
+            with self.assertRaises(mlib.DependencyError):
+                mlib.purge_contents(self.conn, self.root, [sha], permanent=False)
+        self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
+    def test_tag_versions_and_archives_untouched(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], tags=["A"], data=b"payload")
+        self.conn.execute("INSERT INTO tag_versions(created_at,action,affected) "
+                          "VALUES('now','add',1)")
+        self.conn.commit()
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            mlib.purge_contents(self.conn, self.root, [sha], permanent=True)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM tag_versions").fetchone()[0], 1)
+
+
+class DeletePlanTest(_LibFixture):
+    def test_items_and_hardlink_grouping(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/02/a2.jpg"],
+                         data=b"payload", tags=["A/B"])
+        plan = xm.build_delete_plan(
+            self.conn, self.root, items=[{"sha256": sha, "path": "media/2026/01/a.jpg"}])
+        self.assertEqual(plan["totals"]["contents"], 1)
+        self.assertEqual(plan["totals"]["paths"], 2)
+        self.assertEqual(len(plan["groups"][0]["paths"]), 2)
+
+    def test_tag_includes_children(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], tags=["A/B/C"])
+        self.add_content("b" * 64, ["media/2026/01/b.jpg"], tags=["B"])
+        plan = xm.build_delete_plan(self.conn, self.root, tags=["A"])
+        self.assertEqual(plan["totals"]["contents"], 1)
+        self.assertEqual(plan["shas"], ["a" * 64])
+
+    def test_cold_needs_opt_in(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], tags=["A"], state="cold")
+        plan = xm.build_delete_plan(self.conn, self.root, tags=["A"])
+        self.assertEqual(plan["totals"]["contents"], 0)
+        self.assertEqual(plan["totals"]["cold"], 1)
+        self.assertEqual(len(plan["cold_items"]), 1)
+        opted = xm.build_delete_plan(self.conn, self.root, tags=["A"], include_cold=True)
+        self.assertEqual(opted["totals"]["contents"], 1)
+
+    def test_nothing_matched_rejected(self):
+        with self.assertRaises(xm.ExportError):
+            xm.build_delete_plan(self.conn, self.root, tags=["nope"])
+
+
+class ServiceExportDeleteTest(_LibFixture):
+    """P2 服务层：preview 统计 / 互斥 / 聚合库拒绝 / 端到端 export→purge。"""
+
+    def setUp(self):
+        super().setUp()
+        import media_service
+        self.svc = media_service
+        self.addCleanup(self._reset_jobs)
+
+    def _reset_jobs(self):
+        for job in (self.svc.EXPORT_JOB, self.svc.DELETE_JOB):
+            job.finish()
+
+    def _lib(self):
+        return {"id": "testlib", "name": "testlib", "path": str(self.root)}
+
+    def test_export_preview_counts(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], tags=["A/B"],
+                         data=b"x" * 10)
+        self.add_content("b" * 64, ["media/2026/01/b.jpg"], tags=["A"], data=b"y" * 20)
+        self.add_content("c" * 64, ["media/2026/01/c.jpg"], tags=[], data=b"z")
+        res = self.svc.export_preview(self._lib(), ["A/B"], str(self.out), "cp")
+        self.assertEqual(res["totals"]["contents"], 1)
+        self.assertEqual(res["totals"]["bytes"], 10)
+        self.assertEqual(res["totals"]["untagged"], 1)
+        self.assertEqual(res["tree"], [{"tag": "A/B", "dir": "A/B", "contents": 1,
+                                        "bytes": 10}])
+
+    def test_export_preview_rejects_inside_library(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], tags=["A"])
+        with self.assertRaises(xm.ExportError):
+            self.svc.export_preview(self._lib(), ["A"], str(self.root / "media" / "o"),
+                                    "cp")
+
+    def test_library_all_rejected(self):
+        self.assertIsNone(self.svc._library_arg("all"))
+
+    def test_job_busy_mutex(self):
+        self.svc.EXPORT_JOB.begin()
+        self.assertIsNotNone(self.svc._job_busy())
+        self.svc.EXPORT_JOB.finish()
+        self.svc.DELETE_JOB.begin()
+        self.assertIsNotNone(self.svc._job_busy())
+        self.svc.DELETE_JOB.finish()
+        self.assertIsNone(self.svc._job_busy())
+
+    def test_delete_preview_counts(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/02/a2.jpg"],
+                         data=b"payload", tags=["A/B"])
+        res = self.svc.delete_preview(self._lib(), None, ["A"], False)
+        self.assertEqual(res["totals"]["contents"], 1)
+        self.assertEqual(res["totals"]["paths"], 2)
+        self.assertEqual(res["totals"]["bytes"], 14)
+        self.assertEqual(len(res["groups"][0]["paths"]), 2)
+
+    def test_end_to_end_export_then_purge(self):
+        data = b"hello-e2e"
+        sha = hashlib.sha256(data).hexdigest()
+        self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/02/a2.jpg"],
+                         data=data, tags=["A"], thumb=True)
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            self.svc.start_export_job(self._lib(), ["A"], str(self.out), "mv", True)
+            self._wait(self.svc.EXPORT_JOB)
+        snap = self.svc.EXPORT_JOB.snapshot()
+        self.assertEqual(snap["status"], "done", snap.get("error"))
+        self.assertEqual(snap["summary"]["exported"], 1)
+        self.assertEqual(snap["summary"]["purged"]["removed_paths"], 2)
+        self.assertEqual((self.out / "A" / "a.jpg").read_bytes(), data)
+        self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
+        self.assertFalse(mlib.thumb_path(self.root, sha).exists())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 0)
+
+    def test_end_to_end_delete_via_tags(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"payload", tags=["A/B/C"])
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            self.svc.start_delete_job(self._lib(), None, ["A"], False, False)
+            self._wait(self.svc.DELETE_JOB)
+        snap = self.svc.DELETE_JOB.snapshot()
+        self.assertEqual(snap["status"], "done", snap.get("error"))
+        self.assertEqual(snap["summary"]["removed_paths"], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 0)
+        # 标签节点本身不受影响（不处理标签体系）
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM file_tags").fetchone()[0], 0)
+
+    def test_delete_missing_send2trash_reports_error(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"payload", tags=["A"])
+        with mock.patch.dict(sys.modules, {"send2trash": None}):
+            self.svc.start_delete_job(self._lib(), None, ["A"], False, False)
+            self._wait(self.svc.DELETE_JOB)
+        snap = self.svc.DELETE_JOB.snapshot()
+        self.assertEqual(snap["status"], "error")
+        self.assertIn("Send2Trash", snap["error"] or "")
+        self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
+    def _wait(self, job, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not job.running:
+                return
+            time.sleep(0.02)
+        self.fail("后台任务超时未结束")

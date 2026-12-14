@@ -84,6 +84,16 @@ function renderSidebarLive(st){
     label = p.total ? `体检缩略图 ${p.done||0}/${p.total}` : "体检缩略图";
     busy = true;
   }
+  else if((st.export || {}).status === "running"){
+    const p = st.export.progress || {};
+    label = p.total ? `导出中 ${p.done||0}/${p.total}` : "导出中";
+    busy = true;
+  }
+  else if((st.delete || {}).status === "running"){
+    const p = st.delete.progress || {};
+    label = p.total ? `删除中 ${p.done||0}/${p.total}` : "删除中";
+    busy = true;
+  }
   else if(im.status === "running"){    const p = im.progress || {};
     label = p.total ? `导入中 ${p.done||0}/${p.total}` : "导入中";
     const q = im.queued || 0;

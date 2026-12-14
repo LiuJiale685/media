@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """媒体服务：浏览/播放/打标/统计/冷归档/还原 + 库管理。
 
     python media_service.py            # 默认 http://127.0.0.1:8766（局域网用本机 IP:8766）
@@ -1430,6 +1430,10 @@ def _job_busy() -> str | None:
         return "视觉判重扫描正在进行中，请等它结束"
     if DARK_THUMB_JOB.running:
         return "缩略图体检正在进行中，请等它结束"
+    if EXPORT_JOB.running:
+        return "导出任务正在进行中，请等它结束"
+    if DELETE_JOB.running:
+        return "删除任务正在进行中，请等它结束"
     return None
 
 
@@ -1508,6 +1512,200 @@ class DarkThumbJob(ArchiveJob):
 
 
 DARK_THUMB_JOB = DarkThumbJob()
+
+
+# --------------------------------------------------------------------------- #
+# 导出 / 删除（方案 docs/plans/导出与删除方案.md §2.3）
+# --------------------------------------------------------------------------- #
+class ExportJob(ArchiveJob):
+    """导出后台任务：plan → copy(done/total) → verify → purge → done。"""
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "plan":
+                self.progress = {"done": 0, "total": payload.get("total", 0)}
+                self.message = (f"准备导出 {payload.get('total', 0)} 个内容"
+                                f"（{'移动' if payload.get('mode') == 'mv' else '复制'}）")
+            elif name == "copy":
+                self.progress = dict(payload)
+                self.message = (f"导出 {payload.get('done', 0)}/{payload.get('total', 0)}"
+                                f" · {payload.get('name', '')}")
+            elif name == "verify":
+                self.progress = {"done": 0, "total": payload.get("total", 0)}
+                self.message = f"校验导出文件 {payload.get('total', 0)} 个"
+            elif name == "purge":
+                self.progress = {"done": 0, "total": payload.get("total", 0)}
+                self.message = "校验通过，正在清理库内文件"
+            elif name == "done":
+                self.progress = {}
+                self.summary = payload
+                self.message = (f"导出完成：{payload.get('exported', 0)} 个文件，"
+                                f"清理库内 {payload.get('purged', {}).get('removed_paths', 0)}"
+                                f" 条路径，失败 {len(payload.get('failed') or [])}")
+
+    def finish(self, error: str | None = None, message: str | None = None) -> None:
+        with self.lock:
+            self.status = "error" if error else "done"
+            self.error = error
+            if message:
+                self.message = message
+            elif error:
+                self.message = "导出失败"
+            self.progress = {}
+            self.finished_at = datetime.now().isoformat(timespec="seconds")
+
+
+EXPORT_JOB = ExportJob()
+
+
+class DeleteJob(ArchiveJob):
+    """删除后台任务：plan → trash(done/total) → db → done。"""
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "plan":
+                self.progress = {"done": 0, "total": payload.get("total", 0)}
+                self.message = f"准备删除 {payload.get('total', 0)} 个内容"
+            elif name == "trash":
+                self.progress = dict(payload)
+                self.message = (f"删除 {payload.get('done', 0)}/{payload.get('total', 0)}"
+                                f" · {payload.get('name', '')}")
+            elif name == "db":
+                self.message = "正在清理账本记录"
+            elif name == "done":
+                self.progress = {}
+                self.summary = payload
+                self.message = (f"删除完成：{payload.get('contents', 0)} 个内容 / "
+                                f"{payload.get('removed_paths', 0)} 条路径，"
+                                f"失败 {len(payload.get('failed') or [])}")
+
+    def finish(self, error: str | None = None, message: str | None = None) -> None:
+        with self.lock:
+            self.status = "error" if error else "done"
+            self.error = error
+            if message:
+                self.message = message
+            elif error:
+                self.message = "删除失败"
+            self.progress = {}
+            self.finished_at = datetime.now().isoformat(timespec="seconds")
+
+
+DELETE_JOB = DeleteJob()
+
+
+def _library_arg(lib_id) -> dict | None:
+    """按 id 取库；不接受聚合态（'all' 无法确定归属）。"""
+    if (lib_id or "") == "all":
+        return None
+    return ml.get_library(lib_id) if lib_id else ml.active_library()
+
+
+def _norm_tag_list(raw) -> list[str]:
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    return [str(t).strip() for t in (raw or []) if str(t).strip()]
+
+
+def export_preview(lib: dict, tags, target: str, mode: str) -> dict:
+    """导出预览：只读库与磁盘，返回目录树/统计/冲突明细。"""
+    import export_media as xm
+
+    lib_root = Path(ml.library_out_dir(lib))
+    conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+    try:
+        plan = xm.build_export_plan(conn, lib_root, _norm_tag_list(tags), target)
+    finally:
+        conn.close()
+    return {"tree": plan["tree"], "totals": plan["totals"],
+            "conflicts": plan["conflicts"], "skipped": plan["skipped"],
+            "warnings": plan["warnings"], "mode": mode}
+
+
+def start_export_job(lib: dict, tags, target: str, mode: str,
+                     delete_source: bool) -> None:
+    """启动导出后台任务（start 时重新建计划，避免 preview 到执行之间的库变动）。"""
+    EXPORT_JOB.begin("导出进行中...")
+    lib_root = ml.library_out_dir(lib)
+
+    def worker():
+        import export_media as xm
+
+        conn = None
+        try:
+            conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
+            plan = xm.build_export_plan(conn, lib_root, _norm_tag_list(tags), target)
+            result = xm.run_export(plan, mode=mode, target=target,
+                                   delete_source=delete_source,
+                                   emit=EXPORT_JOB.update)
+            EXPORT_JOB.update("done", result)
+            EXPORT_JOB.finish()
+        except xm.Cancelled:
+            EXPORT_JOB.finish(None, "已取消（已复制的文件保留，未处理的内容仍在库内）")
+        except Exception as exc:
+            EXPORT_JOB.finish(str(exc))
+        finally:
+            if conn is not None:
+                conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def delete_preview(lib: dict, items, tags, include_cold: bool) -> dict:
+    """删除预览：SQL 聚合，不 stat 磁盘。"""
+    import export_media as xm
+
+    lib_root = Path(ml.library_out_dir(lib))
+    conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+    try:
+        plan = xm.build_delete_plan(conn, lib_root, items=items,
+                                    tags=_norm_tag_list(tags),
+                                    include_cold=bool(include_cold))
+    finally:
+        conn.close()
+    return {"totals": plan["totals"], "cold_items": plan["cold_items"],
+            "groups": plan["groups"]}
+
+
+def start_delete_job(lib: dict, items, tags, permanent: bool,
+                     include_cold: bool) -> None:
+    """启动删除后台任务（默认回收站；永久删除需 permanent=True）。"""
+    DELETE_JOB.begin("删除进行中...")
+    lib_root = Path(ml.library_out_dir(lib))
+
+    def worker():
+        import export_media as xm
+
+        conn = None
+        try:
+            conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
+            plan = xm.build_delete_plan(conn, lib_root, items=items,
+                                        tags=_norm_tag_list(tags),
+                                        include_cold=bool(include_cold))
+            total = len(plan["shas"])
+            DELETE_JOB.update("plan", {"total": total})
+
+            def emit(done, tot):
+                DELETE_JOB.update("trash", {"done": done, "total": tot})
+
+            result = ml.purge_contents(conn, lib_root, plan["shas"],
+                                       permanent=bool(permanent), emit=emit)
+            summary = {"contents": len(result["shas"]),
+                       "removed_paths": result["removed_paths"],
+                       "removed_thumbs": result["removed_thumbs"],
+                       "freed": result["freed"], "failed": result["failed"],
+                       "permanent": bool(permanent)}
+            DELETE_JOB.update("done", summary)
+            DELETE_JOB.finish()
+        except ml.DependencyError as exc:
+            DELETE_JOB.finish(str(exc))
+        except Exception as exc:
+            DELETE_JOB.finish(str(exc))
+        finally:
+            if conn is not None:
+                conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def run_dark_thumb_scan(lib: dict, since: str | None = None,
@@ -1745,25 +1943,17 @@ def visual_restore(library: str | None, shas: list[str] | None = None,
 
 
 def _send2trash(paths: list[str]) -> tuple[list[str], list[dict]]:
-    """把路径移入回收站。缺 send2trash 直接报错，绝不回退成 os.remove（永久删除）。"""
+    """把路径移入回收站。缺 send2trash 直接报错，绝不回退成 os.remove（永久删除）。
+
+    实现已下沉到 media_store.send_to_trash（导出/删除共用）；此处保留薄封装。
+    """
     try:
-        from send2trash import send2trash  # 可选依赖
-    except ImportError as exc:
-        raise VisualDependencyError(
-            "未安装 Send2Trash，无法移入回收站（请 pip install Send2Trash）。"
-            "已拒绝执行，未删除任何文件。") from exc
-    moved: list[str] = []
-    failed: list[dict] = []
-    for p in paths:
-        try:
-            send2trash(p)
-            moved.append(p)
-        except OSError as exc:
-            failed.append({"path": p, "error": str(exc)})
-    return moved, failed
+        return ml.send_to_trash(paths)
+    except ml.DependencyError as exc:
+        raise VisualDependencyError(str(exc)) from exc
 
 
-class VisualDependencyError(Exception):
+class VisualDependencyError(ml.DependencyError):
     """视觉判重可选依赖缺失（如 Send2Trash）。"""
 
 
@@ -1997,6 +2187,8 @@ class Handler(BaseHTTPRequestHandler):
                 "import": IMPORT_JOB.snapshot(),
                 "visual": VISUAL_JOB.snapshot(),
                 "dark_thumbs": DARK_THUMB_JOB.snapshot(),
+                "export": EXPORT_JOB.snapshot(),
+                "delete": DELETE_JOB.snapshot(),
                 "libraries_online": [
                     {"id": l["id"], "name": l["name"]} for l in online_libraries()],
             })
@@ -2048,6 +2240,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/restore/status":
             self.send_json({"ok": True, "job": RESTORE_JOB.snapshot()})
+            return
+        if path == "/api/export/status":
+            self.send_json({"ok": True, "job": EXPORT_JOB.snapshot()})
+            return
+        if path == "/api/delete/status":
+            self.send_json({"ok": True, "job": DELETE_JOB.snapshot()})
+            return
+        if path == "/api/export/preview":
+            lib_id = query.get("library", [""])[0] or None
+            lib = _library_arg(lib_id)
+            if lib is None:
+                self.send_error_json("请先选择单个媒体库（聚合视图不支持导出）")
+                return
+            tags = query.get("tags", [""])[0]
+            target = query.get("target", [""])[0]
+            mode = query.get("mode", ["cp"])[0]
+            try:
+                result = export_preview(lib, tags, target, mode)
+            except ml.DependencyError as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            except Exception as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            self.send_json({"ok": True, **result})
             return
         if path == "/api/import/status":
             self.send_json({"ok": True, "import": IMPORT_JOB.snapshot()})
@@ -2432,6 +2649,72 @@ class Handler(BaseHTTPRequestHandler):
                     f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
                 return
             self.send_json({"ok": True, **result})
+            return
+        if path == "/api/export/start":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = _library_arg(body.get("library_id"))
+            if lib is None:
+                self.send_error_json("请先选择单个媒体库（聚合视图不支持导出）")
+                return
+            tags = _norm_tag_list(body.get("tags"))
+            if not tags:
+                self.send_error_json("请至少选择一个标签")
+                return
+            target = (body.get("target") or "").strip()
+            mode = (body.get("mode") or "cp").strip().lower()
+            if mode not in ("cp", "mv"):
+                self.send_error_json("导出方式只能是 cp 或 mv")
+                return
+            try:
+                export_preview(lib, tags, target, mode)   # 先校验参数/目录/空间
+            except Exception as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            start_export_job(lib, tags, target, mode,
+                             bool(body.get("delete_source")) and mode == "mv")
+            self.send_json({"ok": True, "started": True})
+            return
+        if path == "/api/delete/preview":
+            body = self.read_json()
+            lib = _library_arg(body.get("library_id"))
+            if lib is None:
+                self.send_error_json("请先选择单个媒体库（聚合视图不支持删除）")
+                return
+            try:
+                result = delete_preview(lib, body.get("items"),
+                                        body.get("tags"), body.get("include_cold"))
+            except Exception as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/delete/start":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = _library_arg(body.get("library_id"))
+            if lib is None:
+                self.send_error_json("请先选择单个媒体库（聚合视图不支持删除）")
+                return
+            permanent = bool(body.get("permanent"))
+            if permanent and body.get("confirm") != "DELETE":
+                self.send_error_json("永久删除需要输入 DELETE 确认")
+                return
+            try:
+                delete_preview(lib, body.get("items"), body.get("tags"),
+                               body.get("include_cold"))
+            except Exception as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            start_delete_job(lib, body.get("items"), body.get("tags"),
+                             permanent, bool(body.get("include_cold")))
+            self.send_json({"ok": True, "started": True})
             return
         if path == "/api/import":
             busy = _job_busy()

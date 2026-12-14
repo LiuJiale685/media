@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""导出 / 删除内核（方案 docs/plans/导出与删除方案.md §2.1）。
+
+只依赖 media_store 与标准库，不 import media_service（避免循环导入）：
+
+    标签树 → 目录映射    plan_tag_dirs
+    导出计划             build_export_plan（只读库与磁盘）
+    导出执行             run_export（cp / mv，mv 校验通过才删库内内容）
+    删除计划             build_delete_plan（SQL 聚合，不 stat 磁盘）
+
+三条硬约束（方案 §1.1）：
+  1. 一切以内容 sha256 为单位：同内容多条 path 是硬链接，必须整组处理；
+  2. A 库只读：本模块不打开 A 库，也不写它；
+  3. 导出目标目录不得位于库根 / media/ / .thumbs/ 之下，否则拒绝。
+"""
+
+from __future__ import annotations
+
+import shutil
+import sqlite3
+from pathlib import Path
+
+import media_store as ml
+
+TEXT_KIND = "text"
+PREVIEW_DETAIL_LIMIT = 200   # preview 明细上限（总量另算，避免大库把响应撑爆）
+
+
+class ExportError(Exception):
+    """参数/环境错误（目标目录非法、空间不足等），对应 HTTP 400。"""
+
+
+class Cancelled(Exception):
+    """调用方取消（cancel() 为真或 emit 返回 False）。已复制的文件保留不回滚。"""
+
+
+# --------------------------------------------------------------------------- #
+# 标签树 → 目录映射
+# --------------------------------------------------------------------------- #
+def plan_tag_dirs(tags) -> tuple[dict[str, str], list[str]]:
+    """标签 → 目标相对目录（每段 sanitize，段间用 `/`）。
+
+    返回 (映射, warnings)。casefold 相同的目录合并到第一次出现的那个，
+    并在 warnings 里提示（Windows 上大小写不敏感，合并避免同名目录打架）。
+    """
+    dirs: dict[str, str] = {}
+    warnings: list[str] = []
+    owner: dict[str, str] = {}   # casefold 目录 → 首次占用它的标签
+    for raw in tags or []:
+        tag = ml.normalize_tag(raw)
+        if not tag:
+            continue
+        rel = ml.TAG_SEP.join(ml.sanitize(seg) for seg in tag.split(ml.TAG_SEP))
+        key = rel.casefold()
+        if key in owner and owner[key] != tag:
+            warnings.append(
+                f"标签 {tag} 与 {owner[key]} 的目录名冲突（{rel}），已合并到同一目录")
+            dirs[tag] = dirs[owner[key]]
+            continue
+        owner[key] = tag
+        dirs[tag] = rel
+    return dirs, warnings
+
+
+def check_target(lib_root, target) -> str | None:
+    """校验导出目标目录；合法返回 None，否则返回给用户看的错误文案。"""
+    if not str(target or "").strip():
+        return "请填写导出目标目录"
+    try:
+        t = Path(str(target)).expanduser().resolve()
+        root = Path(lib_root).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return "导出目标目录不合法"
+    if t == root or root in t.parents:
+        # 库根、media/、.thumbs/ 及其任何子目录都会让库索引与实物脱节
+        return "导出目标不能位于媒体库目录内（会破坏库索引），请选择库外目录"
+    if t.exists() and not t.is_dir():
+        return "导出目标已存在但不是目录"
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# 导出计划
+# --------------------------------------------------------------------------- #
+def _unique_name(used: set[str], target: Path, rel_dir: str,
+                 name: str, msg_id) -> str:
+    """同名避让：原名 → `<stem>_<msg_id>` → `<stem>_2/_3...`。
+
+    同时避开目标盘上已存在的文件与本计划内部重名（casefold 比较）。
+    """
+    stem = Path(name).stem or "file"
+    suffix = Path(name).suffix[:20]
+    candidates: list[str] = [name]
+    if msg_id is not None:
+        candidates.append(f"{stem}_{int(msg_id)}{suffix}")
+    k = 2
+    for cand in candidates:
+        if f"{rel_dir}/{cand}".casefold() not in used \
+                and not (target / rel_dir / cand).exists():
+            used.add(f"{rel_dir}/{cand}".casefold())
+            return cand
+    while True:
+        cand = f"{stem}_{k}{suffix}"
+        if f"{rel_dir}/{cand}".casefold() not in used \
+                and not (target / rel_dir / cand).exists():
+            used.add(f"{rel_dir}/{cand}".casefold())
+            return cand
+        k += 1
+
+
+def _best_tag(hits: list[str]) -> str:
+    """多标签归属：命中最深的选中标签，同深度按字典序取首个。
+
+    取最深是为了「同时选 A 与 A/B 时内容落在 A/B」；同深度（如 A/B 与 A/C）
+    按字典序裁决，与方案 §1 的口径一致，并在 conflicts 里列明细。
+    """
+    return sorted(hits, key=lambda t: (-t.count(ml.TAG_SEP), t))[0]
+
+
+def build_export_plan(conn, lib_root, tags, target) -> dict:
+    """构建导出计划（只读库与磁盘，供 preview 与 start 各自调用）。
+
+    entries: [{sha256, src_rel, dst_rel, tag, size, kind}]
+    skipped: {untagged, conflict, cold, missing, text}
+    totals : {contents, files, bytes, cold, untagged, conflict, missing}
+    """
+    lib_root = Path(lib_root)
+    target = Path(target) if str(target or "").strip() else None
+    conn.row_factory = sqlite3.Row
+    dirs, warnings = plan_tag_dirs(tags)
+    if not dirs:
+        raise ExportError("请至少选择一个标签")
+    if target is not None:
+        err = check_target(lib_root, target)
+        if err:
+            raise ExportError(err)
+
+    # 内容 → 命中的选中标签（file_tags 存了全祖先，tag='A' 天然覆盖 A/B/C）
+    match: dict[str, list[str]] = {}
+    for tag in dirs:
+        for row in conn.execute(
+                "SELECT DISTINCT f.sha256 FROM files f "
+                "JOIN file_tags t ON t.sha256=f.sha256 WHERE t.tag=?", (tag,)):
+            match.setdefault(row[0], []).append(tag)
+
+    untagged = conn.execute(
+        "SELECT COUNT(DISTINCT f.sha256) FROM files f WHERE NOT EXISTS("
+        "SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256)").fetchone()[0] or 0
+
+    skipped = {"untagged": int(untagged), "conflict": 0, "cold": 0,
+               "missing": 0, "text": 0}
+    entries: list[dict] = []
+    conflicts: list[dict] = []
+    used: set[str] = set()
+    tree_stat = {tag: {"contents": 0, "bytes": 0} for tag in dirs}
+
+    for sha, hits in match.items():
+        rows = conn.execute(
+            "SELECT path, name, size, kind, msg_id, state FROM files "
+            "WHERE sha256=? ORDER BY msg_id", (sha,)).fetchall()
+        if not rows:
+            continue
+        chosen = _best_tag(hits)
+        if len(hits) > 1:
+            skipped["conflict"] += 1
+            name = rows[0]["name"] or Path(rows[0]["path"]).name
+            conflicts.append({"sha": sha, "name": name, "tags": sorted(hits),
+                              "chosen": chosen})
+        if (rows[0]["kind"] or "") == TEXT_KIND:
+            skipped["text"] += 1
+            continue
+        local = [r for r in rows if (r["state"] or ml.FILE_STATE_LOCAL) == ml.FILE_STATE_LOCAL]
+        src = next((r for r in local if (lib_root / r["path"]).is_file()), None)
+        if src is None:
+            skipped["cold" if not local else "missing"] += 1
+            continue
+        rel_dir = dirs[chosen]
+        name = ml.sanitize(Path(src["name"] or src["path"]).name)
+        if target is not None:
+            name = _unique_name(used, target, rel_dir, name, src["msg_id"])
+        size = int(src["size"] or 0)
+        tree_stat[chosen]["contents"] += 1
+        tree_stat[chosen]["bytes"] += size
+        entries.append({"sha256": sha, "src_rel": src["path"],
+                        "dst_rel": f"{rel_dir}/{name}", "tag": chosen,
+                        "size": size, "kind": src["kind"]})
+
+    tree = [{"tag": tag, "dir": dirs[tag],
+             "contents": tree_stat[tag]["contents"],
+             "bytes": tree_stat[tag]["bytes"]} for tag in dirs]
+    total_bytes = sum(e["size"] for e in entries)
+    totals = {"contents": len(entries), "files": len(entries),
+              "bytes": total_bytes, "cold": skipped["cold"],
+              "untagged": skipped["untagged"], "conflict": skipped["conflict"],
+              "missing": skipped["missing"]}
+    if skipped["text"]:
+        warnings.append(f"{skipped['text']} 条纯文本内容没有实体文件，已跳过")
+    return {"conn": conn, "lib_root": str(lib_root),
+            "target": str(target) if target is not None else "",
+            "dirs": dirs, "tree": tree, "entries": entries, "skipped": skipped,
+            "totals": totals, "conflicts": conflicts[:PREVIEW_DETAIL_LIMIT],
+            "warnings": warnings}
+
+
+# --------------------------------------------------------------------------- #
+# 导出执行
+# --------------------------------------------------------------------------- #
+def run_export(plan: dict, *, mode: str = "cp", target=None,
+               delete_source: bool = False, emit=None, cancel=None) -> dict:
+    """执行导出。
+
+    mode='cp'：只复制。mode='mv'：复制 → 逐条 sha256 校验 → 只删校验通过的内容。
+    emit(name, payload) 返回 False 或 cancel() 为真时抛 Cancelled，已复制文件保留。
+    """
+    mode = (mode or "cp").strip().lower()
+    if mode not in ("cp", "mv"):
+        raise ExportError("导出方式只能是 cp 或 mv")
+    lib_root = Path(plan["lib_root"])
+    target = Path(target or plan["target"])
+    err = check_target(lib_root, target)
+    if err:
+        raise ExportError(err)
+
+    entries = plan.get("entries") or []
+    total = len(entries)
+    total_bytes = sum(int(e.get("size") or 0) for e in entries)
+
+    def _emit(name: str, payload: dict) -> None:
+        if emit is not None and emit(name, payload) is False:
+            raise Cancelled("已取消")
+
+    def _check_cancel() -> None:
+        if cancel is not None and cancel():
+            raise Cancelled("已取消")
+
+    target.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(target).free
+    if total_bytes and free < total_bytes:
+        raise ExportError(
+            f"目标盘可用空间不足：需要 {total_bytes} 字节，可用 {free} 字节")
+    _emit("plan", {"total": total, "bytes": total_bytes, "target": str(target),
+                   "mode": mode})
+
+    copied: list[dict] = []
+    failed: list[dict] = []
+    for idx, entry in enumerate(entries, 1):
+        _check_cancel()
+        src = lib_root / entry["src_rel"]
+        dst = target / entry["dst_rel"]
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        except OSError as exc:
+            failed.append({"sha256": entry["sha256"], "src": entry["src_rel"],
+                           "dst": entry["dst_rel"], "error": str(exc)})
+            _emit("copy", {"done": idx, "total": total, "failed": len(failed),
+                           "name": Path(entry["dst_rel"]).name})
+            continue
+        copied.append(entry)
+        _emit("copy", {"done": idx, "total": total, "failed": len(failed),
+                       "name": Path(entry["dst_rel"]).name})
+
+    verified: list[dict] = []
+    if mode == "mv" and delete_source and copied:
+        _emit("verify", {"total": len(copied)})
+        for entry in copied:
+            _check_cancel()
+            dst = target / entry["dst_rel"]
+            try:
+                ok = dst.is_file() and dst.stat().st_size == int(entry.get("size") or 0) \
+                    and ml.sha256_file(dst) == entry["sha256"]
+            except OSError:
+                ok = False
+            if ok:
+                verified.append(entry)
+            else:
+                failed.append({"sha256": entry["sha256"], "src": entry["src_rel"],
+                               "dst": entry["dst_rel"],
+                               "error": "导出文件 sha256 校验失败，库内内容已保留"})
+
+    purge = {"removed_paths": 0, "removed_thumbs": 0, "shas": [], "freed": 0,
+             "failed": []}
+    if mode == "mv" and delete_source and verified:
+        _emit("purge", {"total": len(verified)})
+        purge = ml.purge_contents(
+            plan["conn"], lib_root, [e["sha256"] for e in verified], permanent=False)
+
+    return {"exported": len(copied), "verified": len(verified), "purged": purge,
+            "skipped": plan.get("skipped") or {}, "failed": failed,
+            "bytes": sum(int(e.get("size") or 0) for e in copied),
+            "target": str(target), "mode": mode}
+
+
+# --------------------------------------------------------------------------- #
+# 删除计划（SQL 聚合，不 stat 磁盘）
+# --------------------------------------------------------------------------- #
+def _tag_content_shas(conn, tag: str) -> set[str]:
+    """某个标签及其全部子标签下的内容 sha（file_tags 存全祖先，LIKE 一次即可）。"""
+    rows = conn.execute(
+        "SELECT DISTINCT sha256 FROM file_tags WHERE tag=? OR tag LIKE ?",
+        (tag, f"{tag}/%"))
+    return {r[0] for r in rows if r[0]}
+
+
+def build_delete_plan(conn, lib_root, *, items=None, tags=None,
+                      include_cold: bool = False) -> dict:
+    """删除计划：按内容 sha 聚合全部硬链接 path。
+
+    items: [{sha256, path}]（单选/多选）；tags: [...]（按标签，含子标签）。
+    include_cold=False 时冷归档内容只列出不删除。
+    返回 {shas, groups, cold_items, totals:{contents,paths,bytes,cold,text}}。
+    """
+    lib_root = Path(lib_root)
+    conn.row_factory = sqlite3.Row
+    shas: set[str] = set()
+    for item in items or []:
+        sha = str((item or {}).get("sha256") or "").strip().lower()
+        if sha:
+            shas.add(sha)
+    for raw in tags or []:
+        tag = ml.normalize_tag(raw)
+        if tag:
+            shas |= _tag_content_shas(conn, tag)
+    if not shas:
+        raise ExportError("没有匹配到要删除的内容")
+
+    groups: list[dict] = []
+    cold_items: list[dict] = []
+    deferred: list[str] = []      # 冷归档未确认 → 本次不删
+    totals_paths = 0
+    totals_bytes = 0
+    text_count = 0
+    cold_count = 0
+    for sha in shas:
+        rows = conn.execute(
+            "SELECT path, name, size, kind, state, msg_id FROM files "
+            "WHERE sha256=? ORDER BY msg_id", (sha,)).fetchall()
+        if not rows:
+            continue
+        name = rows[0]["name"] or Path(rows[0]["path"]).name
+        local_paths = [r["path"] for r in rows
+                       if (r["state"] or ml.FILE_STATE_LOCAL) == ml.FILE_STATE_LOCAL
+                       and (lib_root / r["path"]).is_file()]
+        is_text = (rows[0]["kind"] or "") == TEXT_KIND
+        if not local_paths and not is_text:
+            cold_count += 1
+            if not include_cold:
+                deferred.append(sha)
+            cold_items.append({"sha": sha, "name": name,
+                               "paths": [r["path"] for r in rows],
+                               "size": int(rows[0]["size"] or 0)})
+            if not include_cold:
+                continue
+        if is_text:
+            text_count += 1
+        totals_paths += len(local_paths)
+        totals_bytes += sum(int(r["size"] or 0) for r in rows
+                            if r["path"] in set(local_paths))
+        groups.append({"sha": sha, "name": name, "paths": [r["path"] for r in rows],
+                       "local_paths": local_paths, "kind": rows[0]["kind"]})
+
+    return {"shas": [g["sha"] for g in groups],
+            "groups": groups[:PREVIEW_DETAIL_LIMIT],
+            "cold_items": cold_items[:PREVIEW_DETAIL_LIMIT],
+            "deferred": deferred,
+            "totals": {"contents": len(groups), "paths": totals_paths,
+                       "bytes": totals_bytes, "cold": cold_count,
+                       "text": text_count}}
