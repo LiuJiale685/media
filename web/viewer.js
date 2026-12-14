@@ -1392,7 +1392,8 @@ $("impStart").onclick=async ()=>{
 /* ===================== 视觉判重（媒体端） =====================
  * 方案见 docs/plans/视觉判重方案.md。分组页人工勾选，默认推荐保留项，
  * 其余勾「隐藏」；动作只影响展示/移入回收站，可逆，不阻断下载、不删 A 库。 */
-const vstate = { groups: [], scanId: null, poll: null, busy: false };
+const vstate = { groups: [], scanId: null, poll: null, busy: false,
+                 page: 0, pages: 1, total: 0, pending: 0, loading: false };
 
 function visualLibParam(){
   const id = viewer.state.library;
@@ -1431,22 +1432,83 @@ function renderVisualGroups(){
   const box = $("visualList");
   if(!vstate.groups.length){
     box.innerHTML = `<div class="empty">没有疑似重复分组。若尚未扫描，点上方「开始扫描」。</div>`;
-    return;
+  }else{
+    box.innerHTML = vstate.groups.map((g,gidx)=>{
+      const cards = g.items.map(it=>vCardHtml(it, g.keep, gidx)).join("");
+      return `<div class="vgroup">
+        <div class="vgroup-head">第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")}</div>
+        <div class="vcards">${cards}</div></div>`;
+    }).join("");
+    restoreVisualPicks();
   }
-  box.innerHTML = vstate.groups.map((g,gidx)=>{
-    const cards = g.items.map(it=>vCardHtml(it, g.keep, gidx)).join("");
-    return `<div class="vgroup">
-      <div class="vgroup-head">第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")}</div>
-      <div class="vcards">${cards}</div></div>`;
-  }).join("");
+  renderVisualMore();
+}
+/* 追加分页会整块重渲染，先把已勾选的保留/隐藏项记到 vstate，渲染后再回填 */
+function snapshotVisualPicks(){
+  vstate.groups.forEach((g,gidx)=>{
+    const keepEl = document.querySelector(`input[name="keep-${gidx}"]:checked`);
+    g._keep = keepEl ? keepEl.value : null;
+    g._hide = [...document.querySelectorAll(`input[name="hide-${gidx}"]:checked`)]
+      .map(el=>el.value);
+  });
+}
+function restoreVisualPicks(){
+  vstate.groups.forEach((g,gidx)=>{
+    if(g._keep){
+      const el = document.querySelector(`input[name="keep-${gidx}"][value="${g._keep}"]`);
+      if(el) el.checked = true;
+    }
+    (g._hide||[]).forEach(sha=>{
+      const el = document.querySelector(`input[name="hide-${gidx}"][value="${sha}"]`);
+      if(el) el.checked = true;
+    });
+  });
+}
+/* 分页：首屏只取一页组，余下的按「加载更多」追加，避免一次拉全量把页面卡死 */
+function renderVisualMore(){
+  const box = $("visualList");
+  let more = $("visualMore");
+  if(!more){
+    more = document.createElement("div");
+    more.id = "visualMore";
+    more.style.cssText = "text-align:center;margin:6px 0 0";
+    box.after(more);
+  }
+  if(vstate.page < vstate.pages){
+    more.style.display = "block";
+    more.innerHTML = `<button class="ghost" id="visualMoreBtn"${vstate.loading?" disabled":""}>加载更多（已显示 ${vstate.groups.length} / ${vstate.total} 组）</button>`;
+    $("visualMoreBtn").onclick = loadMoreVisualGroups;
+  }else if(vstate.total > vstate.groups.length || vstate.total > 0){
+    more.style.display = "block";
+    more.innerHTML = `<span class="muted" style="font-size:12px">已显示全部 ${vstate.groups.length} 组</span>`;
+  }else{
+    more.style.display = "none";
+    more.innerHTML = "";
+  }
 }
 async function loadVisualGroups(){
-  const p = new URLSearchParams({include_done: $("visualIncludeDone").checked?"1":"0"});
+  vstate.page = 0; vstate.pages = 1; vstate.groups = [];
+  await fetchVisualGroups(1);
+}
+async function loadMoreVisualGroups(){
+  if(vstate.loading || vstate.page >= vstate.pages) return;
+  snapshotVisualPicks();
+  await fetchVisualGroups(vstate.page + 1);
+}
+async function fetchVisualGroups(page){
+  vstate.loading = true;
+  const p = new URLSearchParams({include_done: $("visualIncludeDone").checked?"1":"0",
+    page: String(page)});
   const lp = visualLibParam(); if(lp) p.set("library", lp);
   try{
     const d = await (await fetch("/api/visual/groups?"+p)).json();
-    vstate.groups = d.groups||[];
-    vstate.scanId = d.scan_id||null;
+    const batch = d.groups||[];
+    vstate.groups = page<=1 ? batch : vstate.groups.concat(batch);
+    vstate.page = d.page||page;
+    vstate.pages = d.pages||1;
+    vstate.total = d.total_groups||vstate.groups.length;
+    vstate.pending = d.pending_groups||0;
+    vstate.scanId = d.scan_id||vstate.scanId;
     renderVisualGroups();
     const job = d.job||{};
     $("visualSub").textContent = vstate.scanId ? `批次 ${vstate.scanId}` : "";
@@ -1454,11 +1516,11 @@ async function loadVisualGroups(){
     else if(job.summary && job.summary.unavailable) $("visualStatus").textContent = "未检测到 ffmpeg，视觉判重不可用";
     else if(job.summary) $("visualStatus").textContent = `上次扫描：${job.summary.groups||0} 组`;
     else $("visualStatus").textContent = "";
-    // 角标：待处置组数（未处置的组）
-    const pending = (d.groups||[]).filter(g=>!(g.items||[]).every(it=>it.decision)).length;
+    // 角标：待处置组数
     const badge = $("visualBadge");
-    if(badge){ badge.style.display = pending?"inline-block":"none"; badge.textContent = pending||""; }
+    if(badge){ badge.style.display = vstate.pending?"inline-block":"none"; badge.textContent = vstate.pending||""; }
   }catch(e){ /* 忽略 */ }
+  finally{ vstate.loading = false; renderVisualMore(); }
 }
 function stopVisualPoll(){ if(vstate.poll){ clearInterval(vstate.poll); vstate.poll=null; } }
 async function pollVisualStatus(){
@@ -1518,13 +1580,12 @@ async function applyVisual(){
   }catch(e){ toast("请求失败："+e.message); }
 }
 async function restoreVisual(){
-  const shas = [...new Set(vstate.groups.flatMap(g=>g.items
-    .filter(it=>it.decision).map(it=>it.sha256)))];
-  if(!shas.length){ toast("没有已处置的内容可恢复"); return; }
+  // 分页后前端只持有已加载的组，恢复全部交给后端一次性清空该库决定行
+  if(!confirm("恢复该库全部「隐藏 / 已清理」内容为正常展示？（已移入回收站的文件需自行取回）")) return;
   try{
     const r = await fetch("/api/visual/restore",{method:"POST",
       headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({library_id:visualLibParam(), shas})});
+      body:JSON.stringify({library_id:visualLibParam(), all:true})});
     const d = await r.json();
     if(!d.ok){ toast(d.error||"恢复失败"); return; }
     toast(`已恢复 ${d.restored||0} 个内容展示（文件夹需自行从回收站取回）`);

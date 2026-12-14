@@ -1577,6 +1577,57 @@ class VisualDedupTest(unittest.TestCase):
             f"SELECT COUNT(*) FROM files WHERE {hidden}").fetchone()[0]
         self.assertEqual(cnt, 1, "隐藏项应被排除")
 
+    def test_visual_groups_pagination(self):
+        # 分组页按组分页：只加载当前页成员，并给出总组数 / 待处置组数
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        self._add("c" * 64, "media/c.jpg", "photo", size=1400)
+        self._add("d" * 64, "media/d.jpg", "photo", size=1600)
+        for gid, shas in ((1, ("a" * 64, "b" * 64)), (2, ("c" * 64, "d" * 64))):
+            for sha in shas:
+                self.conn.execute(
+                    "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                    "VALUES('s1',?,?,0,'now')", (gid, sha))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            p1 = srv.visual_groups("tmp", include_done=False, page=1, per=1)
+            p2 = srv.visual_groups("tmp", include_done=False, page=2, per=1)
+        self.assertEqual(p1["total_groups"], 2)
+        self.assertEqual(p1["pages"], 2)
+        self.assertEqual(p1["pending_groups"], 2)
+        self.assertEqual(len(p1["groups"]), 1)
+        self.assertEqual(len(p2["groups"]), 1)
+        self.assertNotEqual(p1["groups"][0]["group_id"], p2["groups"][0]["group_id"])
+        # 组内成员完整信息仍在当前页返回；推荐保留项按像素/大小取
+        self.assertEqual(len(p1["groups"][0]["items"]), 2)
+        self.assertIn(p1["groups"][0]["keep"],
+                      [it["sha256"] for it in p1["groups"][0]["items"]])
+        self.assertNotIn("paths", p1["groups"][0]["items"][0])  # 冗余字段不再下发
+
+    def test_visual_groups_hide_done(self):
+        # 全组已处置时默认不展示，include_done 才返回
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        for sha in ("a" * 64, "b" * 64):
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',1,?,0,'now')", (sha,))
+            self.conn.execute(
+                "INSERT INTO dup_decisions(sha256,action,reason,decided_at) "
+                "VALUES(?,'hidden','manual','now')", (sha,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            off = srv.visual_groups("tmp", include_done=False)
+            on = srv.visual_groups("tmp", include_done=True)
+        self.assertEqual(off["groups"], [])
+        self.assertEqual(off["total_groups"], 0)
+        self.assertEqual(off["pending_groups"], 0)
+        self.assertEqual(len(on["groups"]), 1)
+
 class ContractGoldenTest(unittest.TestCase):
     """冻结规则黄金样本（媒体端副本，方案 §10.3 阶段 0 第 5 步）。
 

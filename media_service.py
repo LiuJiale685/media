@@ -1517,62 +1517,109 @@ def _member_rows(conn: sqlite3.Connection, sha: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def visual_groups(library: str | None, include_done: bool = False) -> dict:
-    """返回当前扫描的分组（含成员完整信息、推荐保留项、现有决定）。"""
+VISUAL_GROUPS_PER = 20          # 分组页默认每页组数
+VISUAL_GROUPS_PER_MAX = 100     # 单页上限，防止前端传大值把全量拉回来
+
+
+def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
+    """取库内每组元信息（不加载成员详情）：成员 sha、最后日期、批次。
+
+    大库（几万组）只在这一步做一次聚合查询；成员详情留给当前页。
+    """
+    if not _has_table(conn, "dup_groups"):
+        return []
+    rows = conn.execute(
+        "SELECT g.group_id AS group_id, g.sha256 AS sha256, g.hamming AS hamming, "
+        "MAX(g.scan_id) AS scan_id, MAX(f.date) AS last_date "
+        "FROM dup_groups g LEFT JOIN files f ON f.sha256=g.sha256 "
+        "GROUP BY g.group_id, g.sha256 "
+        "ORDER BY g.group_id").fetchall()
+    if not rows:
+        return []
+    decisions = {r["sha256"]: r["action"] for r in conn.execute(
+        "SELECT sha256, action FROM dup_decisions").fetchall()}
+    scan_id = next((r["scan_id"] for r in rows if r["scan_id"]), None)
+    groups: dict[int, dict] = {}
+    for r in rows:
+        g = groups.setdefault(r["group_id"], {"members": [], "last_date": None})
+        g["members"].append({"sha256": r["sha256"], "hamming": r["hamming"],
+                             "decision": decisions.get(r["sha256"])})
+        if r["last_date"] and (g["last_date"] or "") < r["last_date"]:
+            g["last_date"] = r["last_date"]
+    out = []
+    for gid, g in groups.items():
+        out.append({"group_id": gid, "library_id": l["id"], "library_name": l["name"],
+                    "scan_id": scan_id, "members": g["members"],
+                    "last_date": g["last_date"],
+                    "done": all(m["decision"] for m in g["members"])})
+    return out
+
+
+def _group_items(conn: sqlite3.Connection, l: dict, group: dict) -> list[dict]:
+    """加载单组成员详情（含推荐保留排序所需的元数据与决定）。"""
+    items = []
+    for m in group["members"]:
+        shas = _member_rows(conn, m["sha256"])
+        if not shas:
+            continue
+        enr = _enrich([shas[0]], l)[0]
+        enr["bitrate"] = (int(enr["size"] * 8 / max(1, enr["duration"]))
+                          if enr.get("duration") and enr.get("size") else None)
+        enr["hamming"] = m["hamming"]
+        enr["copies_paths"] = len(shas)
+        enr["exists_any"] = any(
+            (ml.library_out_dir(l) / s["path"]).exists()
+            for s in shas if s.get("state") != "restore_deleted")
+        enr["decision"] = m["decision"]
+        items.append(enr)
+    items.sort(key=_keep_sort_key, reverse=True)
+    return items
+
+
+def visual_groups(library: str | None, include_done: bool = False,
+                  page: int = 1, per: int = VISUAL_GROUPS_PER) -> dict:
+    """分组级分页返回当前扫描结果：先取全部组元信息，再只为当前页加载成员详情。"""
     lib, is_all = resolve_library(library)
     libs = online_libraries() if is_all else [lib]
-    out: list[dict] = []
-    scan_id: str | None = None
-    for l in libs:
-        db_path = ml.library_db_path(l)
-        if not db_path.exists():
-            continue
-        conn = _connect(db_path)
-        try:
-            if not _has_table(conn, "dup_groups"):
+    metas: list[dict] = []
+    conns: dict[str, sqlite3.Connection] = {}
+    libs_by_id: dict[str, dict] = {}
+    try:
+        for l in libs:
+            db_path = ml.library_db_path(l)
+            if not db_path.exists():
                 continue
-            rows = conn.execute(
-                "SELECT g.group_id,g.sha256,g.hamming,MAX(g.scan_id) AS scan_id "
-                "FROM dup_groups g GROUP BY g.group_id,g.sha256 "
-                "ORDER BY g.group_id").fetchall()
-            if not rows:
+            conn = _connect(db_path)
+            conns[l["id"]] = conn
+            libs_by_id[l["id"]] = l
+            metas.extend(_group_meta(conn, l))
+        pending = [g for g in metas if not g["done"]]
+        shown = metas if include_done else pending
+        # 稳定排序：最后日期倒序 → 库 id → 组号，保证翻页不重不漏
+        shown.sort(key=lambda g: (g["last_date"] or "", g["library_id"], g["group_id"]),
+                   reverse=True)
+        per = max(1, min(int(per or VISUAL_GROUPS_PER), VISUAL_GROUPS_PER_MAX))
+        pages = max(1, (len(shown) + per - 1) // per)
+        page = max(1, min(int(page or 1), pages))
+        start = (page - 1) * per
+        out: list[dict] = []
+        for g in shown[start:start + per]:
+            conn = conns.get(g["library_id"])
+            lib_meta = libs_by_id.get(g["library_id"])
+            if conn is None or lib_meta is None:
                 continue
-            scan_id = rows[0]["scan_id"] or scan_id
-            decisions = {r["sha256"]: dict(r) for r in conn.execute(
-                "SELECT sha256,action,keep_sha256 FROM dup_decisions").fetchall()}
-            by_group: dict[int, list] = {}
-            for r in rows:
-                by_group.setdefault(r["group_id"], []).append(r)
-            for gid, members in by_group.items():
-                items = []
-                for m in members:
-                    shas = _member_rows(conn, m["sha256"])
-                    if not shas:
-                        continue
-                    rep = shas[0]
-                    enr = _enrich([rep], l)[0]
-                    enr["bitrate"] = (int(enr["size"] * 8 / max(1, enr["duration"]))
-                                      if enr.get("duration") and enr.get("size") else None)
-                    enr["hamming"] = m["hamming"]
-                    enr["copies_paths"] = len(shas)
-                    enr["paths"] = [s["path"] for s in shas]
-                    enr["exists_any"] = any(
-                        (ml.library_out_dir(l) / s["path"]).exists()
-                        for s in shas if s.get("state") != "restore_deleted")
-                    dec = decisions.get(m["sha256"])
-                    enr["decision"] = dec["action"] if dec else None
-                    items.append(enr)
-                if not include_done and all(it.get("decision") for it in items):
-                    continue  # 全部已处置的组默认不展示
-                items.sort(key=_keep_sort_key, reverse=True)
-                keep = items[0]["sha256"] if items else None
-                out.append({"group_id": gid, "library_id": l["id"],
-                            "library_name": l["name"], "keep": keep, "items": items})
-        finally:
+            items = _group_items(conn, lib_meta, g)
+            out.append({"group_id": g["group_id"], "library_id": g["library_id"],
+                        "library_name": g["library_name"],
+                        "keep": items[0]["sha256"] if items else None,
+                        "items": items})
+        scan_id = next((g["scan_id"] for g in metas if g["scan_id"]), None)
+    finally:
+        for conn in conns.values():
             conn.close()
-    out.sort(key=lambda g: (g["items"][0].get("date") or "") if g["items"] else "",
-             reverse=True)
-    return {"scan_id": scan_id, "groups": out, "job": VISUAL_JOB.snapshot()}
+    return {"scan_id": scan_id, "groups": out, "job": VISUAL_JOB.snapshot(),
+            "page": page, "per": per, "pages": pages, "total_groups": len(shown),
+            "pending_groups": len(pending)}
 
 
 def _now_iso() -> str:
@@ -1607,14 +1654,21 @@ def visual_apply(library: str | None, groups: list[dict]) -> dict:
     return {"updated": changed}
 
 
-def visual_restore(library: str | None, shas: list[str]) -> dict:
-    """恢复展示：删除决定行（hidden / trashed 都删，trashed 需用户自行从回收站还原文件）。"""
+def visual_restore(library: str | None, shas: list[str] | None = None,
+                   restore_all: bool = False) -> dict:
+    """恢复展示：删除决定行（hidden / trashed 都删，trashed 需用户自行从回收站还原文件）。
+
+    restore_all=True 时恢复该库全部决定行（分组页「恢复全部」用，避免前端拉全量 sha）。
+    """
     lib = ml.get_library(library) if library else None
     lib = lib or ml.active_library()
     lib_root = Path(ml.library_out_dir(lib))
     conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
     try:
         restored = 0
+        if restore_all:
+            cur = conn.execute("DELETE FROM dup_decisions")
+            restored = cur.rowcount or 0
         for sha in shas or []:
             sha = (sha or "").strip().lower()
             if not sha:
@@ -1939,7 +1993,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/visual/groups":
             include_done = query.get("include_done", ["0"])[0] in ("1", "true", "yes")
             vlib = query.get("library", [""])[0] or None
-            self.send_json({"ok": True, **visual_groups(vlib, include_done)})
+            try:
+                page = int(query.get("page", ["1"])[0])
+                per = int(query.get("per", [str(VISUAL_GROUPS_PER)])[0])
+            except ValueError:
+                self.send_error_json("page/per 必须是数字")
+                return
+            self.send_json({"ok": True, **visual_groups(vlib, include_done, page, per)})
             return
         if path == "/api/libraries":
             self.send_json({"ok": True, **library_snapshot()})
@@ -2259,11 +2319,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/visual/restore":
             body = self.read_json()
             shas = body.get("shas") or []
-            if not shas:
+            restore_all = bool(body.get("all"))
+            if not shas and not restore_all:
                 self.send_error_json("缺少要恢复的 sha256（shas）")
                 return
             try:
-                result = visual_restore(body.get("library_id"), shas)
+                result = visual_restore(body.get("library_id"), shas, restore_all)
             except sqlite3.OperationalError as exc:
                 self.send_error_json(
                     f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
