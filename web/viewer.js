@@ -155,18 +155,35 @@ async function loadTags(){
   });
   box.appendChild(rootRow);
 
-  // 子标签行：展示当前选中标签的直接子标签（选中叶子时展示其所在层的同级标签，便于逐层下钻）
+  // 层级路径（面包屑）：顶级 > 一级 > 二级 > …，可任意层级逐级返回
+  // 子标签行：展示当前选中标签的直接子标签，支持三级及更深层逐层下钻
   const sel=viewer.state.tag;
   if(sel && sel!=="__untagged__"){
-    const parentPath=sel.includes("/") ? sel.split("/").slice(0,-1).join("/") : sel;
-    const parent=nodes.get(parentPath);
-    const kids=parent ? [...parent.children].sort() : [];
+    const parts=sel.split("/");
+    const crumbRow=document.createElement("div"); crumbRow.className="chips tag-sub";
+    const crumbLabel=document.createElement("span");
+    crumbLabel.className="tag-sub-label"; crumbLabel.textContent="层级";
+    crumbRow.appendChild(crumbLabel);
+    const up=document.createElement("span");
+    up.className="chip"; up.textContent="上一层"; up.title="返回上一层标签";
+    up.onclick=()=>pick(parts.length>1?parts.slice(0,-1).join("/"):"");
+    crumbRow.appendChild(up);
+    parts.forEach((_,i)=>{
+      const full=parts.slice(0,i+1).join("/");
+      const on=i===parts.length-1;
+      const el=mkChip(crumbRow,nodes.has(full)?nodes.get(full).label:parts[i],full,on,nodes.has(full)?nodes.get(full).count:null,full);
+      if(!on) el.style.opacity=".8";
+    });
+    box.appendChild(crumbRow);
+
+    const node=nodes.get(sel);
+    const kids=node ? [...node.children].sort() : [];
     if(kids.length){
       const subRow=document.createElement("div"); subRow.className="chips tag-sub";
       const label=document.createElement("span");
       label.className="tag-sub-label"; label.textContent="子标签";
       subRow.appendChild(label);
-      kids.forEach(full=>mkChip(subRow,nodes.get(full).label,full,viewer.state.tag===full,nodes.get(full).count,full));
+      kids.forEach(full=>mkChip(subRow,nodes.get(full).label,full,false,nodes.get(full).count,full));
       box.appendChild(subRow);
     }
   }
