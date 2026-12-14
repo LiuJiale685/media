@@ -75,11 +75,16 @@ function startPolling(cb, interval=1500){
 function renderSidebarLive(st){
   st = st || {};
   const a = st.archive || {}, r = st.restore || {}, im = st.import || {};
+  const dt = st.dark_thumbs || {};
   let label = "空闲", busy = false;
   if(a.status === "running"){ label = "归档中"; busy = true; }
   else if(r.status === "running"){ label = "还原中"; busy = true; }
-  else if(im.status === "running"){
-    const p = im.progress || {};
+  else if(dt.status === "running"){
+    const p = dt.progress || {};
+    label = p.total ? `体检缩略图 ${p.done||0}/${p.total}` : "体检缩略图";
+    busy = true;
+  }
+  else if(im.status === "running"){    const p = im.progress || {};
     label = p.total ? `导入中 ${p.done||0}/${p.total}` : "导入中";
     const q = im.queued || 0;
     if(q > 0) label += `（排队 ${q}）`;

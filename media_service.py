@@ -1428,6 +1428,8 @@ def _job_busy() -> str | None:
         return "正在迁移媒体库，请等迁移结束再操作"
     if VISUAL_JOB.running:
         return "视觉判重扫描正在进行中，请等它结束"
+    if DARK_THUMB_JOB.running:
+        return "缩略图体检正在进行中，请等它结束"
     return None
 
 
@@ -1472,6 +1474,67 @@ class VisualJob(ArchiveJob):
 
 
 VISUAL_JOB = VisualJob()
+
+
+class DarkThumbJob(ArchiveJob):
+    """黑图缩略图体检后台任务（方案 docs/plans/黑图缩略图修复方案.md §4）。"""
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "progress":
+                total = payload.get("total", 0) or 0
+                done = payload.get("done", 0)
+                self.progress = dict(payload)
+                self.message = f"体检缩略图 {done}/{total}"
+            elif name == "done":
+                self.progress = {}
+                self.summary = payload
+                if not payload.get("ffmpeg"):
+                    self.message = "未检测到 ffmpeg，无法体检缩略图"
+                else:
+                    self.message = (f"体检完成：检查 {payload.get('checked', 0)} 个，"
+                                    f"黑图 {payload.get('dark', 0)} 个，"
+                                    f"修好 {payload.get('fixed', 0)} 个")
+
+    def begin(self, message: str = "缩略图体检进行中...") -> None:
+        with self.lock:
+            self.status = "running"
+            self.message = message
+            self.error = None
+            self.progress = {}
+            self.summary = None
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.finished_at = None
+
+
+DARK_THUMB_JOB = DarkThumbJob()
+
+
+def run_dark_thumb_scan(lib: dict, since: str | None = None,
+                        until: str | None = None) -> None:
+    """启动后台黑图体检（单库）。"""
+    import thumbs
+
+    lib_root = Path(ml.library_out_dir(lib))
+    DARK_THUMB_JOB.begin()
+
+    def worker():
+        cfg = ml.service_config()
+        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        try:
+            b_since, b_until = ml.date_bounds(since, until)
+            summary = thumbs.scan_dark_thumbs(
+                lib_root, conn, cfg, since=b_since, until=b_until,
+                emit=DARK_THUMB_JOB.update)
+            with DARK_THUMB_JOB.lock:
+                DARK_THUMB_JOB.summary = summary
+            DARK_THUMB_JOB.finish()
+        except Exception as exc:
+            DARK_THUMB_JOB.finish(str(exc))
+        finally:
+            conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def run_visual_scan(lib: dict) -> None:
@@ -1933,6 +1996,7 @@ class Handler(BaseHTTPRequestHandler):
                 "restore": RESTORE_JOB.snapshot(),
                 "import": IMPORT_JOB.snapshot(),
                 "visual": VISUAL_JOB.snapshot(),
+                "dark_thumbs": DARK_THUMB_JOB.snapshot(),
                 "libraries_online": [
                     {"id": l["id"], "name": l["name"]} for l in online_libraries()],
             })
@@ -1971,6 +2035,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "job": ARCHIVE_JOB.snapshot(),
                 "restore_job": RESTORE_JOB.snapshot(),
+                "dark_thumbs": DARK_THUMB_JOB.snapshot(),
                 "staging": staging,
                 "archives": archives,
                 "restore_cache": cache,
@@ -1989,6 +2054,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/visual/status":
             self.send_json({"ok": True, "visual": VISUAL_JOB.snapshot()})
+            return
+        if path == "/api/thumbs/dark/status":
+            self.send_json({"ok": True, "dark_thumbs": DARK_THUMB_JOB.snapshot()})
             return
         if path == "/api/visual/groups":
             include_done = query.get("include_done", ["0"])[0] in ("1", "true", "yes")
@@ -2300,6 +2368,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("该媒体库目录不可用（离线？）")
                 return
             run_visual_scan(lib)
+            self.send_json({"ok": True, "started": True})
+            return
+        if path == "/api/thumbs/dark/scan":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            if not ml.library_out_dir(lib).exists():
+                self.send_error_json("该媒体库目录不可用（离线？）")
+                return
+            run_dark_thumb_scan(lib, body.get("since"), body.get("until"))
             self.send_json({"ok": True, "started": True})
             return
         if path == "/api/visual/apply":

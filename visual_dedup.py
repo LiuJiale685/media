@@ -71,6 +71,28 @@ def hamming(a: bytes | None, b: bytes | None) -> int:
     return bin(x).count("1")
 
 
+def invalidate_sig(conn: sqlite3.Connection, shas) -> int:
+    """删除这些 sha 的视觉指纹行，让下次扫描重算（缩略图被换掉时必须调用）。
+
+    不把 status 改成 failed：failed 的 sha 下次扫描会从同一张图重算并变回 ok，
+    假重复原样复现；只有删除整行才能真正失效。
+    """
+    shas = [s for s in dict.fromkeys(shas or []) if s]
+    if not shas:
+        return 0
+    removed = 0
+    try:
+        for start in range(0, len(shas), 500):
+            chunk = shas[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            cur = conn.execute(
+                f"DELETE FROM visual_sigs WHERE sha256 IN ({marks})", chunk)
+            removed += max(cur.rowcount or 0, 0)
+    except sqlite3.DatabaseError:
+        return removed
+    return removed
+
+
 # --------------------------------------------------------------------------- #
 # 缩略图尺寸（不依赖 Pillow，按魔数解析 JPEG / PNG / WEBP 头）
 # --------------------------------------------------------------------------- #

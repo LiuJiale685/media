@@ -52,6 +52,27 @@
       </div>
     </section>
 
+    <!-- 缩略图体检 -->
+    <section class="card">
+      <div class="row" style="align-items:flex-end">
+        <div style="flex:1;min-width:220px">
+          <b style="font-size:13px">缩略图体检</b>
+          <div class="muted" style="font-size:12px;margin-top:4px;line-height:1.7">
+            扫描视频 / 动图的缩略图，重抽全黑或近全黑的帧（不处理图片与贴图）。</div>
+        </div>
+        <div class="field" style="width:150px"><label for="darkSince">开始日期</label>
+          <input id="darkSince" type="date"></div>
+        <div class="field" style="width:150px"><label for="darkUntil">截止日期</label>
+          <input id="darkUntil" type="date"></div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="ghost" id="btnDarkScan">开始体检</button></div>
+      </div>
+      <div class="bar" style="margin-top:14px"><i id="darkBar"></i></div>
+      <div class="stats" style="margin-top:9px"><span id="darkMsg">空闲</span></div>
+      <div class="stats" id="darkResult" style="margin-top:6px"></div>
+      <p class="muted" style="font-size:12px;margin:8px 0 0;line-height:1.7" id="darkHint"></p>
+    </section>
+
     <!-- 归档触发 -->
     <section class="card">
       <div class="row" style="align-items:flex-end">

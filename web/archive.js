@@ -150,6 +150,7 @@ function loadStatus(){
     renderStaging(d.staging || []);
     renderLedgers(d.ledger_backups || []);
     renderRestoreJob(d.restore_job);   // 先更新还原状态，供包清单渲染「还原中」标志
+    renderDarkThumb(d.dark_thumbs);
     renderArchives(d.archives || []);
     renderCache(d);
   })();
@@ -325,6 +326,53 @@ async function savePassword(){
   loadStatus();
 }
 
+/* ===================== 缩略图体检 ===================== */
+function renderDarkThumb(job){
+  job = job || {};
+  const p = job.progress || {};
+  const running = job.status === "running";
+  $("darkBar").style.width = (running && p.total)
+    ? Math.round((p.done||0)*100/p.total)+"%" : "0%";
+  const label = {idle:"空闲", running:"体检中", done:"已完成", error:"出错"}[job.status] || job.status || "空闲";
+  let text = label;
+  if(running && p.total) text += ` · ${p.done||0}/${p.total}`;
+  if(job.message) text += ` · ${job.message}`;
+  if(job.error) text += ` · ${job.error}`;
+  $("darkMsg").textContent = text;
+  $("btnDarkScan").disabled = running;
+
+  const s = job.summary;
+  if(s && !running){
+    $("darkResult").innerHTML =
+      `<span>检查 <b>${s.checked||0}</b></span>`
+      + `<span>黑图 <b>${s.dark||0}</b></span>`
+      + `<span>修好 <b>${s.fixed||0}</b></span>`
+      + `<span>无本地源 <b>${s.no_source||0}</b></span>`;
+    $("darkHint").textContent = s.ffmpeg === false
+      ? "未检测到 ffmpeg，缩略图体检不可用。"
+      : (s.dark ? "建议重跑一次视觉判重以刷新分组（见媒体浏览页的视觉判重）。" : "");
+  }else{
+    $("darkResult").innerHTML = "";
+    if(!running) $("darkHint").textContent = "";
+  }
+}
+
+async function startDarkScan(){
+  $("btnDarkScan").disabled = true;
+  const d = await postJSON("/api/thumbs/dark/scan", {
+    library_id: arc.libId,
+    since: $("darkSince").value || null,
+    until: $("darkUntil").value || null,
+  });
+  if(!d.ok){
+    toast(d.error || "启动失败", 6000);
+    $("btnDarkScan").disabled = false;
+    return;
+  }
+  toast("缩略图体检已启动", 2500);
+  loadStatus();
+}
+
 /* ===================== 初始化 ===================== */
 $("btnArchive").onclick = startArchive;
 $("btnSetPwd").onclick = savePassword;
@@ -332,6 +380,7 @@ $("btnExportLedger").onclick = exportLedger;
 $("btnClearCache").onclick = clearCache;
 $("btnRebuild").onclick = rebuild;
 $("arcMode").onchange = applyArchiveMode;
+$("btnDarkScan").onclick = startDarkScan;
 
 fillLibrarySelect($("libSelect"), {
   onChange: v => { arc.libId = v; arc.selTags.clear(); loadStatus(); applyArchiveMode(); }
