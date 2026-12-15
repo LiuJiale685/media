@@ -150,9 +150,12 @@ def _build_clause(tag: str, kind: str, q: str, since: str | None = None,
             where.append(
                 "NOT EXISTS(SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256)")
         else:
+            # 点父标签即含其整棵子树：tag = T 或 tag LIKE T/%
             where.append(
-                "EXISTS(SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256 AND t.tag=?)")
-            args.append(tag)
+                "EXISTS(SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256 "
+                "AND (t.tag=? OR t.tag LIKE ? ESCAPE '\\'))")
+            args.extend([tag, tag.replace("\\", "\\\\").replace("%", "\\%")
+                         .replace("_", "\\_") + "/%"])
     if q:
         where.append("(f.name LIKE ? OR f.path LIKE ? OR f.caption LIKE ? OR f.tags LIKE ?)")
         args.extend([f"%{q}%"] * 4)

@@ -2139,6 +2139,36 @@ class ViewerDedupeTest(unittest.TestCase):
         self.assertEqual(sorted(d["items"][0]["tags"]), ["X", "Y"])
         self.assertEqual(by_y["total"], 1)  # 用另一条路径的标签也能筛到
 
+    def test_tag_filter_includes_descendants(self):
+        """筛选父标签应包含其整棵子树，但不误伤同前缀的其它标签（AB、A_2）。"""
+        import media_service as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = mlib.open_b_db(Path(td) / "media.sqlite")
+            for mid, tags in ((1, "A"), (2, "A/B"), (3, "A/B/C"), (4, "AB"), (5, "A_2")):
+                sha = f"{mid:064d}"
+                conn.execute(
+                    "INSERT INTO files(sha256,path,name,size,mime,kind,msg_id,grouped_id,"
+                    "caption,tags,date,mtime,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sha, f"media/{mid}.jpg", f"{mid}.jpg", 100, "image/jpeg",
+                     "photo", mid, None, "", tags, "2026-01-01T00:00:00+00:00", 0,
+                     "2026-01-01T00:00:00+00:00"))
+                for tg in mlib.expand_tags([tags]):
+                    conn.execute("INSERT OR IGNORE INTO file_tags(sha256,tag) VALUES(?,?)",
+                                 (sha, tg))
+            conn.commit()
+            conn.close()
+            lib = {"id": "tmp", "name": "临时", "path": td}
+            with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+                by_a = srv.list_files("tmp", 1, 10, "A", "", "")
+                by_ab = srv.list_files("tmp", 1, 10, "A/B", "", "")
+                by_literal = srv.list_files("tmp", 1, 10, "AB", "", "")
+                by_underscore = srv.list_files("tmp", 1, 10, "A_2", "", "")
+        self.assertEqual(sorted(x["msg_id"] for x in by_a["items"]), [1, 2, 3])
+        self.assertEqual(sorted(x["msg_id"] for x in by_ab["items"]), [2, 3])
+        self.assertEqual([x["msg_id"] for x in by_literal["items"]], [4])
+        self.assertEqual([x["msg_id"] for x in by_underscore["items"]], [5])
+
     def test_date_filter_picks_representative_inside_range(self):
         import media_service as srv
 
