@@ -2,9 +2,10 @@
 
 分工：
   - L1 Telegram 原生缩略图 —— 由下载端负责（异步、需要引擎），本模块不碰；
-  - L2 本地抽帧 —— 本模块，用 ffmpeg 从还在本地的原文件里取一帧；
+  - L2 本地抽帧 —— 本模块，静态图片用 Pillow、视频/动图用 ffmpeg，从还在本地的原文件里取一帧；
   - 门禁 ensure_thumbs —— 归档/还原前调用：先试 L1（由调用方注入回调），再试 L2，
-    仍失败则按策略处理（默认 warn：照常归档，只记账）。
+    仍失败则按策略处理（默认 warn：照常归档，只记账）；
+  - 全库补图 repair_missing_thumbs —— 归档页手动触发，把磁盘上缺图的图片/视频重抽一遍。
 
 为什么抽帧必须赶在归档前：冷归档会删掉本地原文件，删掉之后再想要图就只能从网盘
 下回整个加密包。归档前是最后一次廉价机会（每个视频 < 1 秒）。
@@ -41,6 +42,21 @@ THUMB_MAX_EDGE = 320          # 与 L1 的 320 目标一致
 EXTRACT_TIMEOUT = 60.0        # 单个视频抽帧上限；损坏文件不能卡住归档
 # 可以从原文件抽帧的类型；audio/voice/document/text 本就不是"看"的内容
 EXTRACT_KINDS = ("photo", "video", "animation", "sticker")
+# 补缺失缩略图（repair_missing_thumbs）只覆盖图片与视频两类
+REPAIR_KINDS = ("photo", "video")
+
+# 静态图片后缀：这些一律走 Pillow（进程内解码，比起 ffmpeg 快一个量级，
+# 且 draft() 能吃掉超过 ffmpeg MJPEG 尺寸上限的超大 JPEG）。
+# GIF/WebP 可能是动图（Pillow 只拿到首帧，常是占位帧），HEIC/AVIF 需要额外插件，
+# 三者都留在 ffmpeg 分支。
+STATIC_IMAGE_SUFFIXES = frozenset({
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".tif", ".tiff",
+})
+THUMB_JPEG_QUALITY = 80
+# Pillow 默认把超过 ~1.79 亿像素的图当成解压炸弹直接报错，而相册里 2.7 亿像素
+# 的扫描件/全景照是真实存在的（DSCF-094.jpg 就是）。库内文件是本地可信来源，
+# 放宽到 5 亿；draft() 会先降采样再解码，内存不会真的按全尺寸分配。
+PILLOW_MAX_PIXELS = 500_000_000
 
 # 黑图体检（方案 docs/plans/黑图缩略图修复方案.md §3.1）：阈值写死，不进 config
 DARK_MEAN_MAX = 12                              # 32x32 灰度均值上限
@@ -82,6 +98,15 @@ def find_ffmpeg(cfg: dict | None = None) -> Path | None:
 
 def ffmpeg_available(cfg: dict | None = None) -> bool:
     return find_ffmpeg(cfg) is not None
+
+
+def pillow_available() -> bool:
+    """静态图片走 Pillow；没装只是回落到 ffmpeg，不影响启动。"""
+    try:
+        import PIL  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -167,14 +192,56 @@ def _dark_seeks(duration: float | None) -> list[float]:
     return [s for s in dict.fromkeys(seeks)]
 
 
+def is_static_image(src: Path) -> bool:
+    return Path(src).suffix.lower() in STATIC_IMAGE_SUFFIXES
+
+
+def _pillow_extract(src: Path, dest: Path) -> tuple[bool, str]:
+    """Pillow 读静态图片 → JPEG，返回 (成功, 失败原因)。
+
+    draft() 让 JPEG 在解码阶段就按比例降采样：超过 ffmpeg MJPEG 尺寸上限的大图
+    （如 13913×19575）也能出图，且比全尺寸解码快得多。
+    方向统一用 exif_transpose 校正，避免同一张图两种缩略图朝向。
+    """
+    try:
+        from PIL import Image, ImageOps  # 可选依赖：没装就交回 ffmpeg
+    except Exception:
+        return False, "no_pillow"
+    tmp = dest.with_name(dest.name + ".tmp")
+    if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS < PILLOW_MAX_PIXELS:
+        Image.MAX_IMAGE_PIXELS = PILLOW_MAX_PIXELS  # 进程级设置，见常量注释
+    try:
+        with Image.open(src) as im:
+            try:
+                im.draft("RGB", (THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+            except Exception:
+                pass  # 非 JPEG 不支持 draft，按原尺寸走 thumbnail
+            im = ImageOps.exif_transpose(im)
+            im.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            im.save(tmp, "JPEG", quality=THUMB_JPEG_QUALITY)
+    except Exception:
+        _unlink_quietly(tmp)
+        return False, "decode_failed"
+    if not _looks_like_image(tmp):
+        _unlink_quietly(tmp)
+        return False, "decode_failed"
+    os.replace(tmp, dest)
+    return True, ""
+
+
 def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
                   cfg: dict | None = None, ffmpeg: Path | None = None,
                   timeout: float = EXTRACT_TIMEOUT,
                   reject_dark: bool = False) -> tuple[bool, str]:
     """从 src 抽一帧存成 dest（JPEG）。返回 (成功, 失败原因)。
 
-    失败原因取值：no_ffmpeg / file_missing / decode_failed / timeout / dark。
+    失败原因取值：no_ffmpeg / no_pillow / file_missing / decode_failed / timeout / dark。
     先写 .tmp 再原子替换，避免留下半张图。
+
+    分流：静态图片（STATIC_IMAGE_SUFFIXES）走 Pillow，视频/动图走 ffmpeg。
+    Pillow 只是可选依赖，缺了就整条回落到 ffmpeg，不至于图片全没图。
 
     reject_dark=True：候选取帧点扩为 10%/25%/50% 时长 + 首帧，逐点抽到同一个 tmp
     文件再判亮度，通过才落盘；全部候选点都暗 → 返回 (False, "dark")，磁盘不新增文件。
@@ -184,9 +251,18 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
     if not src.is_file():
         return False, "file_missing"
     exe = ffmpeg or find_ffmpeg(cfg)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    if is_static_image(src):
+        ok, reason = _pillow_extract(src, dest)
+        if ok or reason != "no_pillow":
+            return ok, reason
+        # 没装 Pillow：继续往下用 ffmpeg 兜底
+        if exe is None:
+            return False, "no_pillow"
+
     if exe is None:
         return False, "no_ffmpeg"
-    dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".tmp")
     if reject_dark:
         seeks = _dark_seeks(duration)
@@ -287,17 +363,22 @@ def thumb_states(conn, shas) -> dict[str, tuple[str | None, str | None]]:
     return out
 
 
-def missing_shas(conn, *, limit: int | None = None) -> list[dict]:
+def missing_shas(conn, *, limit: int | None = None,
+                 kinds: tuple[str, ...] = ("photo", "video")) -> list[dict]:
     """列出"还该补图"的内容：磁盘上没图，且账本不是 failed。
 
     返回 [{sha256, msg_id, kind, path, duration}]，按 sha 去重（同内容只补一次）。
     """
+    kinds = tuple(kinds or ())
+    if not kinds:
+        return []
     try:
+        marks = ",".join("?" * len(kinds))
         rows = conn.execute(
             "SELECT sha256, msg_id, kind, path, duration FROM files "
-            "WHERE kind IN ('photo','video','animation','sticker','audio',"
-            "'voice','document') AND (thumb_state IS NULL OR thumb_state != 'failed') "
-            "ORDER BY msg_id").fetchall()
+            f"WHERE kind IN ({marks}) "
+            "AND (thumb_state IS NULL OR thumb_state != 'failed') "
+            "ORDER BY msg_id", kinds).fetchall()
     except Exception:
         return []
     out: list[dict] = []
@@ -311,6 +392,74 @@ def missing_shas(conn, *, limit: int | None = None) -> list[dict]:
         if limit and len(out) >= limit:
             break
     return out
+
+
+# --------------------------------------------------------------------------- #
+# 全库补图（Web 接口 / CLI 共用）
+# --------------------------------------------------------------------------- #
+def repair_missing_thumbs(library_root, conn, cfg: dict | None = None, *,
+                          limit: int | None = None,
+                          kinds: tuple[str, ...] = REPAIR_KINDS,
+                          emit=None) -> dict:
+    """把磁盘上缺缩略图的内容按类型重抽一遍，返回统计。
+
+    抽帧分流完全复用 extract_frame：图片走 Pillow、视频走 ffmpeg，不另写一套。
+    只处理 kinds（默认图片 + 视频）；thumb_state='failed' 的历史记录由
+    missing_shas 排除，避免每次都对确认补不上的文件白跑。
+    """
+    emit = emit or (lambda name, payload: None)
+    root = Path(library_root)
+    ffmpeg = find_ffmpeg(cfg)
+    summary = {"checked": 0, "ok": 0, "failed": 0, "file_missing": 0,
+               "by_kind": {}, "samples": [], "ffmpeg": bool(ffmpeg),
+               "pillow": pillow_available()}
+
+    todo = missing_shas(conn, limit=limit, kinds=kinds)
+    total = len(todo)
+    emit("progress", {"done": 0, "total": total, "ok": 0, "failed": 0})
+    if not total:
+        emit("done", summary)
+        return summary
+
+    for done, row in enumerate(todo, 1):
+        sha, kind = row["sha256"], row["kind"] or ""
+        dest = thumb_file(root / THUMBS_DIR_NAME, sha)
+        if dest.is_file():  # 排队期间已被别处补齐（导入/归档门禁）
+            continue
+        rel = row["path"]
+        src = (root / rel) if rel else None
+        summary["checked"] += 1
+        if src is None or not src.is_file():
+            summary["file_missing"] += 1
+            record_thumb(conn, [sha], THUMB_MISSING, None, "l2=file_missing")
+        else:
+            ok, reason = extract_frame(src, dest, duration=row["duration"],
+                                       cfg=cfg, ffmpeg=ffmpeg)
+            if ok:
+                record_thumb(conn, [sha], THUMB_OK, SRC_LOCAL, None)
+                invalidate_visual_sig(conn, [sha])  # 换过图，旧指纹作废
+                summary["ok"] += 1
+                summary["by_kind"][kind] = summary["by_kind"].get(kind, 0) + 1
+            else:
+                record_thumb(conn, [sha], THUMB_MISSING, None, f"l2={reason}")
+                summary["failed"] += 1
+                if len(summary["samples"]) < 20:
+                    summary["samples"].append({"sha256": sha, "kind": kind,
+                                               "path": rel, "reason": reason})
+        if done % 20 == 0 or done == total:
+            try:
+                conn.commit()
+            except Exception:
+                pass
+            emit("progress", {"done": done, "total": total,
+                              "ok": summary["ok"], "failed": summary["failed"]})
+
+    try:
+        conn.commit()
+    except Exception:
+        pass
+    emit("done", json.loads(json.dumps(summary, default=str)))
+    return summary
 
 
 # --------------------------------------------------------------------------- #

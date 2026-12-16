@@ -7,6 +7,11 @@
 # 或设置环境变量 FFMPEG_EXE。
 imageio-ffmpeg>=0.4.9
 
+# 静态图片缩略图（jpg/png/bmp/tiff）走 Pillow，在进程内解码，比逐张起 ffmpeg 快一个
+# 量级，且 draft() 能处理超过 ffmpeg MJPEG 尺寸上限的超大图（如 13913×19575）。
+# 不装也能跑：图片会回落到 ffmpeg 抽帧，只是慢、且超大图仍会失败。
+Pillow>=10.0
+
 # 视觉判重「清理」的可选依赖（方案见 docs/plans/视觉判重方案.md §4.6）。
 # 缺失时清理接口直接报错并提示安装，绝不回退成永久删除；隐藏/分组不受影响。
 Send2Trash>=1.8.2

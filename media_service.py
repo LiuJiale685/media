@@ -1433,6 +1433,8 @@ def _job_busy() -> str | None:
         return "视觉判重扫描正在进行中，请等它结束"
     if DARK_THUMB_JOB.running:
         return "缩略图体检正在进行中，请等它结束"
+    if THUMB_REPAIR_JOB.running:
+        return "补缩略图任务正在进行中，请等它结束"
     if EXPORT_JOB.running:
         return "导出任务正在进行中，请等它结束"
     if DELETE_JOB.running:
@@ -1515,6 +1517,40 @@ class DarkThumbJob(ArchiveJob):
 
 
 DARK_THUMB_JOB = DarkThumbJob()
+
+
+class ThumbRepairJob(ArchiveJob):
+    """补缺失缩略图后台任务：图片走 Pillow、视频走 ffmpeg（复用 thumbs.extract_frame）。"""
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "progress":
+                total = payload.get("total", 0) or 0
+                done = payload.get("done", 0)
+                self.progress = dict(payload)
+                self.message = f"补缩略图 {done}/{total}"
+            elif name == "done":
+                self.progress = {}
+                self.summary = payload
+                if not payload.get("ffmpeg") and not payload.get("pillow"):
+                    self.message = "未检测到 ffmpeg 与 Pillow，无法补缩略图"
+                else:
+                    self.message = (f"补图完成：待补 {payload.get('checked', 0)} 个，"
+                                    f"成功 {payload.get('ok', 0)} 个，"
+                                    f"失败 {payload.get('failed', 0)} 个")
+
+    def begin(self, message: str = "补缩略图进行中...") -> None:
+        with self.lock:
+            self.status = "running"
+            self.message = message
+            self.error = None
+            self.progress = {}
+            self.summary = None
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.finished_at = None
+
+
+THUMB_REPAIR_JOB = ThumbRepairJob()
 
 
 # --------------------------------------------------------------------------- #
@@ -1729,6 +1765,30 @@ def run_dark_thumb_scan(lib: dict, since: str | None = None,
             DARK_THUMB_JOB.finish()
         except Exception as exc:
             DARK_THUMB_JOB.finish(str(exc))
+        finally:
+            conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def run_thumb_repair(lib: dict) -> None:
+    """启动后台补缺失缩略图（单库，图片走 Pillow / 视频走 ffmpeg）。"""
+    import thumbs
+
+    lib_root = Path(ml.library_out_dir(lib))
+    THUMB_REPAIR_JOB.begin()
+
+    def worker():
+        cfg = ml.service_config()
+        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        try:
+            summary = thumbs.repair_missing_thumbs(
+                lib_root, conn, cfg, emit=THUMB_REPAIR_JOB.update)
+            with THUMB_REPAIR_JOB.lock:
+                THUMB_REPAIR_JOB.summary = summary
+            THUMB_REPAIR_JOB.finish()
+        except Exception as exc:
+            THUMB_REPAIR_JOB.finish(str(exc))
         finally:
             conn.close()
 
@@ -2187,6 +2247,7 @@ class Handler(BaseHTTPRequestHandler):
                 "import": IMPORT_JOB.snapshot(),
                 "visual": VISUAL_JOB.snapshot(),
                 "dark_thumbs": DARK_THUMB_JOB.snapshot(),
+                "thumb_repair": THUMB_REPAIR_JOB.snapshot(),
                 "export": EXPORT_JOB.snapshot(),
                 "delete": DELETE_JOB.snapshot(),
                 "libraries_online": [
@@ -2228,6 +2289,7 @@ class Handler(BaseHTTPRequestHandler):
                 "job": ARCHIVE_JOB.snapshot(),
                 "restore_job": RESTORE_JOB.snapshot(),
                 "dark_thumbs": DARK_THUMB_JOB.snapshot(),
+                "thumb_repair": THUMB_REPAIR_JOB.snapshot(),
                 "staging": staging,
                 "archives": archives,
                 "restore_cache": cache,
@@ -2274,6 +2336,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/thumbs/dark/status":
             self.send_json({"ok": True, "dark_thumbs": DARK_THUMB_JOB.snapshot()})
+            return
+        if path == "/api/thumbs/repair/status":
+            self.send_json({"ok": True, "thumb_repair": THUMB_REPAIR_JOB.snapshot()})
             return
         if path == "/api/visual/groups":
             include_done = query.get("include_done", ["0"])[0] in ("1", "true", "yes")
@@ -2601,6 +2666,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("该媒体库目录不可用（离线？）")
                 return
             run_dark_thumb_scan(lib, body.get("since"), body.get("until"))
+            self.send_json({"ok": True, "started": True})
+            return
+        if path == "/api/thumbs/repair/scan":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            if not ml.library_out_dir(lib).exists():
+                self.send_error_json("该媒体库目录不可用（离线？）")
+                return
+            run_thumb_repair(lib)
             self.send_json({"ok": True, "started": True})
             return
         if path == "/api/visual/apply":

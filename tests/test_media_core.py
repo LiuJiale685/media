@@ -26,6 +26,22 @@ import migrate_library as ml
 import archive as cold_archive
 import thumbs
 
+try:  # 静态图片分支走 Pillow，未装时相关用例跳过
+    from PIL import Image as _PILImage
+    _HAS_PIL = True
+except Exception:
+    _PILImage = None
+    _HAS_PIL = False
+
+
+def _write_test_jpeg(path: Path, width: int, height: int) -> None:
+    _PILImage.new("RGB", (width, height), (120, 80, 40)).save(path, "JPEG")
+
+
+def _jpeg_size(path: Path) -> tuple[int, int]:
+    with _PILImage.open(path) as im:
+        return im.width, im.height
+
 
 class _NoFfmpegMixin:
     """归档/还原/导入用例不校验抽帧结果，统一把 ffmpeg 探测置空。
@@ -139,6 +155,46 @@ class ThumbFallbackTest(unittest.TestCase):
             ok, reason = thumbs.extract_frame(src, dest, duration=5)
         self.assertFalse(ok)
         self.assertEqual(reason, "timeout")
+
+    @unittest.skipUnless(_HAS_PIL, "静态图片走 Pillow，需要装 Pillow 才测得了")
+    def test_extract_frame_static_image_uses_pillow_not_ffmpeg(self):
+        src = self.lib / "big.jpg"
+        _write_test_jpeg(src, 1200, 800)
+        dest = mlib.thumb_path(self.lib, "f" * 64)
+        calls = []
+
+        def boom(cmd, **kw):
+            calls.append(cmd)
+            raise AssertionError("静态图片不该再启动 ffmpeg")
+
+        with mock.patch.object(thumbs, "_run_process", boom):
+            ok, reason = thumbs.extract_frame(src, dest)
+        self.assertTrue(ok, reason)
+        self.assertEqual(calls, [])
+        self.assertTrue(dest.read_bytes().startswith(b"\xff\xd8\xff"))
+        self.assertFalse(dest.with_name(dest.name + ".tmp").exists())
+        w, h = _jpeg_size(dest)
+        self.assertLessEqual(max(w, h), thumbs.THUMB_MAX_EDGE, "缩略图要缩到 320 以内")
+
+    @unittest.skipUnless(_HAS_PIL, "静态图片走 Pillow，需要装 Pillow 才测得了")
+    def test_extract_frame_static_image_decode_failed(self):
+        src = self.lib / "broken.jpg"
+        src.write_bytes(b"ffff" * 64)   # 与损坏的 1 (12).jpg 同型
+        dest = mlib.thumb_path(self.lib, "1" * 64)
+        ok, reason = thumbs.extract_frame(src, dest)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "decode_failed")
+        self.assertFalse(dest.exists())
+
+    def test_extract_frame_video_never_uses_pillow(self):
+        src = self.lib / "a.mp4"
+        src.write_bytes(b"fake-video")
+        dest = mlib.thumb_path(self.lib, "2" * 64)
+        with mock.patch.object(thumbs, "_pillow_extract",
+                               lambda *a, **k: (True, "should_not_run")):
+            with mock.patch.object(thumbs, "_run_process", self._fake_run_ok):
+                ok, reason = thumbs.extract_frame(src, dest, duration=10)
+        self.assertTrue(ok, reason)
 
     def test_gate_skips_when_thumb_exists(self):
         sha = self._add(1, "video", b"v1", thumb=True)
@@ -515,6 +571,49 @@ class DarkThumbTest(unittest.TestCase):
             "SELECT thumb_state, thumb_error FROM files WHERE sha256=?", (sha,)).fetchone()
         self.assertEqual(state, "failed")
         self.assertEqual(err, "dark:no_source")
+
+    def test_repair_missing_thumbs_fills_photo_and_video(self):
+        pic = self._add(1, "photo", b"p1", with_thumb=False)
+        vid = self._add(2, "video", b"v1", with_thumb=False)
+        text = self._add(3, "text", b"t1", with_thumb=False)  # 非图片/视频：不在补图范围
+        calls = []
+
+        def fake_extract(src, dest, **kw):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"\xff\xd8\xff\xe0good")
+            calls.append(Path(src).name)
+            return True, ""
+
+        with mock.patch.object(thumbs, "extract_frame", fake_extract):
+            summary = thumbs.repair_missing_thumbs(self.lib, self.conn, {})
+        self.assertEqual(summary["checked"], 2, "只处理 photo/video")
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["by_kind"], {"photo": 1, "video": 1})
+        self.assertEqual(len(calls), 2)
+        for sha in (pic, vid):
+            state, src = self.conn.execute(
+                "SELECT thumb_state, thumb_source FROM files WHERE sha256=?",
+                (sha,)).fetchone()
+            self.assertEqual((state, src), ("ok", "local"))
+            self.assertTrue(mlib.thumb_path(self.lib, sha).is_file())
+        self.assertFalse(mlib.thumb_path(self.lib, text).is_file())
+
+    def test_repair_missing_thumbs_skips_failed_and_counts_file_missing(self):
+        failed = self._add(1, "photo", b"p-fail", with_thumb=False)
+        gone = self._add(2, "video", b"v-gone", with_thumb=False)
+        self.conn.execute("UPDATE files SET thumb_state='failed' WHERE sha256=?", (failed,))
+        rel = self.conn.execute("SELECT path FROM files WHERE sha256=?",
+                                (gone,)).fetchone()[0]
+        (self.lib / rel).unlink()
+        with mock.patch.object(thumbs, "extract_frame",
+                               lambda *a, **k: (True, "")):  # 不应被调用
+            summary = thumbs.repair_missing_thumbs(self.lib, self.conn, {})
+        self.assertEqual(summary["checked"], 1, "failed 的历史记录不再重试")
+        self.assertEqual(summary["file_missing"], 1)
+        self.assertEqual(summary["ok"], 0)
+        state = self.conn.execute(
+            "SELECT thumb_state FROM files WHERE sha256=?", (gone,)).fetchone()[0]
+        self.assertEqual(state, "missing")
 
     def test_invalidate_sig_deletes_rows(self):
         import visual_dedup

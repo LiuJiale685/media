@@ -73,6 +73,23 @@
       <p class="muted" style="font-size:12px;margin:8px 0 0;line-height:1.7" id="darkHint"></p>
     </section>
 
+    <!-- 补缺失缩略图 -->
+    <section class="card">
+      <div class="row" style="align-items:flex-end">
+        <div style="flex:1;min-width:220px">
+          <b style="font-size:13px">补缺失缩略图</b>
+          <div class="muted" style="font-size:12px;margin-top:4px;line-height:1.7">
+            为库里没有缩略图的图片与视频重新生成（图片用 Pillow，视频用 ffmpeg）。原文件必须还在本地。</div>
+        </div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="ghost" id="btnRepairThumb">开始补图</button></div>
+      </div>
+      <div class="bar" style="margin-top:14px"><i id="repairBar"></i></div>
+      <div class="stats" style="margin-top:9px"><span id="repairMsg">空闲</span></div>
+      <div class="stats" id="repairResult" style="margin-top:6px"></div>
+      <p class="muted" style="font-size:12px;margin:8px 0 0;line-height:1.7" id="repairHint"></p>
+    </section>
+
     <!-- 归档触发 -->
     <section class="card">
       <div class="row" style="align-items:flex-end">

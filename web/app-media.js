@@ -84,6 +84,11 @@ function renderSidebarLive(st){
     label = p.total ? `体检缩略图 ${p.done||0}/${p.total}` : "体检缩略图";
     busy = true;
   }
+  else if((st.thumb_repair || {}).status === "running"){
+    const p = st.thumb_repair.progress || {};
+    label = p.total ? `补缩略图 ${p.done||0}/${p.total}` : "补缩略图";
+    busy = true;
+  }
   else if((st.export || {}).status === "running"){
     const p = st.export.progress || {};
     label = p.total ? `导出中 ${p.done||0}/${p.total}` : "导出中";

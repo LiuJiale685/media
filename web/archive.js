@@ -151,6 +151,7 @@ function loadStatus(){
     renderLedgers(d.ledger_backups || []);
     renderRestoreJob(d.restore_job);   // 先更新还原状态，供包清单渲染「还原中」标志
     renderDarkThumb(d.dark_thumbs);
+    renderThumbRepair(d.thumb_repair);
     renderArchives(d.archives || []);
     renderCache(d);
   })();
@@ -373,6 +374,49 @@ async function startDarkScan(){
   loadStatus();
 }
 
+/* ===================== 补缺失缩略图 ===================== */
+function renderThumbRepair(job){
+  job = job || {};
+  const p = job.progress || {};
+  const running = job.status === "running";
+  $("repairBar").style.width = (running && p.total)
+    ? Math.round((p.done||0)*100/p.total)+"%" : "0%";
+  const label = {idle:"空闲", running:"补图中", done:"已完成", error:"出错"}[job.status] || job.status || "空闲";
+  let text = label;
+  if(running && p.total) text += ` · ${p.done||0}/${p.total}`;
+  if(job.message) text += ` · ${job.message}`;
+  if(job.error) text += ` · ${job.error}`;
+  $("repairMsg").textContent = text;
+  $("btnRepairThumb").disabled = running;
+
+  const s = job.summary;
+  if(s && !running){
+    $("repairResult").innerHTML =
+      `<span>待补 <b>${s.checked||0}</b></span>`
+      + `<span>成功 <b>${s.ok||0}</b></span>`
+      + `<span>失败 <b>${s.failed||0}</b></span>`
+      + `<span>原文件缺失 <b>${s.file_missing||0}</b></span>`;
+    $("repairHint").textContent = (!s.ffmpeg && !s.pillow)
+      ? "未检测到 ffmpeg 与 Pillow，补图不可用。"
+      : (s.failed ? "失败的条目已记 missing，可再次点击重试；确认损坏的文件需从来源重新获取。" : "");
+  }else{
+    $("repairResult").innerHTML = "";
+    if(!running) $("repairHint").textContent = "";
+  }
+}
+
+async function startThumbRepair(){
+  $("btnRepairThumb").disabled = true;
+  const d = await postJSON("/api/thumbs/repair/scan", {library_id: arc.libId});
+  if(!d.ok){
+    toast(d.error || "启动失败", 6000);
+    $("btnRepairThumb").disabled = false;
+    return;
+  }
+  toast("补缩略图任务已启动", 2500);
+  loadStatus();
+}
+
 /* ===================== 初始化 ===================== */
 $("btnArchive").onclick = startArchive;
 $("btnSetPwd").onclick = savePassword;
@@ -381,6 +425,7 @@ $("btnClearCache").onclick = clearCache;
 $("btnRebuild").onclick = rebuild;
 $("arcMode").onchange = applyArchiveMode;
 $("btnDarkScan").onclick = startDarkScan;
+$("btnRepairThumb").onclick = startThumbRepair;
 
 fillLibrarySelect($("libSelect"), {
   onChange: v => { arc.libId = v; arc.selTags.clear(); loadStatus(); applyArchiveMode(); }
