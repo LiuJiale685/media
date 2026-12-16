@@ -441,6 +441,19 @@ function openDetail(item){
   if(mRestore) mRestore.onclick=()=>restoreFiles([item]);
   $("modal").showModal();
   renderGroupPanel(item);
+  const mp=$("mPhoto");
+  if(mp){
+    const openable = ["photo","video","animation","sticker"].includes(item.kind);
+    mp.style.display = openable ? "" : "none";
+    mp.onclick = ()=>{
+      const p=new URLSearchParams({library:item.library_id||"",msg_id:item.msg_id,
+        kind:viewer.state.kind||""});
+      if(item.grouped_id) p.set("grouped_id",item.grouped_id);
+      if(viewer.state.tag) p.set("tag",viewer.state.tag);
+      if(viewer.state.q) p.set("q",viewer.state.q);
+      window.open("/photo.html?"+p, "_blank");
+    };
+  }
 }
 
 /* ---------------- 冷归档还原（方案 7.2） ---------------- */

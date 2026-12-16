@@ -11,6 +11,7 @@
 
 页面（各自闭环，侧边栏互链）：
     /viewer.html    媒体浏览（默认首页）
+    /photo.html     沉浸看图（上下翻、缩放、组内缩略图）
     /archive.html   冷归档与还原
 """
 
@@ -3450,13 +3451,14 @@ def main() -> None:
         for ip in lan_addresses():
             print(f"  局域网访问: http://{ip}:{args.port}/viewer.html")
     print("  /viewer.html    媒体浏览（默认首页）")
+    print("  /photo.html     沉浸看图（上下翻、缩放、组内缩略图）")
     print("  /archive.html   冷归档与还原")
     libs, active_id = ml.load_libraries()
     print("媒体库（可在网页中新增/切换）：")
     for lib in libs:
         mark = " *活跃" if lib["id"] == active_id else ""
         print(f"  - {lib['name']}: {lib['path']}{mark}")
-    print("媒体浏览与冷归档两页通过左侧栏互相切换。按 Ctrl+C 停止")
+    print("媒体浏览、沉浸看图、冷归档三页通过左侧栏互相切换。按 Ctrl+C 停止")
 
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
