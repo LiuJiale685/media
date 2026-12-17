@@ -304,8 +304,19 @@ function applyZoom(){
   }
 }
 
+/* 放大上限：按原图像素 1:1 换算（原图宽 / 当前显示宽），再兜底 6 倍、封顶 20 倍 */
+const ZOOM_MIN_MAX = 6, ZOOM_MAX_CAP = 20;
+
+function maxZoom(){
+  const img = currentImg();
+  if(!img || img.tagName !== "IMG") return ZOOM_MIN_MAX;   // 视频 / 非图片：沿用固定上限
+  const nw = img.naturalWidth, dw = img.clientWidth;
+  if(!nw || !dw) return ZOOM_MIN_MAX;                      // 原图还没加载完，先给兜底值
+  return Math.min(ZOOM_MAX_CAP, Math.max(ZOOM_MIN_MAX, nw / dw));
+}
+
 function setZoom(z){
-  S.zoom = Math.min(6, Math.max(1, z));
+  S.zoom = Math.min(maxZoom(), Math.max(1, z));
   if(S.zoom === 1){ S.tx = S.ty = 0; }
   applyZoom();
 }
@@ -314,7 +325,8 @@ function resetZoom(){ S.zoom = 1; S.tx = S.ty = 0; applyZoom(); }
 
 function zoomAt(delta, cx, cy){
   const before = S.zoom;
-  const next = Math.min(6, Math.max(1, before * (delta > 0 ? 1.18 : 1 / 1.18)));
+  const cap = maxZoom();
+  const next = Math.min(cap, Math.max(1, before * (delta > 0 ? 1.18 : 1 / 1.18)));
   if(next === before) return;
   // 以指针位置为中心缩放
   const rect = stage.getBoundingClientRect();

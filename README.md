@@ -59,23 +59,23 @@ python media_service.py --del-user bob      :: 删除账号
 
 ## 目录
 
-| 路径 | 说明 |
-| --- | --- |
-| `media_service.py` | HTTP 服务与全部 B 侧业务入口（含登录门禁） |
-| `auth.py` | 用户系统：PBKDF2 口令、TOTP 双因素、签名会话 Cookie、失败限速 |
-| `media_store.py` | B 业务库读写（索引、标签、集合、统计） |
-| `contracts_media.py` | 拆仓冻结规则（与下载端 `contracts_dl.py` 逐字一致） |
-| `archive.py` | 冷归档/还原（打包、上传、缩略图门禁） |
-| `thumbs.py` | 缩略图兜底：L2 抽帧、记账、`ensure_thumbs` 门禁 |
-| `import_media.py` / `sync_to_media.py` / `visual_dedup.py` / `migrate_library.py` | 导入、外部同步、视觉判重、旧库迁移 |
-| `export_media.py` | 导出/删除内核：标签树映射、导出计划与执行、删除计划（只依赖 `media_store`） |
-| `web/` | 浏览/归档/登录前端（`app.css`、`app-common.js` 为共用资产，**以本仓为准**） |
-| `tests/` | 单测、契约黄金样本、冷归档端到端脚本 |
+| 路径                                                                                | 说明                                                    |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `media_service.py`                                                                | HTTP 服务与全部 B 侧业务入口（含登录门禁）                             |
+| `auth.py`                                                                         | 用户系统：PBKDF2 口令、TOTP 双因素、签名会话 Cookie、失败限速              |
+| `media_store.py`                                                                  | B 业务库读写（索引、标签、集合、统计）                                  |
+| `contracts_media.py`                                                              | 拆仓冻结规则（与下载端 `contracts_dl.py` 逐字一致）                   |
+| `archive.py`                                                                      | 冷归档/还原（打包、上传、缩略图门禁）                                   |
+| `thumbs.py`                                                                       | 缩略图兜底：L2 抽帧、记账、`ensure_thumbs` 门禁                     |
+| `import_media.py` / `sync_to_media.py` / `visual_dedup.py` / `migrate_library.py` | 导入、外部同步、视觉判重、旧库迁移                                     |
+| `export_media.py`                                                                 | 导出/删除内核：标签树映射、导出计划与执行、删除计划（只依赖 `media_store`）         |
+| `web/`                                                                            | 浏览/归档/登录前端（`app.css`、`app-common.js` 为共用资产，**以本仓为准**） |
+| `tests/`                                                                          | 单测、契约黄金样本、冷归档端到端脚本                                    |
 
 ## 数据契约（与下载端共享）
 
 - **A 库** `library/index.sqlite`：下载流水，仅身份/元数据列，由下载端写入；媒体端只读。
-- **B 库** `library/media.sqlite`：业务全量（tags/state/archive_id/thumb_state…），媒体端独占写入。
+- **B 库** `library/media.sqlite`：业务全量（tags/state/archive\_id/thumb\_state…），媒体端独占写入。
 - 共享媒体目录与 `.thumbs/`：两端都读写；缩略图文件名规则由契约统一。
 - `contracts_media.py` 必须与 `../downloader/contracts_dl.py` **逐字一致**；规则漂移由
   `tests/fixtures/contract_golden.json` 黄金样本兜底，改动需双端同步。
