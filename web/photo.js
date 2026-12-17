@@ -381,10 +381,19 @@ stage.addEventListener("wheel", e=>{
 
 let drag = null;                                   // 当前拖动
 const tap = {time: 0, x: 0, y: 0, uiTimer: null};  // 连击判定 + 单击延迟隐藏菜单
+const VIDEO_CTRL_H = 60;                           // 视频原生控制条贴在底部，这段留给它
+
+/* 点在视频底部的原生控制条上（进度/音量/全屏），不要当成「点画面切菜单」 */
+function onVideoControls(e){
+  const v = e.target.closest("video");
+  if(!v) return false;
+  const r = v.getBoundingClientRect();
+  return e.clientY > r.bottom - VIDEO_CTRL_H;
+}
 
 stage.addEventListener("pointerdown", e=>{
   if(e.button > 0) return;
-  if(e.target.closest("video,audio,button,a")) return;
+  if(e.target.closest("audio,button,a")) return;
   drag = {id: e.pointerId, x: e.clientX, y: e.clientY,
           tx: S.tx, ty: S.ty, zoomed: S.zoom > 1, moved: false};
   if(drag.zoomed){
@@ -415,7 +424,8 @@ stage.addEventListener("pointerup", e=>{
   const moved = drag.moved;
   endDrag();
   if(moved) return;
-  if(e.target.closest("video,audio,button,a")) return;
+  if(e.target.closest("audio,button,a")) return;
+  if(onVideoControls(e)) return;                 // 视频控制条区域交给播放器
   const pic = !!currentImg();
   const now = performance.now();
   if(pic && now - tap.time < DOUBLE_TAP_MS &&
@@ -433,7 +443,7 @@ stage.addEventListener("pointerup", e=>{
   tap.uiTimer = setTimeout(()=>{
     if(S.zoom > 1) return;
     document.body.classList.toggle("hide-ui");
-  }, DOUBLE_TAP_MS);
+  }, pic ? DOUBLE_TAP_MS : 0);                   // 视频没有双击缩放，立即响应
 });
 
 stage.addEventListener("pointercancel", ()=>endDrag());
