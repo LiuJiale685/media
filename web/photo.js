@@ -1,5 +1,5 @@
 /* 收藏媒体库 —— 沉浸看图页（photo.html）。
- * 依赖 app-common.js（$ / KIND_LABEL / fmtSize / fmtDate / fmtDuration / escapeHtml / toast）。
+ * 依赖 app-common.js（$ / KIND_LABEL / escapeHtml / toast）。
  * 依赖 app-media.js（fillLibrarySelect / startPolling / renderSidebarLive 不在此页使用）。
  *
  * 设计要点：
@@ -15,10 +15,10 @@ const S = {
   library: "", kind: "", tag: "", order: "seq", q: "",
   items: [], page: 0, pages: 0, total: 0, hasMore: false, loading: false,
   groups: [], idx: -1, zoom: 1, tx: 0, ty: 0,
-  collections: [], stripFor: "", sideOpen: true, slideEls: [], playingEl: -1, gen: 0,
+  collections: [], stripFor: "", slideEls: [], playingEl: -1, gen: 0,
 };
 
-const stage = $("stage"), strip = $("strip"), side = $("side");
+const stage = $("stage"), strip = $("strip");
 
 function say(msg, ms){
   const el = $("toast");
@@ -250,7 +250,6 @@ function renderCurrent(){
   const g = S.groups[gi];
   if(g && g.ids.length > 1) renderStrip(g);
   else { strip.style.display = "none"; S.stripFor = ""; }
-  renderSide(it);
   renderFav(it);
   resetZoom();
   S.slideEls[S.idx] && mountObserver(S.slideEls[S.idx]);
@@ -373,7 +372,7 @@ stage.addEventListener("pointerup", ()=>{
   S.slideEls[S.idx] && S.slideEls[S.idx].classList.remove("dragging");
 });
 
-/* ---------------- 信息面板 ---------------- */
+/* ---------------- 收藏夹归属 ---------------- */
 
 function collsOf(it){
   // 聚合视图下 S.collections 含多个库的同名 id，按库过滤，避免误操作别的库的收藏夹
@@ -384,46 +383,7 @@ function collsOf(it){
   return ids.filter(id=>map.has(id)).map(id=>({id, name: map.get(id)}));
 }
 
-function renderSide(it){
-  if(!it) return;
-  const tags = (it.tags || []);
-  const colls = collsOf(it);
-  const dims = it.width && it.height ? `${it.width} × ${it.height}` : "—";
-  side.innerHTML = `
-    <h3>${escapeHtml(it.name || "(无文件名)")}</h3>
-    <dl>
-      <dt>类型</dt><dd>${KIND_LABEL[it.kind] || it.kind}</dd>
-      <dt>媒体库</dt><dd>${escapeHtml(it.library_name || "—")}</dd>
-      <dt>大小</dt><dd>${fmtSize(it.size)}</dd>
-      <dt>分辨率</dt><dd class="mono">${dims}</dd>
-      ${it.duration ? `<dt>时长</dt><dd>${fmtDuration(it.duration)}</dd>` : ""}
-      <dt>时间</dt><dd>${fmtDate(it.date)}</dd>
-      <dt>收藏夹</dt><dd>${colls.length ? colls.map(c=>escapeHtml(c.name)).join("、") : '<span style="color:#6f7c8d">未收藏</span>'}</dd>
-      <dt>消息</dt><dd class="mono">${it.msg_id}</dd>
-      ${it.grouped_id ? `<dt>相册组</dt><dd class="mono">${escapeHtml(String(it.grouped_id))}</dd>` : ""}
-    </dl>
-    ${it.caption ? `<div class="sec"><div class="sec-t">描述</div>
-      <div style="color:#aab6c6">${escapeHtml(it.caption)}</div></div>` : ""}
-    <div class="sec">
-      <div class="sec-t">标签（当前文件）</div>
-      <div class="tagline" data-tags>${tags.length
-        ? tags.map(t=>`<span class="tag">${escapeHtml(t)}<span class="x" data-rm="${escapeHtml(t)}">×</span></span>`).join("")
-        : '<span style="color:#6f7c8d">暂无标签</span>'}</div>
-      <div class="tagedit">
-        <input id="tagInput" placeholder="加标签，逗号/空格分隔">
-        <button type="button" id="tagAdd">添加</button>
-      </div>
-      <div class="rowbtn">
-        <button type="button" data-taggroup="1">给本组打同样标签</button>
-      </div>
-    </div>
-    <div class="sec">
-      <div class="sec-t">路径</div>
-      <div class="mono" style="font-size:11.5px;color:#8b97a8;word-break:break-all">${escapeHtml(it.path)}</div>
-    </div>`;
-}
-
-/* ---------------- 收藏 / 打标 ---------------- */
+/* ---------------- 收藏 ---------------- */
 
 async function loadCollections(){
   const r = await fetch("/api/collections?library=" + encodeURIComponent(S.library));
@@ -480,45 +440,6 @@ async function toggleFav(){
     say(`已收藏到「${FAV_COLLECTION}」`);
   }
   renderFav(it);
-  renderSide(it);
-}
-
-function parseTags(text){
-  return [...new Set(String(text || "").split(/[,，;；\s]+/)
-    .map(x=>x.replace(/^[#＃]+/, "").trim()).filter(x=>x && !x.split("/").some(s=>!s.trim())))];
-}
-
-async function postTags(items, add, remove){
-  const targets = items.map(it=>({library_id: it.library_id, sha256: it.sha256}));
-  const r = await fetch("/api/tags", {method: "POST", body: JSON.stringify({targets, add, remove})});
-  return r.json();
-}
-
-async function addTagsToCurrent(tags, wholeGroup){
-  const it = S.items[S.idx];
-  if(!it || !tags.length) return;
-  let targets = [it];
-  if(wholeGroup){
-    const gi = groupOf(S.idx);
-    const g = S.groups[gi];
-    targets = g ? g.ids.map(i=>S.items[i]) : [it];
-  }
-  const d = await postTags(targets, tags, []);
-  if(!d.ok){ say(d.error || "打标失败"); return; }
-  targets.forEach(m=>{ m.tags = [...new Set([...((m.tags || [])), ...tags])]; });
-  say(`已为 ${targets.length} 个文件添加标签`);
-  renderSide(it);
-  if(S.stripFor) S.stripFor = "";  renderCurrent();
-}
-
-async function removeTag(tag){
-  const it = S.items[S.idx];
-  if(!it) return;
-  const d = await postTags([it], [], [tag]);
-  if(!d.ok){ say(d.error || "删除失败"); return; }
-  it.tags = (it.tags || []).filter(t=>t !== tag);
-  say("已删除标签");
-  renderSide(it);
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -539,7 +460,6 @@ $("orderSeg").addEventListener("click", e=>{
 
 $("tagSelect").addEventListener("change", e=>{ S.tag = e.target.value; reload(); });
 $("btnReload").onclick = ()=>reload();
-$("btnSide").onclick = ()=>toggleSide();
 $("btnPrev").onclick = ()=>step(-1);
 $("btnNext").onclick = ()=>step(1);
 $("btnPrevG").onclick = ()=>stepGroup(-1);
@@ -563,34 +483,6 @@ stage.addEventListener("click", async e=>{
   document.body.classList.toggle("hide-ui");
 });
 
-side.addEventListener("click", e=>{
-  const rm = e.target.closest("[data-rm]");
-  if(rm){ removeTag(rm.dataset.rm); return; }
-  if(e.target.closest("#tagAdd")){
-    const tags = parseTags($("tagInput") && $("tagInput").value);
-    if(!tags.length){ say("请输入标签"); return; }
-    addTagsToCurrent(tags, false);
-    return;
-  }
-  if(e.target.closest("[data-taggroup]")){
-    const tags = parseTags($("tagInput") && $("tagInput").value);
-    if(!tags.length){ say("请先在输入框填写标签"); return; }
-    addTagsToCurrent(tags, true);
-  }
-});
-
-side.addEventListener("keydown", e=>{
-  if(e.target.id !== "tagInput" || e.key !== "Enter") return;
-  e.preventDefault();
-  const tags = parseTags(e.target.value);
-  if(tags.length) addTagsToCurrent(tags, false);
-});
-
-function toggleSide(){
-  S.sideOpen = !S.sideOpen;
-  document.body.classList.toggle("side-off", !S.sideOpen);
-}
-
 document.addEventListener("keydown", e=>{
   if(e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
   switch(e.key){
@@ -598,7 +490,6 @@ document.addEventListener("keydown", e=>{
     case "ArrowUp": e.preventDefault(); step(-1); break;
     case "ArrowRight": case "PageDown": e.preventDefault(); stepGroup(1); break;
     case "ArrowLeft": case "PageUp": e.preventDefault(); stepGroup(-1); break;
-    case "s": case "S": toggleSide(); break;
     case "h": case "H": document.body.classList.toggle("hide-ui"); break;
     case "l": case "L": toggleFav(); break;
     case "f": case "F": fullscreen(); break;

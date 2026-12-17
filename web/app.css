@@ -728,7 +728,6 @@ body.photo.hide-ui .photo-top { opacity: 0; transform: translateY(-100%); pointe
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   overflow: hidden; padding: 62px 16px 138px; box-sizing: border-box;
 }
-body.photo:not(.side-off) .pslide .pstage { padding-right: 316px; }
 .pslide .pstage img, .pslide .pstage video {
   max-width: 100%; max-height: 100%; object-fit: contain; display: block;
   user-select: none; -webkit-user-drag: none;
@@ -744,9 +743,8 @@ body.photo:not(.side-off) .pslide .pstage { padding-right: 316px; }
   position: fixed; left: 0; right: 0; bottom: 8px; z-index: 12;
   display: flex; gap: 7px; padding: 6px 16px; overflow-x: auto; scroll-behavior: smooth;
   scrollbar-width: none; background: linear-gradient(0deg, rgba(6, 8, 11, .78), rgba(6, 8, 11, 0));
-  transition: opacity .22s, right .22s;
+  transition: opacity .22s;
 }
-body.photo:not(.side-off) .pstrip { right: 300px; }
 body.photo.hide-ui .pstrip { opacity: 0; pointer-events: none; }
 .pstrip::-webkit-scrollbar { display: none; }
 .pstrip .ps {
@@ -761,37 +759,6 @@ body.photo.hide-ui .pstrip { opacity: 0; pointer-events: none; }
   position: absolute; right: 2px; bottom: 1px; font-size: 9.5px; color: #fff;
   background: rgba(0, 0, 0, .55); border-radius: 4px; padding: 0 3px;
 }
-
-.photo-side {
-  position: fixed; top: 54px; right: 0; bottom: 0; width: 300px; z-index: 35;
-  padding: 16px 18px; overflow-y: auto; font-size: 12.5px; line-height: 1.75;
-  background: linear-gradient(270deg, rgba(10, 13, 18, .96), rgba(10, 13, 18, .82));
-  border-left: 1px solid rgba(255, 255, 255, .07); color: #c7d1de;
-  transition: transform .22s;
-}
-body.side-off .photo-side { transform: translateX(100%); }
-.photo-side h3 { margin: 0 0 10px; font-size: 13px; color: #fff; word-break: break-all; }
-.photo-side dl { display: grid; grid-template-columns: 60px 1fr; gap: 6px 10px; margin: 0 0 14px; }
-.photo-side dt { color: #6f7c8d; }
-.photo-side dd { margin: 0; word-break: break-all; }
-.photo-side .sec { margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, .07); }
-.photo-side .sec-t { font-size: 11.5px; color: #6f7c8d; margin-bottom: 8px; letter-spacing: .4px; }
-.photo-side .tagline { display: flex; flex-wrap: wrap; gap: 5px; }
-.photo-side .tagline .tag { background: rgba(79, 140, 255, .16); color: #a9c2ff; }
-.photo-side .tag .x { cursor: pointer; opacity: .6; margin-left: 3px; }
-.photo-side .tag .x:hover { opacity: 1; }
-.photo-side .tagedit { display: flex; gap: 6px; margin-top: 8px; }
-.photo-side .tagedit input { flex: 1; min-width: 0; background: rgba(28, 35, 46, .9);
-  border: 1px solid rgba(255, 255, 255, .1); border-radius: 7px; padding: 6px 9px; font-size: 12px; color: #dfe6f0; }
-.photo-side .tagedit button { padding: 6px 10px; font-size: 12px;
-  background: rgba(79, 140, 255, .18); border: 1px solid rgba(79, 140, 255, .35);
-  border-radius: 7px; color: #cfe0ff; }
-.photo-side .rowbtn { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.photo-side .rowbtn button {
-  flex: 1; padding: 7px 8px; font-size: 12px; border-radius: 8px;
-  background: rgba(28, 35, 46, .9); border: 1px solid rgba(255, 255, 255, .1); color: #cfd8e6;
-}
-.photo-side .rowbtn button:hover { border-color: rgba(255, 255, 255, .28); }
 
 .photo-dock {
   position: fixed; left: 50%; bottom: 78px; transform: translateX(-50%); z-index: 30;
@@ -810,10 +777,10 @@ body.photo.hide-ui .photo-dock { opacity: 0; transform: translateX(-50%) transla
 .photo-dock .divider { width: 1px; height: 20px; background: rgba(255, 255, 255, .12); }
 
 .photo-nav {
-  position: fixed; right: 320px; top: 50%; transform: translateY(-50%); z-index: 30;
-  display: flex; flex-direction: column; gap: 10px; transition: right .22s;
+  position: fixed; right: 24px; top: 50%; transform: translateY(-50%); z-index: 30;
+  display: flex; flex-direction: column; gap: 10px; transition: opacity .22s;
 }
-body.side-off .photo-nav { right: 24px; }
+body.photo.hide-ui .photo-nav { opacity: 0; pointer-events: none; }
 .photo-nav button {
   width: 40px; height: 40px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .12);
   background: rgba(16, 20, 27, .8); color: #cfd8e6; font-size: 16px;
@@ -839,9 +806,18 @@ body.side-off .photo-nav { right: 24px; }
 body.photo.hide-ui .photo-hint { opacity: 0; }
 
 @media (max-width: 860px) {
-  .photo-side { width: 260px; }
-  .photo-nav { right: 280px; }
-  body.side-off .photo-nav { right: 14px; }
+  /* 手机端顶栏控件多，横向滚动而不是挤压换行；点画面隐藏的正是这一条 */
+  .photo-top { gap: 8px; padding: 0 10px; overflow-x: auto; scrollbar-width: none; }
+  .photo-top::-webkit-scrollbar { display: none; }
+  .photo-top > * { flex: 0 0 auto; }
+  .photo-top .cnt { display: none; }
+  .photo-dock { bottom: 72px; gap: 4px; padding: 5px 7px; }
+  .photo-dock button { width: 32px; height: 32px; font-size: 14px; }
+  .photo-dock .zoomv { min-width: 40px; }
+  .photo-hint { display: none; }
+  .photo-nav { right: 10px; gap: 8px; }
+  .photo-nav button { width: 34px; height: 34px; font-size: 14px; }
+  .pslide .pstage { padding: 62px 8px 132px; }
 }
 
 @media (max-width: 720px) {
@@ -850,6 +826,39 @@ body.photo.hide-ui .photo-hint { opacity: 0; }
   aside.side nav a { justify-content: center; padding: 12px; }
   aside.side nav a span.lbl { display: none; }
 }
+
+/* ---------------- 登录页 ---------------- */
+body.login-body {
+  display: flex; align-items: center; justify-content: center;
+  min-height: 100vh; padding: 24px;
+  background: radial-gradient(900px 520px at 50% -10%, rgba(79, 140, 255, .16) 0%, transparent 60%), var(--bg);
+}
+.login-card {
+  width: 100%; max-width: 380px; padding: 30px 28px 26px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .45);
+}
+.login-logo {
+  font-size: 18px; font-weight: 600; letter-spacing: .5px; text-align: center;
+}
+.login-tip {
+  margin: 10px 0 22px; font-size: 12px; line-height: 1.75;
+  color: var(--muted); text-align: center;
+}
+.login-card .field { margin-bottom: 14px; }
+.login-card input { width: 100%; }
+.login-card input#code {
+  letter-spacing: 6px; font-size: 17px; text-align: center; font-family: ui-monospace, monospace;
+}
+.login-submit { width: 100%; margin-top: 6px; padding: 11px; font-size: 14px; }
+.login-err {
+  margin-top: 14px; font-size: 12.5px; color: var(--err); text-align: center;
+  min-height: 18px; opacity: 0; transition: .15s;
+}
+.login-err.show { opacity: 1; }
+
+aside.side .live #sideUser a { color: var(--muted); }
+aside.side .live #sideUser a:hover { color: var(--text); }
 
 
 

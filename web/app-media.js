@@ -3,6 +3,40 @@
  * viewer / archive 两页共用：媒体库下拉、精简状态轮询、库管理（新建/设为当前/删除）。
  */
 
+/* ===================== 登录态 ===================== */
+/* 任何接口返回 401（未登录/会话过期）都整页跳回登录页，并记住来源页。 */
+const _rawFetch = window.fetch.bind(window);
+window.fetch = async function(input, init){
+  const r = await _rawFetch(input, init);
+  if(r.status === 401 && !location.pathname.endsWith("/login.html")){
+    const next = encodeURIComponent(location.pathname + location.search);
+    location.replace("/login.html?next=" + next);
+  }
+  return r;
+};
+
+async function logout(){
+  try { await fetch("/api/auth/logout", {method:"POST"}); } catch(e){}
+  location.replace("/login.html");
+}
+
+/* 侧边栏底部显示当前登录账号 + 退出。 */
+async function initUserBadge(){
+  const box = $("sideUser");
+  if(!box) return;
+  try {
+    const r = await fetch("/api/auth/session");
+    const d = await r.json();
+    if(!d.authenticated) return;
+    box.innerHTML = `<b>${escapeHtml(d.user)}</b> · ` +
+      `<a href="#" id="btnLogout">退出登录</a>`;
+    $("btnLogout").onclick = ev => { ev.preventDefault(); logout(); };
+  } catch(e){}
+}
+if(document.readyState === "loading")
+  document.addEventListener("DOMContentLoaded", initUserBadge);
+else initUserBadge();
+
 /* ===================== 媒体库（媒体端独占管理） ===================== */
 async function fetchLibraries(){
   const r = await fetch("/api/libraries");

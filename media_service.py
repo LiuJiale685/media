@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """媒体服务：浏览/播放/打标/统计/冷归档/还原 + 库管理。
 
     python media_service.py            # 默认 http://127.0.0.1:8766（局域网用本机 IP:8766）
@@ -27,10 +27,12 @@ import time
 import urllib.parse
 import webbrowser
 from datetime import datetime
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import archive as cold_archive
+import auth as auth_mod
 import migrate_library
 import media_store as ml
 import visual_dedup
@@ -2197,12 +2199,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # -- 工具方法 -------------------------------------------------------- #
-    def send_json(self, data, status: int = 200) -> None:
+    def send_json(self, data, status: int = 200,
+                  headers: list[tuple[str, str]] | None = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in headers or []:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -2231,11 +2236,65 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return lib or ml.active_library()
 
+    # -- 用户系统（登录页与登录接口免鉴权，其余一律需要会话） -------------- #
+    PUBLIC_PATHS = {"/login.html", "/login.js", "/app.css", "/app-common.js",
+                    "/favicon.ico"}
+
+    def _cookie_token(self) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return None
+        morsel = jar.get(auth_mod.SESSION_COOKIE)
+        return morsel.value if morsel else None
+
+    def current_user(self) -> str | None:
+        return auth_mod.verify_session(self._cookie_token())
+
+    def _client(self) -> str:
+        return self.client_address[0] if self.client_address else "?"
+
+    def _deny(self, path: str) -> bool:
+        """未登录拦截。返回 True 表示已给出响应，调用方应立即 return。"""
+        if path in self.PUBLIC_PATHS or path.startswith("/api/auth/"):
+            return False
+        if self.current_user():
+            return False
+        if (path.startswith("/api/") or path.startswith("/thumb/")
+                or path.startswith("/media/")):
+            self.send_error_json("未登录或登录已过期", 401)
+        else:
+            nxt = urllib.parse.quote(self.path or "/viewer.html", safe="")
+            self.redirect(f"/login.html?next={nxt}")
+        return True
+
+    def _set_session_cookie(self, token: str, ttl: int) -> list[tuple[str, str]]:
+        return [("Set-Cookie",
+                 f"{auth_mod.SESSION_COOKIE}={token}; Path=/; Max-Age={ttl}; "
+                 "HttpOnly; SameSite=Strict")]
+
+    def _clear_session_cookie(self) -> list[tuple[str, str]]:
+        return [("Set-Cookie",
+                 f"{auth_mod.SESSION_COOKIE}=; Path=/; Max-Age=0; "
+                 "HttpOnly; SameSite=Strict")]
+
     # -- 路由 ------------------------------------------------------------ #
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
+
+        if self._deny(path):
+            return
+
+        if path == "/api/auth/session":
+            user = self.current_user()
+            self.send_json({"ok": True, "authenticated": bool(user), "user": user})
+            return
 
         if path in ("/", "/index.html"):
             self.redirect("/viewer.html"); return
@@ -2491,6 +2550,32 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+
+        if path == "/api/auth/login":
+            body = self.read_json()
+            try:
+                ok, reason = auth_mod.authenticate(
+                    str(body.get("username") or "").strip(),
+                    str(body.get("password") or ""),
+                    str(body.get("code") or ""),
+                    source=self._client())
+            except SystemExit as exc:
+                self.send_error_json(str(exc), 500)
+                return
+            if not ok:
+                self.send_error_json(reason, 401)
+                return
+            token, ttl = auth_mod.issue_session(
+                str(body.get("username") or "").strip())
+            self.send_json({"ok": True}, headers=self._set_session_cookie(token, ttl))
+            return
+        if path == "/api/auth/logout":
+            self.send_json({"ok": True}, headers=self._clear_session_cookie())
+            return
+
+        if self._deny(path):
+            return
+
         if path == "/api/archive/password":
             body = self.read_json()
             cfg = ml.service_config()
@@ -3040,6 +3125,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urllib.parse.urlparse(self.path).path
+        if self._deny(path):
+            return
         if path.startswith("/api/libraries/"):
             lib_id = path[len("/api/libraries/"):]
             try:
@@ -3147,6 +3234,47 @@ def _cli_library_dir(library: str | None) -> tuple[Path, str]:
     if all_multi or lib is None:
         raise SystemExit("请用 --library 指定一个库（归档/还原不支持下 all 聚合）")
     return ml.library_out_dir(lib), lib.get("id", "")
+
+
+def add_user_cli(username: str | None) -> None:
+    """交互式新建/重置账号（--set-user）：设密码并绑定 TOTP。"""
+    if not username:
+        username = input("用户名: ").strip()
+    if not username:
+        raise SystemExit("用户名不能为空。")
+    pwd1 = _prompt_secret("登录密码（>=8 位）: ")
+    pwd2 = _prompt_secret("再输入一遍密码: ")
+    if pwd1 != pwd2:
+        raise SystemExit("两次输入的密码不一致，未创建。")
+    try:
+        secret = auth_mod.create_user(username, pwd1)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+    uri = auth_mod.otpauth_uri(username, secret)
+    print(f"\n账号「{username}」已创建/重置。")
+    print("请用手机验证器（Google Authenticator / 1Password / Aegis 等）添加该账号：")
+    print(f"  密钥（手动输入）: {secret}")
+    print(f"  或扫码/粘贴 URI : {uri}")
+    print("\n注意：重置账号会换新 TOTP 密钥，旧验证器条目需删除后重新绑定。")
+
+
+def list_users_cli() -> None:
+    rows = auth_mod.users()
+    if not rows:
+        print("尚未创建任何账号，请先执行：python media_service.py --set-user")
+        return
+    print(f"共 {len(rows)} 个账号：")
+    for row in rows:
+        print(f"  - {row['username']}  创建于 {row['created_at'] or '—'}"
+              f"  最近登录 {row['last_login'] or '—'}")
+
+
+def delete_user_cli(username: str | None) -> None:
+    if not username:
+        username = input("要删除的用户名: ").strip()
+    if not auth_mod.delete_user(username):
+        raise SystemExit(f"账号「{username}」不存在。")
+    print(f"账号「{username}」已删除。")
 
 
 def set_archive_password_cli() -> None:
@@ -3352,6 +3480,23 @@ def _prompt_secret(prompt: str) -> str:
 
 def run_cli(args) -> bool:
     """处理离线 CLI 子命令；返回 True 表示已处理、不再启动 HTTP 服务。"""
+    if getattr(args, "set_user", None) is not None:
+        add_user_cli(args.set_user)
+        return True
+    if getattr(args, "list_users", False):
+        list_users_cli()
+        return True
+    if getattr(args, "del_user", None) is not None:
+        delete_user_cli(args.del_user)
+        return True
+    if getattr(args, "show_totp", None):
+        secret = auth_mod.totp_secret_of(args.show_totp)
+        if not secret:
+            raise SystemExit(f"账号「{args.show_totp}」不存在。")
+        print(f"TOTP 密钥: {secret}")
+        print(f"绑定 URI : {auth_mod.otpauth_uri(args.show_totp, secret)}")
+        print(f"当前动态码: {auth_mod.totp_at(secret)}")
+        return True
     if getattr(args, "set_archive_password", False):
         set_archive_password_cli()
         return True
@@ -3389,6 +3534,14 @@ def main() -> None:
                         help="监听地址，默认 0.0.0.0（局域网可访问）；仅本机访问用 127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    # 用户系统（登录 + 双因素）
+    parser.add_argument("--set-user", metavar="NAME", nargs="?", const="",
+                        help="交互式新建/重置登录账号（设置密码并生成 TOTP 密钥）")
+    parser.add_argument("--list-users", action="store_true", help="列出登录账号")
+    parser.add_argument("--del-user", metavar="NAME", nargs="?", const="",
+                        help="删除登录账号")
+    parser.add_argument("--show-totp", metavar="NAME",
+                        help="重新显示某账号的 TOTP 密钥与当前动态码（重新绑定用）")
     # 离线归档 CLI（方案 §10.2 #2：从下载端迁入媒体端）
     parser.add_argument("--library", metavar="ID",
                         help="离线 CLI 操作的库（库 id / 路径；省略=当前活跃库）")
@@ -3445,12 +3598,17 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     # 0.0.0.0 不能直接当浏览器地址，本机用 127.0.0.1，另列出局域网地址供其他设备访问。
     local_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
-    url = f"http://{local_host}:{args.port}/viewer.html"
+    url = f"http://{local_host}:{args.port}/login.html"
     print(f"媒体服务已启动: {url}")
+    if not auth_mod.has_user():
+        print("  ! 尚未创建登录账号，任何人都无法进入网站。"
+              "请先执行：python media_service.py --set-user")
+    else:
+        print(f"  登录账号: {', '.join(u['username'] for u in auth_mod.users())}")
     if args.host in ("0.0.0.0", ""):
         for ip in lan_addresses():
-            print(f"  局域网访问: http://{ip}:{args.port}/viewer.html")
-    print("  /viewer.html    媒体浏览（默认首页）")
+            print(f"  局域网访问: http://{ip}:{args.port}/login.html")
+    print("  /viewer.html    媒体浏览（默认首页，需登录）")
     print("  /photo.html     沉浸看图（上下翻、缩放、组内缩略图）")
     print("  /archive.html   冷归档与还原")
     libs, active_id = ml.load_libraries()

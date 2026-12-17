@@ -22,27 +22,54 @@ Telegram 收藏媒体的**浏览 / 标签 / 冷归档 / 去重**服务。与下�
 ## 启动
 
 ```bat
-start_media.bat            :: 默认 0.0.0.0:8766
+python media_service.py --set-user     :: 首次使用：创建登录账号（设置密码 + 绑定 TOTP）
+start_media.bat                        :: 默认 0.0.0.0:8766
 start_media.bat 127.0.0.1 8766
 ```
 
+- 登录页：<http://127.0.0.1:8766/login.html>（未登录访问任何页面都会跳到这里）
 - 浏览页：<http://127.0.0.1:8766/viewer.html>
 - 归档页：<http://127.0.0.1:8766/archive.html>
 - 交互式设置归档密码：`python media_service.py --set-archive-password`
 - 可用环境变量 `TG_PYTHON` 指定解释器。
 
+## 用户系统（密码 + TOTP 双因素）
+
+全站默认关闭：**没有登录会话就进不去任何页面，也调不通任何 `/api/*`、`/thumb/*`、`/media/*`**。
+
+- 账号数据存在 `auth.json`（口令只存 PBKDF2-SHA256 派生值，TOTP 密钥 base32 明文存盘，
+  会话签名密钥同文件）；该文件已在 `.gitignore` 中排除，**切勿提交**。
+- 登录 = 用户名 + 密码 + 手机验证器 6 位动态码（RFC 6238 TOTP，30 秒一步，
+  容忍前后各 30 秒，同一步长只可用一次以防重放）。
+- 会话为 HMAC 签名的 HttpOnly Cookie（默认 12 小时），服务重启不失效；
+  右下角侧栏显示当前账号，可点「退出登录」。
+- 同一来源连续失败 5 次锁定 5 分钟。
+
+账号维护命令：
+
+```bat
+python media_service.py --set-user bob      :: 新建/重置账号，终端打印 TOTP 密钥与 otpauth URI
+python media_service.py --list-users        :: 列出账号与最近登录时间
+python media_service.py --show-totp bob     :: 重新显示 TOTP 密钥与当前动态码（换手机时用）
+python media_service.py --del-user bob      :: 删除账号
+```
+
+把打印出的密钥粘进 Google Authenticator / 1Password / Aegis 等验证器即可；
+绑定时可先用 `--show-totp` 显示的当前动态码验证是否同步。
+
 ## 目录
 
 | 路径 | 说明 |
 | --- | --- |
-| `media_service.py` | HTTP 服务与全部 B 侧业务入口 |
+| `media_service.py` | HTTP 服务与全部 B 侧业务入口（含登录门禁） |
+| `auth.py` | 用户系统：PBKDF2 口令、TOTP 双因素、签名会话 Cookie、失败限速 |
 | `media_store.py` | B 业务库读写（索引、标签、集合、统计） |
 | `contracts_media.py` | 拆仓冻结规则（与下载端 `contracts_dl.py` 逐字一致） |
 | `archive.py` | 冷归档/还原（打包、上传、缩略图门禁） |
 | `thumbs.py` | 缩略图兜底：L2 抽帧、记账、`ensure_thumbs` 门禁 |
 | `import_media.py` / `sync_to_media.py` / `visual_dedup.py` / `migrate_library.py` | 导入、外部同步、视觉判重、旧库迁移 |
 | `export_media.py` | 导出/删除内核：标签树映射、导出计划与执行、删除计划（只依赖 `media_store`） |
-| `web/` | 浏览/归档前端（`app.css`、`app-common.js` 为两端共用资产，**以本仓为准**） |
+| `web/` | 浏览/归档/登录前端（`app.css`、`app-common.js` 为共用资产，**以本仓为准**） |
 | `tests/` | 单测、契约黄金样本、冷归档端到端脚本 |
 
 ## 数据契约（与下载端共享）

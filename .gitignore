@@ -4,6 +4,10 @@ config.json.tmp
 config.json.bak
 libraries.json
 libraries.json.tmp
+
+# 用户账号 / 口令派生值 / TOTP 密钥 / 会话签名密钥，切勿提交
+auth.json
+auth.json.tmp
 *.session
 *.session-journal
 tdlib_db/

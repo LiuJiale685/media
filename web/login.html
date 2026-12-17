@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 收藏媒体库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="login-body">
+
+<div class="login-card">
+  <div class="login-logo">收藏媒体库</div>
+  <p class="login-tip">需要登录后才能浏览与操作，登录使用密码 + 动态验证码（TOTP）双因素认证。</p>
+
+  <form id="loginForm" autocomplete="off">
+    <div class="field">
+      <label for="username">用户名</label>
+      <input id="username" type="text" autocomplete="username" required autofocus>
+    </div>
+    <div class="field">
+      <label for="password">密码</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="field">
+      <label for="code">动态验证码（6 位）</label>
+      <input id="code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6"
+             autocomplete="one-time-code" placeholder="000000" required>
+    </div>
+    <button class="primary login-submit" type="submit" id="btnLogin">登录</button>
+  </form>
+
+  <div class="login-err" id="loginErr"></div>
+</div>
+
+<script src="/app-common.js"></script>
+<script src="/login.js"></script>
+</body>
+</html>
