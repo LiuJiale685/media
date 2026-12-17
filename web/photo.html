@@ -30,6 +30,14 @@
 <div class="photo-stage" id="stage"></div>
 <div class="pstrip" id="strip" style="display:none"></div>
 
+<div class="pvideo" id="vbar" style="display:none">
+  <button type="button" id="vPlay" title="播放 / 暂停（空格）">▶</button>
+  <input type="range" id="vSeek" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+  <span class="vtime" id="vTime">0:00 / 0:00</span>
+  <button type="button" id="vMute" title="静音 / 取消静音">🔇</button>
+  <button type="button" id="vFs" title="全屏（F）">⛶</button>
+</div>
+
 <div class="photo-dock" id="dock">
   <button type="button" id="btnFav" title="收藏 / 取消收藏（L）">♡</button>
   <span class="divider"></span>

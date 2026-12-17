@@ -132,8 +132,8 @@ function slideContent(it){
   }
   if(it.kind === "video" || it.kind === "animation"){
     const poster = it.thumb ? ` poster="${it.thumb}"` : "";
-    // 关闭视频自身全屏按钮：进原生全屏后就没法再上下切换，改用页面全屏
-    return `<video class="pmedia" src="${it.url}"${poster} controls controlsList="nodownload nofullscreen"
+    // 不用原生 controls：切视频时弹出的进度条/暂停键很打断节奏，改用底部自定义控制条
+    return `<video class="pmedia" src="${it.url}"${poster}
       disablepictureinpicture playsinline preload="metadata" muted loop></video>`;
   }
   if(isPicture(it)) return `<img src="${it.url}" alt="">`;
@@ -227,6 +227,7 @@ function renderCurrent(){
   if(!it){
     $("empty").style.display = "";
     strip.style.display = "none";
+    $("vbar").style.display = "none";
     return;
   }
   $("empty").style.display = "none";
@@ -237,8 +238,9 @@ function renderCurrent(){
   }
   const cv = S.slideEls[S.idx] && S.slideEls[S.idx].querySelector("video");
   if(cv){ cv.play().catch(()=>{}); S.playingEl = S.idx; } else S.playingEl = -1;
-  // 视频铺满整屏后原生控制条在屏幕底边，让组内缩略图条先让位（⌃⌄ 仍可换组）
+  // 视频铺满整屏后底部让给自定义控制条，组内缩略图条先让位（⌃⌄ 仍可换组）
   document.body.classList.toggle("video-cur", it.kind === "video" || it.kind === "animation");
+  syncVideoBar(cv);
   // 组内缩略图条
   const gi = groupOf(S.idx);
   const g = S.groups[gi];
@@ -250,6 +252,82 @@ function renderCurrent(){
   const canZoom = isPicture(it);
   ["btnZoomIn", "btnZoomOut", "btnFit"].forEach(id=>{ $(id).disabled = !canZoom; });
   S.slideEls[S.idx] && mountObserver(S.slideEls[S.idx]);
+}
+
+/* ---------------- 自定义视频控制条 ---------------- */
+
+function fmtTime(s){
+  if(!Number.isFinite(s) || s < 0) s = 0;
+  const m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return m + ":" + String(r).padStart(2, "0");
+}
+
+/* 切到视频项时把条显示出来并绑定到当前 video；非视频项直接隐藏 */
+function syncVideoBar(v){
+  const bar = $("vbar");
+  if(!v){ bar.style.display = "none"; return; }
+  bar.style.display = "";
+  $("vPlay").textContent = v.paused ? "▶" : "❚❚";
+  $("vMute").textContent = v.muted ? "🔇" : "🔊";
+  $("vSeek").value = v.duration ? (v.currentTime / v.duration) * 1000 : 0;
+  $("vTime").textContent = fmtTime(v.currentTime) + " / " + fmtTime(v.duration);
+}
+
+/* 事件委托：所有 <video> 的进度/播放状态都汇总到同一条控制条 */
+function isCurVideo(v){
+  const el = S.slideEls[S.idx];
+  return !!(v && v.matches && v.matches("video") && el && el.querySelector("video") === v);
+}
+
+stage.addEventListener("timeupdate", e=>{
+  const v = e.target;
+  if(!isCurVideo(v) || !v.duration) return;
+  if(!seeking) $("vSeek").value = (v.currentTime / v.duration) * 1000;
+  $("vTime").textContent = fmtTime(v.currentTime) + " / " + fmtTime(v.duration);
+}, true);
+
+stage.addEventListener("play", e=>{
+  if(isCurVideo(e.target)) $("vPlay").textContent = "❚❚";
+}, true);
+
+stage.addEventListener("pause", e=>{
+  if(isCurVideo(e.target)) $("vPlay").textContent = "▶";
+}, true);
+
+stage.addEventListener("loadedmetadata", e=>{
+  if(isCurVideo(e.target)) syncVideoBar(e.target);
+}, true);
+
+let seeking = false;
+
+$("vSeek").addEventListener("pointerdown", ()=>{ seeking = true; });
+$("vSeek").addEventListener("input", e=>{
+  const v = currentVideo();
+  if(!v || !v.duration) return;
+  const t = (e.target.value / 1000) * v.duration;
+  $("vTime").textContent = fmtTime(t) + " / " + fmtTime(v.duration);
+});
+$("vSeek").addEventListener("change", e=>{
+  const v = currentVideo();
+  seeking = false;
+  if(!v || !v.duration) return;
+  v.currentTime = (e.target.value / 1000) * v.duration;
+});
+
+$("vPlay").onclick = ()=>{
+  const v = currentVideo(); if(!v) return;
+  if(v.paused) v.play().catch(()=>{}); else v.pause();
+};
+$("vMute").onclick = ()=>{
+  const v = currentVideo(); if(!v) return;
+  v.muted = !v.muted;
+  $("vMute").textContent = v.muted ? "🔇" : "🔊";
+};
+$("vFs").onclick = ()=>fullscreen();
+
+function currentVideo(){
+  const el = S.slideEls[S.idx];
+  return el ? el.querySelector("video") : null;
 }
 
 function renderStrip(g){
@@ -381,19 +459,10 @@ stage.addEventListener("wheel", e=>{
 
 let drag = null;                                   // 当前拖动
 const tap = {time: 0, x: 0, y: 0, uiTimer: null};  // 连击判定 + 单击延迟隐藏菜单
-const VIDEO_CTRL_H = 60;                           // 视频原生控制条贴在底部，这段留给它
-
-/* 点在视频底部的原生控制条上（进度/音量/全屏），不要当成「点画面切菜单」 */
-function onVideoControls(e){
-  const v = e.target.closest("video");
-  if(!v) return false;
-  const r = v.getBoundingClientRect();
-  return e.clientY > r.bottom - VIDEO_CTRL_H;
-}
 
 stage.addEventListener("pointerdown", e=>{
   if(e.button > 0) return;
-  if(e.target.closest("audio,button,a")) return;
+  if(e.target.closest("audio,input,button,a")) return;   // 控件区不参与拖拽/切菜单
   drag = {id: e.pointerId, x: e.clientX, y: e.clientY,
           tx: S.tx, ty: S.ty, zoomed: S.zoom > 1, moved: false};
   if(drag.zoomed){
@@ -424,8 +493,7 @@ stage.addEventListener("pointerup", e=>{
   const moved = drag.moved;
   endDrag();
   if(moved) return;
-  if(e.target.closest("audio,button,a")) return;
-  if(onVideoControls(e)) return;                 // 视频控制条区域交给播放器
+  if(e.target.closest("audio,input,button,a")) return;
   const pic = !!currentImg();
   const now = performance.now();
   if(pic && now - tap.time < DOUBLE_TAP_MS &&

@@ -742,7 +742,7 @@ body.photo.hide-ui .photo-top { opacity: 0; transform: translateY(-100%); pointe
   width: 100%; height: 100%; max-width: none; max-height: none;
   object-fit: contain; background: #000;
 }
-/* 视频的原生控制条贴着屏幕底边，组内缩略图条会让位（仍可用 ⌃⌄ 换组） */
+/* 视频项底部让给自定义控制条，组内缩略图条先让位（仍可用 ⌃⌄ 换组） */
 body.photo.video-cur .pstrip { opacity: 0; pointer-events: none; }
 /* 页面级全屏：去掉为工具栏预留的留白，图片真正铺满 */
 body.photo.fs .pslide .pstage { padding: 0; }
@@ -773,6 +773,31 @@ body.photo.hide-ui .pstrip { opacity: 0; pointer-events: none; }
   position: absolute; right: 2px; bottom: 1px; font-size: 9.5px; color: #fff;
   background: rgba(0, 0, 0, .55); border-radius: 4px; padding: 0 3px;
 }
+
+/* 自定义视频控制条：只在视频项出现，避免原生 controls 切页时弹出打断浏览 */
+.pvideo {
+  position: fixed; left: 16px; right: 16px; bottom: 12px; z-index: 26;
+  display: flex; align-items: center; gap: 10px; padding: 6px 12px;
+  border-radius: 999px; background: rgba(16, 20, 27, .82);
+  border: 1px solid rgba(255, 255, 255, .1); backdrop-filter: blur(12px);
+  transition: opacity .22s;
+}
+body.photo.hide-ui .pvideo { opacity: 0; pointer-events: none; }
+.pvideo button {
+  width: 30px; height: 30px; flex: 0 0 auto; border: 0; border-radius: 50%;
+  background: transparent; color: #c6d0dd; font-size: 13px;
+  display: flex; align-items: center; justify-content: center;
+}
+.pvideo button:hover { background: rgba(255, 255, 255, .1); color: #fff; }
+.pvideo input[type=range] {
+  flex: 1; height: 4px; appearance: none; background: rgba(255, 255, 255, .18);
+  border-radius: 2px; outline: none;
+}
+.pvideo input[type=range]::-webkit-slider-thumb {
+  appearance: none; width: 12px; height: 12px; border-radius: 50%;
+  background: #e8eef8; cursor: pointer;
+}
+.pvideo .vtime { font-size: 11.5px; color: #8b97a8; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .photo-dock {
   position: fixed; left: 50%; bottom: 78px; transform: translateX(-50%); z-index: 30;
