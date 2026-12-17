@@ -4,6 +4,7 @@
     python media_service.py            # 默认 http://127.0.0.1:8766（局域网用本机 IP:8766）
     python media_service.py --port 9000 --no-browser
     python media_service.py --host 127.0.0.1   # 仅本机访问
+    python media_service.py --auth             # 启用登录门禁（默认免鉴权，见 AUTH_DISABLED_BY_DEFAULT）
 
 与下载器服务（server.py, 8765）并列，独立端口、互不依赖、可单独启停。
 本进程零 Telegram 依赖：只消费「库目录 + index.sqlite + 文件系统」，
@@ -2192,8 +2193,34 @@ def run_archive_job(params: dict, lib: dict) -> None:
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
+# 免鉴权模式下 current_user() 的返回值，仅用于界面展示当前账号。
+NO_AUTH_USER = "(免鉴权)"
+
+# ===========================================================================
+# 【临时开关 · 默认关闭登录门禁】AUTH_DISABLED_BY_DEFAULT = True
+#
+# 现在服务默认「无鉴权」：不带任何参数启动即可直接访问，登录页形同虚设。
+# 只保留一处真相，改回来只有一步：把下面这个常量改成 False，即恢复
+# 「全站必须登录（密码 + TOTP）」的默认行为。
+#
+# 顺带一起清理（可选，删掉即彻底移除漏洞入口）：
+#   1. 删除本常量与该常量的引用；
+#   2. 删除 Handler.AUTH_DISABLED 类属性，以及 current_user() / _deny() 里
+#      两处以 AUTH_DISABLED 提前返回的分支；
+#   3. 删除 /api/auth/session 响应里的 "no_auth" 字段；
+#   4. 删除 main() 里的 --no-auth / --auth 两个参数与启动日志里的免鉴权分支；
+#   5. 删除 web/app-media.js 中 initUserBadge() 里 `if(d.no_auth)` 那行；
+#   6. 删除 README「免鉴权默认值与恢复登录门禁」小节，start_media.bat 的第 3 个参数透传。
+#
+# 定位方法：全仓搜索 "AUTH_DISABLED" 与 "no_auth" 即可找全所有点。
+# ===========================================================================
+AUTH_DISABLED_BY_DEFAULT = True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MediaService/1.0"
+    # 见上方 AUTH_DISABLED_BY_DEFAULT；由 main() 按启动参数写入。
+    AUTH_DISABLED = AUTH_DISABLED_BY_DEFAULT
 
     def log_message(self, fmt, *args):
         pass
@@ -2253,6 +2280,8 @@ class Handler(BaseHTTPRequestHandler):
         return morsel.value if morsel else None
 
     def current_user(self) -> str | None:
+        if Handler.AUTH_DISABLED:
+            return NO_AUTH_USER
         return auth_mod.verify_session(self._cookie_token())
 
     def _client(self) -> str:
@@ -2260,6 +2289,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _deny(self, path: str) -> bool:
         """未登录拦截。返回 True 表示已给出响应，调用方应立即 return。"""
+        if Handler.AUTH_DISABLED:
+            return False
         if path in self.PUBLIC_PATHS or path.startswith("/api/auth/"):
             return False
         if self.current_user():
@@ -2293,7 +2324,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/session":
             user = self.current_user()
-            self.send_json({"ok": True, "authenticated": bool(user), "user": user})
+            self.send_json({"ok": True, "authenticated": bool(user), "user": user,
+                            "no_auth": Handler.AUTH_DISABLED})
             return
 
         if path in ("/", "/index.html"):
@@ -3534,6 +3566,12 @@ def main() -> None:
                         help="监听地址，默认 0.0.0.0（局域网可访问）；仅本机访问用 127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    # 鉴权开关：默认值来自 AUTH_DISABLED_BY_DEFAULT（当前为 True，即默认免鉴权）。
+    auth_group = parser.add_mutually_exclusive_group()
+    auth_group.add_argument("--no-auth", action="store_true", default=None,
+                            help="【默认】关闭全站登录门禁，无需登录直接访问")
+    auth_group.add_argument("--auth", action="store_true",
+                            help="启用登录门禁（临时覆盖默认值，等同改回需要登录）")
     # 用户系统（登录 + 双因素）
     parser.add_argument("--set-user", metavar="NAME", nargs="?", const="",
                         help="交互式新建/重置登录账号（设置密码并生成 TOTP 密钥）")
@@ -3598,17 +3636,35 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     # 0.0.0.0 不能直接当浏览器地址，本机用 127.0.0.1，另列出局域网地址供其他设备访问。
     local_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
-    url = f"http://{local_host}:{args.port}/login.html"
-    print(f"媒体服务已启动: {url}")
-    if not auth_mod.has_user():
-        print("  ! 尚未创建登录账号，任何人都无法进入网站。"
-              "请先执行：python media_service.py --set-user")
+    # 默认值见 AUTH_DISABLED_BY_DEFAULT；--auth / --no-auth 临时覆盖。
+    if args.auth:
+        Handler.AUTH_DISABLED = False
+    elif args.no_auth:
+        Handler.AUTH_DISABLED = True
     else:
-        print(f"  登录账号: {', '.join(u['username'] for u in auth_mod.users())}")
+        Handler.AUTH_DISABLED = AUTH_DISABLED_BY_DEFAULT
+    if Handler.AUTH_DISABLED:
+        url = f"http://{local_host}:{args.port}/viewer.html"
+        print(f"媒体服务已启动: {url}")
+        print("  !!! 免鉴权模式（当前默认）：未登录即可访问全部页面与接口。")
+        print("  !!! 想恢复登录门禁：python media_service.py --auth"
+              "（永久改回见 media_service.py 里 AUTH_DISABLED_BY_DEFAULT 注释）")
+        if args.host in ("0.0.0.0", ""):
+            print("  !!! 当前监听 0.0.0.0，同网段任何设备都能直接打开。")
+    else:
+        url = f"http://{local_host}:{args.port}/login.html"
+        print(f"媒体服务已启动: {url}")
+        if not auth_mod.has_user():
+            print("  ! 尚未创建登录账号，任何人都无法进入网站。"
+                  "请先执行：python media_service.py --set-user")
+        else:
+            print(f"  登录账号: {', '.join(u['username'] for u in auth_mod.users())}")
     if args.host in ("0.0.0.0", ""):
         for ip in lan_addresses():
-            print(f"  局域网访问: http://{ip}:{args.port}/login.html")
-    print("  /viewer.html    媒体浏览（默认首页，需登录）")
+            entry = "/viewer.html" if Handler.AUTH_DISABLED else "/login.html"
+            print(f"  局域网访问: http://{ip}:{args.port}{entry}")
+    print("  /viewer.html    媒体浏览（默认首页"
+          + ("" if Handler.AUTH_DISABLED else "，需登录") + "）")
     print("  /photo.html     沉浸看图（上下翻、缩放、组内缩略图）")
     print("  /archive.html   冷归档与还原")
     libs, active_id = ml.load_libraries()

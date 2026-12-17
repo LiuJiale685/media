@@ -28,6 +28,7 @@ async function initUserBadge(){
     const r = await fetch("/api/auth/session");
     const d = await r.json();
     if(!d.authenticated) return;
+    if(d.no_auth){ box.innerHTML = `<b>${escapeHtml(d.user)}</b>`; return; }
     box.innerHTML = `<b>${escapeHtml(d.user)}</b> · ` +
       `<a href="#" id="btnLogout">退出登录</a>`;
     $("btnLogout").onclick = ev => { ev.preventDefault(); logout(); };

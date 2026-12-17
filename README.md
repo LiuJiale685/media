@@ -23,19 +23,23 @@ Telegram 收藏媒体的**浏览 / 标签 / 冷归档 / 去重**服务。与下�
 
 ```bat
 python media_service.py --set-user     :: 首次使用：创建登录账号（设置密码 + 绑定 TOTP）
-start_media.bat                        :: 默认 0.0.0.0:8766
-start_media.bat 127.0.0.1 8766
+start_media.bat                        :: 默认 0.0.0.0:8766，免鉴权
+start_media.bat 127.0.0.1 8766 --auth  :: 第 3 个参数透传给服务，这里启用登录
 ```
 
-- 登录页：<http://127.0.0.1:8766/login.html>（未登录访问任何页面都会跳到这里）
-- 浏览页：<http://127.0.0.1:8766/viewer.html>
+- 浏览页：<http://127.0.0.1:8766/viewer.html>（当前默认免鉴权，直接进）
+- 登录页：<http://127.0.0.1:8766/login.html>（启用 `--auth` 后未登录会跳到这里）
 - 归档页：<http://127.0.0.1:8766/archive.html>
 - 交互式设置归档密码：`python media_service.py --set-archive-password`
 - 可用环境变量 `TG_PYTHON` 指定解释器。
 
 ## 用户系统（密码 + TOTP 双因素）
 
-全站默认关闭：**没有登录会话就进不去任何页面，也调不通任何 `/api/*`、`/thumb/*`、`/media/*`**。
+> **当前状态：默认免鉴权。** 为方便本机/内网调试，服务默认不校验登录，
+> 不带参数启动即可直接访问。需要登录时用 `--auth` 启动，或按下方
+> 「如何恢复登录门禁」永久改回。
+
+启用后效果：**没有登录会话就进不去任何页面，也调不通任何 `/api/*`、`/thumb/*`、`/media/*`**。
 
 - 账号数据存在 `auth.json`（口令只存 PBKDF2-SHA256 派生值，TOTP 密钥 base32 明文存盘，
   会话签名密钥同文件）；该文件已在 `.gitignore` 中排除，**切勿提交**。
@@ -56,6 +60,27 @@ python media_service.py --del-user bob      :: 删除账号
 
 把打印出的密钥粘进 Google Authenticator / 1Password / Aegis 等验证器即可；
 绑定时可先用 `--show-totp` 显示的当前动态码验证是否同步。
+
+### 免鉴权默认值与恢复登录门禁
+
+```bat
+python media_service.py                  :: 默认：免鉴权，直接进 viewer.html
+python media_service.py --auth           :: 临时启用登录门禁（本次启动有效）
+python media_service.py --no-auth        :: 显式声明免鉴权（与默认一致）
+```
+
+免鉴权时所有页面、`/api/*`、`/thumb/*`、`/media/*` 无需会话即可访问，等于把媒体库对
+监听范围内的任何人完全公开（默认监听 `0.0.0.0`，同网段设备都能直连）。
+
+**永久改回需要登录**，只有一步：把 [media_service.py](media_service.py) 里的
+
+```python
+AUTH_DISABLED_BY_DEFAULT = True    # 改成 False
+```
+
+改成 `False` 即可。该常量上方注释完整列出了彻底移除这个漏洞入口要清理的 6 处位置；
+全仓搜索 `AUTH_DISABLED` 和 `no_auth` 也能找全所有引用的地方。
+详细说明见 [docs/免鉴权开关与恢复登录说明.md](docs/免鉴权开关与恢复登录说明.md)。
 
 ## 目录
 
