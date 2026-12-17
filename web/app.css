@@ -717,7 +717,11 @@ body.photo.hide-ui .photo-top { opacity: 0; transform: translateY(-100%); pointe
 .photo-stage {
   height: 100vh; height: 100dvh; overflow-y: auto; overflow-x: hidden;
   scroll-snap-type: y mandatory; scrollbar-width: none; overscroll-behavior-y: contain;
+  /* 只交给浏览器纵向翻页手势，禁掉双击缩放；放大态再整体交给拖拽 */
+  touch-action: pan-y;
 }
+/* 放大态把手势交给拖拽平移：禁用原生滚动/吸附，才能上下左右看细节 */
+.photo-stage.zoomed { touch-action: none; overscroll-behavior: none; }
 .photo-stage::-webkit-scrollbar { display: none; }
 .pslide {
   position: relative; height: 100vh; height: 100dvh; scroll-snap-align: start;
@@ -732,6 +736,16 @@ body.photo.hide-ui .photo-top { opacity: 0; transform: translateY(-100%); pointe
   max-width: 100%; max-height: 100%; object-fit: contain; display: block;
   user-select: none; -webkit-user-drag: none;
 }
+/* 视频铺满整屏：幻灯片本身不留白，竖屏视频也能尽量吃满高度 */
+.pslide.has-video .pstage { padding: 0; }
+.pslide .pstage video.pmedia {
+  width: 100%; height: 100%; max-width: none; max-height: none;
+  object-fit: contain; background: #000;
+}
+/* 视频的原生控制条贴着屏幕底边，组内缩略图条会让位（仍可用 ⌃⌄ 换组） */
+body.photo.video-cur .pstrip { opacity: 0; pointer-events: none; }
+/* 页面级全屏：去掉为工具栏预留的留白，图片真正铺满 */
+body.photo.fs .pslide .pstage { padding: 0; }
 .pslide.zoomed .pstage { cursor: grab; }
 .pslide.zoomed.dragging .pstage { cursor: grabbing; }
 .pslide .pnote {
@@ -772,6 +786,7 @@ body.photo.hide-ui .photo-dock { opacity: 0; transform: translateX(-50%) transla
   color: #c6d0dd; font-size: 15px; display: flex; align-items: center; justify-content: center;
 }
 .photo-dock button:hover { background: rgba(255, 255, 255, .1); color: #fff; }
+.photo-dock button:disabled { opacity: .3; }
 .photo-dock button.on { color: #f0b429; }
 .photo-dock .zoomv { min-width: 46px; font-size: 11.5px; color: #8b97a8; text-align: center; }
 .photo-dock .divider { width: 1px; height: 20px; background: rgba(255, 255, 255, .12); }

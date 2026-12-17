@@ -10,15 +10,21 @@
  */
 const PER_PAGE = 60;
 const FAV_COLLECTION = "看图收藏";   // 看图页「收藏」按钮落盘的固定收藏夹
+const DOUBLE_TAP_MS = 340;           // 两连点判定窗口
+const DOUBLE_TAP_DIST = 34;          // 两连点允许的位移
 
 const S = {
   library: "", kind: "", tag: "", order: "seq", q: "",
   items: [], page: 0, pages: 0, total: 0, hasMore: false, loading: false,
   groups: [], idx: -1, zoom: 1, tx: 0, ty: 0,
+  seed: 0,
   collections: [], stripFor: "", slideEls: [], playingEl: -1, gen: 0,
 };
 
 const stage = $("stage"), strip = $("strip");
+
+/* 随机种子：同一 seed 跨页稳定，换种子等于换一套全局随机序 */
+function newSeed(){ return Math.floor(Math.random() * 2000000000) + 1; }
 
 function say(msg, ms){
   const el = $("toast");
@@ -35,25 +41,9 @@ function queryOf(page){
     kind: S.kind, tag: S.tag, q: S.q, sort: "desc",
     include_hidden: "0",
   });
+  // 随机模式：把 seed 交给后端做「整池打乱、跨页稳定」，而不是只打乱当前页
+  if(S.order === "rand") p.set("seed", S.seed);
   return p;
-}
-
-/* 按组打乱：顺序模式下组内本来就连续，随机时只挪组的位置 */
-function shuffleGroups(items){
-  const groups = [], order = [];
-  items.forEach(it=>{
-    const k = it.grouped_id ? "g:" + it.grouped_id : "m:" + it.msg_id + ":" + it.library_id;
-    const last = groups[groups.length - 1];
-    if(last && last.key === k) last.rows.push(it);
-    else { groups.push({key: k, rows: [it]}); order.push(groups.length - 1); }
-  });
-  for(let i = order.length - 1; i > 0; i--){
-    const j = Math.floor(Math.random() * (i + 1));
-    [order[i], order[j]] = [order[j], order[i]];
-  }
-  const out = [];
-  order.forEach(i=>out.push(...groups[i].rows));
-  return out;
 }
 
 async function loadPage(first){
@@ -71,7 +61,6 @@ async function loadPage(first){
     if(gen !== S.gen) return;
     if(!d.ok){ say(d.error || "加载失败"); return; }
     let items = d.items || [];
-    if(S.order === "rand" && items.length) items = shuffleGroups(items);
     S.page = d.page; S.pages = d.pages; S.total = d.total;
     S.hasMore = S.page < S.pages;
     if(first){
@@ -143,7 +132,9 @@ function slideContent(it){
   }
   if(it.kind === "video" || it.kind === "animation"){
     const poster = it.thumb ? ` poster="${it.thumb}"` : "";
-    return `<video src="${it.url}"${poster} controls playsinline preload="metadata" muted loop></video>`;
+    // 关闭视频自身全屏按钮：进原生全屏后就没法再上下切换，改用页面全屏
+    return `<video class="pmedia" src="${it.url}"${poster} controls controlsList="nodownload nofullscreen"
+      disablepictureinpicture playsinline preload="metadata" muted loop></video>`;
   }
   if(isPicture(it)) return `<img src="${it.url}" alt="">`;
   if(it.kind === "text") return `<div class="pnote" style="max-width:760px;padding:0 24px;line-height:1.9;color:#cfd8e6;white-space:pre-wrap">${escapeHtml(it.caption || "（空文本）")}</div>`;
@@ -163,6 +154,7 @@ const io = new IntersectionObserver(entries=>{
     if(box.dataset.built !== "1"){
       box.innerHTML = slideContent(it);
       box.dataset.built = "1";
+      el.classList.toggle("has-video", it.kind === "video" || it.kind === "animation");
     }
   });
 }, {root: stage, rootMargin: "150% 0px"});
@@ -245,6 +237,8 @@ function renderCurrent(){
   }
   const cv = S.slideEls[S.idx] && S.slideEls[S.idx].querySelector("video");
   if(cv){ cv.play().catch(()=>{}); S.playingEl = S.idx; } else S.playingEl = -1;
+  // 视频铺满整屏后原生控制条在屏幕底边，让组内缩略图条先让位（⌃⌄ 仍可换组）
+  document.body.classList.toggle("video-cur", it.kind === "video" || it.kind === "animation");
   // 组内缩略图条
   const gi = groupOf(S.idx);
   const g = S.groups[gi];
@@ -252,6 +246,9 @@ function renderCurrent(){
   else { strip.style.display = "none"; S.stripFor = ""; }
   renderFav(it);
   resetZoom();
+  // 视频/音频不做缩放，缩放按钮直接置灰，避免按了没反应
+  const canZoom = isPicture(it);
+  ["btnZoomIn", "btnZoomOut", "btnFit"].forEach(id=>{ $(id).disabled = !canZoom; });
   S.slideEls[S.idx] && mountObserver(S.slideEls[S.idx]);
 }
 
@@ -293,6 +290,7 @@ function applyZoom(){
   const el = S.slideEls[S.idx];
   const img = currentImg();
   $("zoomv").textContent = Math.round(S.zoom * 100) + "%";
+  stage.classList.toggle("zoomed", S.zoom > 1);   // 放大态交给拖拽，禁止原生上下翻页
   if(!el) return;
   el.classList.toggle("zoomed", S.zoom > 1);
   if(!img) return;
@@ -306,6 +304,8 @@ function applyZoom(){
 
 /* 放大上限：按原图像素 1:1 换算（原图宽 / 当前显示宽），再兜底 6 倍、封顶 20 倍 */
 const ZOOM_MIN_MAX = 6, ZOOM_MAX_CAP = 20;
+const ZOOM_TAP_FIRST = 2;     // 双击第一次放大到 200%
+const ZOOM_TAP_RATIO = 1.8;   // 之后每次双击再乘 1.8，直到上限再还原
 
 function maxZoom(){
   const img = currentImg();
@@ -316,6 +316,7 @@ function maxZoom(){
 }
 
 function setZoom(z){
+  if(!currentImg()) return;                                // 只对图片缩放
   S.zoom = Math.min(maxZoom(), Math.max(1, z));
   if(S.zoom === 1){ S.tx = S.ty = 0; }
   applyZoom();
@@ -323,21 +324,38 @@ function setZoom(z){
 
 function resetZoom(){ S.zoom = 1; S.tx = S.ty = 0; applyZoom(); }
 
+/* 围绕某个屏幕坐标缩放到指定倍数（双击连击时以手指位置为中心） */
+function zoomToAt(next, cx, cy){
+  const img = currentImg();
+  const before = S.zoom;
+  if(!img || next <= 1){ resetZoom(); return; }
+  const r = img.getBoundingClientRect();
+  const c0x = r.left + r.width / 2, c0y = r.top + r.height / 2;
+  const k = next / before;
+  // 让光标下的点保持不动：图片中心需按 (p-c0)*(1-k) 平移
+  S.tx += (cx - c0x) * (1 - k);
+  S.ty += (cy - c0y) * (1 - k);
+  S.zoom = next;
+  applyZoom();      // 先应用新变换，clampPan 才能量到真实尺寸
+  clampPan();
+  applyZoom();
+}
+
 function zoomAt(delta, cx, cy){
   const before = S.zoom;
   const cap = maxZoom();
   const next = Math.min(cap, Math.max(1, before * (delta > 0 ? 1.18 : 1 / 1.18)));
   if(next === before) return;
-  // 以指针位置为中心缩放
-  const rect = stage.getBoundingClientRect();
-  const px = cx - rect.left - rect.width / 2;
-  const py = cy - rect.top - rect.height / 2;
-  const k = next / before;
-  S.tx = px - (px - S.tx) * k;
-  S.ty = py - (py - S.ty) * k;
-  S.zoom = next;
-  if(S.zoom === 1){ S.tx = S.ty = 0; }
-  applyZoom();
+  zoomToAt(next, cx, cy);
+}
+
+/* 连击放大：200% → ×1.8 一档档放大到上限，下一次连击再还原 */
+function zoomStep(cx, cy){
+  const cap = maxZoom();
+  if(S.zoom >= cap - 1e-6){ resetZoom(); return; }
+  const next = S.zoom <= 1 ? Math.min(cap, ZOOM_TAP_FIRST)
+                           : Math.min(cap, S.zoom * ZOOM_TAP_RATIO);
+  zoomToAt(next, cx, cy);
 }
 
 /* 缩放态下把图片限制在可视区内，避免拖丢 */
@@ -356,32 +374,73 @@ stage.addEventListener("wheel", e=>{
   if(e.ctrlKey || S.zoom > 1){
     e.preventDefault();
     zoomAt(-e.deltaY, e.clientX, e.clientY);
-    if(S.zoom > 1){ clampPan(); applyZoom(); }
   }
 }, {passive: false});
 
-stage.addEventListener("dblclick", e=>{
-  if(!currentImg()) return;
-  if(S.zoom > 1) resetZoom();
-  else { S.zoom = 2; S.tx = 0; S.ty = 0; applyZoom(); }
+/* ---------------- 触屏 / 鼠标手势：放大后四向拖动，100% 才上下翻页 ---------------- */
+
+let drag = null;                                   // 当前拖动
+const tap = {time: 0, x: 0, y: 0, uiTimer: null};  // 连击判定 + 单击延迟隐藏菜单
+
+stage.addEventListener("pointerdown", e=>{
+  if(e.button > 0) return;
+  if(e.target.closest("video,audio,button,a")) return;
+  drag = {id: e.pointerId, x: e.clientX, y: e.clientY,
+          tx: S.tx, ty: S.ty, zoomed: S.zoom > 1, moved: false};
+  if(drag.zoomed){
+    stage.setPointerCapture && stage.setPointerCapture(e.pointerId);
+    S.slideEls[S.idx] && S.slideEls[S.idx].classList.add("dragging");
+  }
 });
 
-let dragFrom = null;
-stage.addEventListener("pointerdown", e=>{
-  if(S.zoom <= 1 || e.button !== 0) return;
-  dragFrom = {x: e.clientX, y: e.clientY, tx: S.tx, ty: S.ty};
-  S.slideEls[S.idx].classList.add("dragging");
-});
 stage.addEventListener("pointermove", e=>{
-  if(!dragFrom) return;
-  S.tx = dragFrom.tx + (e.clientX - dragFrom.x);
-  S.ty = dragFrom.ty + (e.clientY - dragFrom.y);
+  if(!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if(!drag.moved && Math.abs(dx) + Math.abs(dy) > 6) drag.moved = true;
+  if(!drag.zoomed || !drag.moved) return;          // 未放大：交给原生滚动翻页
+  e.preventDefault();
+  S.tx = drag.tx + dx;
+  S.ty = drag.ty + dy;
   clampPan(); applyZoom();
 });
-stage.addEventListener("pointerup", ()=>{
-  if(!dragFrom) return;
-  dragFrom = null;
+
+function endDrag(){
+  if(!drag) return;
+  drag = null;
   S.slideEls[S.idx] && S.slideEls[S.idx].classList.remove("dragging");
+}
+
+stage.addEventListener("pointerup", e=>{
+  if(!drag || e.pointerId !== drag.id) return;
+  const moved = drag.moved;
+  endDrag();
+  if(moved) return;
+  if(e.target.closest("video,audio,button,a")) return;
+  const pic = !!currentImg();
+  const now = performance.now();
+  if(pic && now - tap.time < DOUBLE_TAP_MS &&
+     Math.abs(e.clientX - tap.x) < DOUBLE_TAP_DIST &&
+     Math.abs(e.clientY - tap.y) < DOUBLE_TAP_DIST){
+    clearTimeout(tap.uiTimer);
+    // 保留时间戳：连续快速双击会一档档接着放大，直到上限后再还原
+    tap.time = now; tap.x = e.clientX; tap.y = e.clientY;
+    zoomStep(e.clientX, e.clientY);
+    return;
+  }
+  tap.time = now; tap.x = e.clientX; tap.y = e.clientY;
+  // 单击延后一点再隐藏/显示菜单，免得双击缩放时菜单闪一下
+  clearTimeout(tap.uiTimer);
+  tap.uiTimer = setTimeout(()=>{
+    if(S.zoom > 1) return;
+    document.body.classList.toggle("hide-ui");
+  }, DOUBLE_TAP_MS);
+});
+
+stage.addEventListener("pointercancel", ()=>endDrag());
+
+/* 视频双击默认会进 video 原生全屏（之后就翻不了页），直接吃掉 */
+stage.addEventListener("dblclick", e=>{
+  if(e.target.closest("video")) e.preventDefault();
 });
 
 /* ---------------- 收藏夹归属 ---------------- */
@@ -460,6 +519,7 @@ $("kindSeg").addEventListener("click", e=>{
   const b = e.target.closest("[data-kind]"); if(!b) return;
   [...$("kindSeg").children].forEach(x=>x.classList.toggle("on", x === b));
   S.kind = b.dataset.kind;
+  if(S.order === "rand") S.seed = newSeed();
   reload();
 });
 
@@ -467,11 +527,19 @@ $("orderSeg").addEventListener("click", e=>{
   const b = e.target.closest("[data-order]"); if(!b) return;
   [...$("orderSeg").children].forEach(x=>x.classList.toggle("on", x === b));
   S.order = b.dataset.order;
+  if(S.order === "rand") S.seed = newSeed();   // 每次切入随机都换一个新序
   reload();
 });
 
-$("tagSelect").addEventListener("change", e=>{ S.tag = e.target.value; reload(); });
-$("btnReload").onclick = ()=>reload();
+$("tagSelect").addEventListener("change", e=>{
+  S.tag = e.target.value;
+  if(S.order === "rand") S.seed = newSeed();
+  reload();
+});
+$("btnReload").onclick = ()=>{
+  if(S.order === "rand") S.seed = newSeed();   // ↻ 在随机模式下换一批新顺序
+  reload();
+};
 $("btnPrev").onclick = ()=>step(-1);
 $("btnNext").onclick = ()=>step(1);
 $("btnPrevG").onclick = ()=>stepGroup(-1);
@@ -479,6 +547,7 @@ $("btnNextG").onclick = ()=>stepGroup(1);
 $("btnZoomIn").onclick = ()=>setZoom(S.zoom * 1.25);
 $("btnZoomOut").onclick = ()=>setZoom(S.zoom / 1.25);
 $("btnFit").onclick = ()=>resetZoom();
+$("btnFs").onclick = ()=>fullscreen();
 $("btnFav").onclick = ()=>toggleFav();
 
 strip.addEventListener("click", e=>{
@@ -486,13 +555,10 @@ strip.addEventListener("click", e=>{
   goTo(+el.dataset.i);
 });
 
-stage.addEventListener("click", async e=>{
+stage.addEventListener("click", e=>{
   const b = e.target.closest("[data-restore]");
-  if(b){ startRestore(+b.dataset.restore, b); return; }
-  // 点击空白处隐藏/显示控件；点图片本身不处理
-  if(e.target.closest("video,audio,button,a")) return;
-  if(S.zoom > 1) return;
-  document.body.classList.toggle("hide-ui");
+  if(b) startRestore(+b.dataset.restore, b);
+  // 隐藏/显示菜单与双击缩放都在 pointerup 里处理（需要区分单击与连击）
 });
 
 document.addEventListener("keydown", e=>{
@@ -510,15 +576,43 @@ document.addEventListener("keydown", e=>{
     case "-": setZoom(S.zoom / 1.25); break;
     case "Escape":
       if(document.body.classList.contains("hide-ui")) document.body.classList.remove("hide-ui");
+      else if(document.body.classList.contains("fs") && !document.fullscreenElement) setFsClass(false);
       else location.href = "/viewer.html";
       break;
   }
 });
 
+/* 页面级全屏（不是 video 自带全屏）：全屏后仍能上下切换、缩放拖拽 */
 function fullscreen(){
-  if(document.fullscreenElement) document.exitFullscreen();
-  else document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
+  if(document.fullscreenElement){
+    document.exitFullscreen().catch(()=>{});
+    return;
+  }
+  if(document.body.classList.contains("fs")){ setFsClass(false); return; }  // 样式全屏再点即退出
+  const el = document.documentElement;
+  if(el.requestFullscreen){
+    // iOS Safari 不支持普通元素全屏，失败就退回「样式全屏」
+    el.requestFullscreen().catch(()=>setFsClass(true));
+  } else {
+    setFsClass(true);
+  }
 }
+
+/* 样式全屏：铺满可视区，翻页/缩放逻辑保持不变 */
+function setFsClass(on){
+  document.body.classList.toggle("fs", on);
+  const h = slideHeight();
+  S.slideEls.forEach(el=>{ el.style.height = h + "px"; });
+  stage.scrollTo({top: Math.max(0, S.idx) * h, behavior: "auto"});
+}
+
+document.addEventListener("fullscreenchange", ()=>{
+  const on = !!document.fullscreenElement;
+  document.body.classList.toggle("fs", on);
+  const h = slideHeight();
+  S.slideEls.forEach(el=>{ el.style.height = h + "px"; });
+  stage.scrollTo({top: Math.max(0, S.idx) * h, behavior: "auto"});
+});
 
 /* 滚动位置 → 当前索引（不用 scroll 事件直接改 UI，节流到帧） */
 let scrollTick = null;
@@ -604,6 +698,8 @@ async function init(){
   S.tag = qp.get("tag") || "";
   S.order = qp.get("order") === "rand" ? "rand" : "seq";
   S.q = qp.get("q") || "";
+  const qpSeed = parseInt(qp.get("seed") || "", 10);
+  S.seed = S.order === "rand" ? (Number.isFinite(qpSeed) && qpSeed > 0 ? qpSeed : newSeed()) : 0;
   [...$("kindSeg").children].forEach(b=>b.classList.toggle("on", b.dataset.kind === S.kind));
   [...$("orderSeg").children].forEach(b=>b.classList.toggle("on", b.dataset.order === S.order));
 

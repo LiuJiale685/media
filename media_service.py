@@ -178,6 +178,44 @@ def _build_clause(tag: str, kind: str, q: str, since: str | None = None,
     return ("WHERE " + " AND ".join(where)) if where else "", args
 
 
+RAND_MULT = 2654435761        # 斐波那契散列乘数
+RAND_MOD = 2147483647         # 梅森素数：每步乘积都留在 int64 内，不触发 SQLite 浮点降级
+
+
+def _rand_key_expr(seed: int) -> str:
+    """组键 → 稳定伪随机序值。
+
+    三步混合（乘散列 → 平方 → 乘 seed）：
+      · 同 seed 跨页一致，可以直接交给 SQL 的 ORDER BY / LIMIT / OFFSET 分页；
+      · seed 是乘进去的而不是加进去的，换 seed 得到的是真正重排，而不是整体平移。
+    """
+    key = f"(ABS({_group_key_expr()}) % {RAND_MOD})"
+    h1 = f"(({key} * {RAND_MULT}) % {RAND_MOD})"
+    h2 = f"((({h1}) * ({h1})) % {RAND_MOD})"
+    return f"(({h2} * {int(seed) % RAND_MOD}) % {RAND_MOD})"
+
+
+def _group_key_expr() -> str:
+    """组键：组消息用 grouped_id*2+1，单条消息用 msg_id*2，避免两类 id 撞在一起。"""
+    return "COALESCE(f.grouped_id * 2 + 1, f.msg_id * 2)"
+
+
+def _rand_val(key: int, seed: int) -> int:
+    h = (abs(int(key)) % RAND_MOD * RAND_MULT) % RAND_MOD
+    h = (h * h) % RAND_MOD
+    return (h * (int(seed) % RAND_MOD)) % RAND_MOD
+
+
+def rand_group_key(item: dict, seed: int) -> tuple:
+    """与 _rand_key_expr 对齐的 Python 版随机排序键（组整体打乱、组内保持原序）。"""
+    gid = item.get("grouped_id")
+    try:
+        key = int(gid) * 2 + 1 if gid else int(item.get("msg_id") or 0) * 2
+    except (TypeError, ValueError):
+        key = 0
+    return (_rand_val(key, seed), key)
+
+
 def _query_library(lib: dict, tag: str, kind: str, q: str,
                    since: str | None = None, until: str | None = None,
                    limit: int | None = None, offset: int = 0,
@@ -185,7 +223,8 @@ def _query_library(lib: dict, tag: str, kind: str, q: str,
                    msg_id: int | None = None,
                    dedupe: bool = False,
                    collection: str | None = None,
-                   include_hidden: bool = False) -> tuple[int, list[dict]]:
+                   include_hidden: bool = False,
+                   rand_seed: int | None = None) -> tuple[int, list[dict]]:
     """查单个库：(匹配总数, 本页行)。limit=None 时只取总数。"""
     db_path = ml.library_db_path(lib)
     if not db_path.exists():
@@ -214,6 +253,12 @@ def _query_library(lib: dict, tag: str, kind: str, q: str,
             cond = f"WHERE ({where}) AND {rep}" if where else f"WHERE {rep}"
             coll_expr = ("(SELECT GROUP_CONCAT(cf.collection_id, ',') FROM collection_files cf "
                          "WHERE cf.sha256=f.sha256)" if has_coll else "NULL")
+            if rand_seed is None:
+                order_by = f"f.date {order}, f.msg_id {order}"
+            else:
+                # 组整体打乱：同一组键落在一起，组内仍按时间
+                order_by = (f"{_rand_key_expr(rand_seed)}, {_group_key_expr()}, "
+                            f"f.date {order}, f.msg_id {order}")
             sql = (f"SELECT f.sha256,f.path,f.name,f.size,f.duration,f.mime,f.kind,f.msg_id,f.grouped_id,"
                    f"f.caption,f.tags,f.date,{_meta_select(conn)}{gone} AS remote_deleted,"
                    f"{hidden_col} AS hidden,"
@@ -223,7 +268,7 @@ def _query_library(lib: dict, tag: str, kind: str, q: str,
                    f"WHERE ft.sha256=f.sha256) AS tag_union,"
                    f"{coll_expr} AS collection_union "
                    f"FROM files f {cond if dedupe else clause} "
-                   f"ORDER BY f.date {order}, f.msg_id {order} LIMIT ? OFFSET ?")
+                   f"ORDER BY {order_by} LIMIT ? OFFSET ?")
             sql_args = args + args if dedupe else args
             rows = conn.execute(sql, sql_args + [limit, offset]).fetchall()
     finally:
@@ -313,10 +358,11 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
                since: str | None = None, until: str | None = None,
                order: str = "desc", grouped_id: int | None = None,
                msg_id: int | None = None, collection: str | None = None,
-               include_hidden: bool = False) -> dict:
+               include_hidden: bool = False, seed: int | None = None) -> dict:
     lib, is_all = resolve_library(library)
     since, until = date_bounds(since, until)
     desc = order != "asc"
+    rand_seed = int(seed) if seed is not None else None
     libs = online_libraries() if is_all else [lib]
     if not _restore_running():
         for l in libs:
@@ -342,10 +388,18 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
                                      limit=offset + per, desc=desc,
                                      grouped_id=grouped_id, msg_id=msg_id,
                                      dedupe=dedupe, collection=collection,
-                                     include_hidden=include_hidden)
+                                     include_hidden=include_hidden,
+                                     rand_seed=rand_seed)
             merged.extend(_enrich(rows, l))
-        merged.sort(key=lambda it: ((it.get("date") or ""), (it.get("msg_id") or 0)),
-                    reverse=desc)
+        if rand_seed is None:
+            merged.sort(key=lambda it: ((it.get("date") or ""), (it.get("msg_id") or 0)),
+                        reverse=desc)
+        else:
+            # 先按时间排好组内顺序，再稳定地按（随机键, 组键）重排：
+            # 组整体打乱，组内仍是原时间序
+            merged.sort(key=lambda it: ((it.get("date") or ""), (it.get("msg_id") or 0)),
+                        reverse=desc)
+            merged.sort(key=lambda it: rand_group_key(it, rand_seed))
         items = merged[offset:offset + per]
     else:
         total, _ = _query_library(lib, tag, kind, q, since, until,
@@ -358,7 +412,8 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
                                  limit=per, offset=(page - 1) * per, desc=desc,
                                  grouped_id=grouped_id, msg_id=msg_id,
                                  dedupe=dedupe, collection=collection,
-                                 include_hidden=include_hidden)
+                                 include_hidden=include_hidden,
+                                 rand_seed=rand_seed)
         items = _enrich(rows, lib)
 
     return {"total": total, "page": page, "per": per, "pages": pages, "items": items}
@@ -2486,6 +2541,11 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.send_error_json("grouped_id/msg_id 必须是整数")
                 return
+            seed_raw = query.get("seed", [""])[0]
+            try:
+                seed = int(seed_raw) if seed_raw not in ("", "null") else None
+            except ValueError:
+                seed = None
             self.send_json({
                 "ok": True,
                 **list_files(lib_param, page, per, query.get("tag", [""])[0],
@@ -2496,7 +2556,8 @@ class Handler(BaseHTTPRequestHandler):
                              grouped_id=gid, msg_id=mid,
                              collection=query.get("collection", [""])[0] or None,
                              include_hidden=query.get("include_hidden", ["0"])[0]
-                             in ("1", "true", "yes")),
+                             in ("1", "true", "yes"),
+                             seed=seed),
             })
             return
         if path == "/api/group-neighbors":
