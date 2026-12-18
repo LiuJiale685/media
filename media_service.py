@@ -180,6 +180,7 @@ def _build_clause(tag: str, kind: str, q: str, since: str | None = None,
 
 RAND_MULT = 2654435761        # 斐波那契散列乘数
 RAND_MOD = 2147483647         # 梅森素数：每步乘积都留在 int64 内，不触发 SQLite 浮点降级
+GROUP_KEY_MOD = 1000000007    # 组键归一化模数：先取模再乘 2，避免 63 位 id 溢出 int64
 
 
 def _rand_key_expr(seed: int) -> str:
@@ -196,8 +197,14 @@ def _rand_key_expr(seed: int) -> str:
 
 
 def _group_key_expr() -> str:
-    """组键：组消息用 grouped_id*2+1，单条消息用 msg_id*2，避免两类 id 撞在一起。"""
-    return "COALESCE(f.grouped_id * 2 + 1, f.msg_id * 2)"
+    """组键：组消息用 grouped_id*2+1，单条消息用 msg_id*2，避免两类 id 撞在一起。
+
+    先对 id 取模再乘 2：导入库的 grouped_id 是 63 位负数，直接 *2 会溢出 int64
+    并被 SQLite 降级成浮点，使所有组的随机键塌成同一个值（随机退化为只打乱组内）。
+    """
+    gid = f"(ABS(f.grouped_id) % {GROUP_KEY_MOD}) * 2 + 1"
+    mid = f"(ABS(f.msg_id) % {GROUP_KEY_MOD}) * 2"
+    return f"COALESCE({gid}, {mid})"
 
 
 def _rand_val(key: int, seed: int) -> int:
@@ -210,7 +217,10 @@ def rand_group_key(item: dict, seed: int) -> tuple:
     """与 _rand_key_expr 对齐的 Python 版随机排序键（组整体打乱、组内保持原序）。"""
     gid = item.get("grouped_id")
     try:
-        key = int(gid) * 2 + 1 if gid else int(item.get("msg_id") or 0) * 2
+        if gid:
+            key = (abs(int(gid)) % GROUP_KEY_MOD) * 2 + 1
+        else:
+            key = (abs(int(item.get("msg_id") or 0)) % GROUP_KEY_MOD) * 2
     except (TypeError, ValueError):
         key = 0
     return (_rand_val(key, seed), key)

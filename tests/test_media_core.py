@@ -2416,6 +2416,78 @@ class MetaExposeTest(unittest.TestCase):
         self.assertNotIn("width", cols)  # 读路径没偷偷建列
 
 
+class RandomOrderTest(unittest.TestCase):
+    """随机排序：组整体重排、组内保序、跨页稳定。
+
+    导入库的 grouped_id 是 63 位负数，组键必须先在 SQL 里取模再乘 2，
+    否则溢出 int64 被降级成浮点，所有组塌成同一随机键，随机退化成只打乱组内。
+    """
+
+    GIDS = [-4611686022627585118 + i for i in range(4)]  # 导入器风格的负数组 id
+
+    def _seed(self, td: str) -> None:
+        conn = mlib.open_b_db(Path(td) / "media.sqlite")
+        mid = 1
+        for gid in self.GIDS:
+            for _ in range(3):
+                conn.execute(
+                    "INSERT INTO files(sha256,path,name,size,mime,kind,msg_id,grouped_id,"
+                    "caption,tags,date,mtime,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"{mid}" * 8, f"media/{mid}.jpg", f"{mid}.jpg", 10, "image/jpeg",
+                     "photo", mid, gid, "", "", f"2026-01-{mid:02d}T00:00:00+00:00", 0,
+                     f"2026-01-{mid:02d}T00:00:00+00:00"))
+                mid += 1
+        conn.commit()
+        conn.close()
+
+    def _run(self, td, **kw):
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": td}
+        with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
+            return srv.list_files("tmp", kw.pop("page", 1), kw.pop("per", 60), "", "", "", **kw)
+
+    def test_groups_shuffled_between_seeds(self):
+        """不同 seed 下，组块的出现顺序应当不同（组间确实被打乱）。"""
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            orders = []
+            for seed in (11, 22, 33, 44):
+                items = self._run(td, seed=seed)["items"]
+                block = []
+                for it in items:
+                    if not block or block[-1] != it["grouped_id"]:
+                        block.append(it["grouped_id"])
+                orders.append(tuple(block))
+        self.assertGreater(len(set(orders)), 1, "所有 seed 的组顺序都一样，随机没生效")
+
+    def test_group_members_stay_contiguous_and_in_date_order(self):
+        """组不被拆散，且组内保持时间序。"""
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            items = self._run(td, seed=7)["items"]
+        seen = []
+        for it in items:
+            gid = it["grouped_id"]
+            if not seen or seen[-1][0] != gid:
+                seen.append([gid, []])
+            seen[-1][1].append(it["msg_id"])
+        self.assertEqual(len(seen), len(self.GIDS))  # 4 组各占一段连续区间
+        for gid, mids in seen:
+            # 默认 order=desc，组内按时间倒序
+            self.assertEqual(mids, sorted(mids, reverse=True), f"组 {gid} 内顺序被打乱")
+
+    def test_paging_is_stable_across_pages(self):
+        """同 seed 分页拼接结果与一次性取全量一致。"""
+        with tempfile.TemporaryDirectory() as td:
+            self._seed(td)
+            full = [x["msg_id"] for x in self._run(td, per=60, seed=42)["items"]]
+            paged = []
+            for page in range(1, 7):   # 12 条 / 每页 2 条 = 6 页
+                paged += [x["msg_id"] for x in self._run(td, page=page, per=2, seed=42)["items"]]
+        self.assertEqual(paged, full)
+
+
+
 
 # --------------------------------------------------------------------------- #
 # 导出 / 删除内核（方案 docs/plans/导出与删除方案.md §4 P1）
