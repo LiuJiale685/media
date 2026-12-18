@@ -180,31 +180,32 @@ def _build_clause(tag: str, kind: str, q: str, since: str | None = None,
 
 RAND_MULT = 2654435761        # 斐波那契散列乘数
 RAND_MOD = 2147483647         # 梅森素数：每步乘积都留在 int64 内，不触发 SQLite 浮点降级
-GROUP_KEY_MOD = 1000000007    # 组键归一化模数：先取模再乘 2，避免 63 位 id 溢出 int64
+FILE_KEY_MOD = 1000000007     # 文件键归一化模数，避免 63 位 id 溢出 int64
 
 
 def _rand_key_expr(seed: int) -> str:
-    """组键 → 稳定伪随机序值。
+    """文件键 → 稳定伪随机序值。
+
+    按「单个文件」随机：同一目录/相册里的文件各自拿到独立随机值，互不粘连，
+    这样选了父标签后整棵子树的叶子文件是混在一起打散的。
 
     三步混合（乘散列 → 平方 → 乘 seed）：
       · 同 seed 跨页一致，可以直接交给 SQL 的 ORDER BY / LIMIT / OFFSET 分页；
       · seed 是乘进去的而不是加进去的，换 seed 得到的是真正重排，而不是整体平移。
     """
-    key = f"(ABS({_group_key_expr()}) % {RAND_MOD})"
+    key = f"({_file_key_expr()})"
     h1 = f"(({key} * {RAND_MULT}) % {RAND_MOD})"
     h2 = f"((({h1}) * ({h1})) % {RAND_MOD})"
     return f"(({h2} * {int(seed) % RAND_MOD}) % {RAND_MOD})"
 
 
-def _group_key_expr() -> str:
-    """组键：组消息用 grouped_id*2+1，单条消息用 msg_id*2，避免两类 id 撞在一起。
+def _file_key_expr() -> str:
+    """文件键：msg_id 在库内唯一，直接作为每行的随机种子输入。
 
-    先对 id 取模再乘 2：导入库的 grouped_id 是 63 位负数，直接 *2 会溢出 int64
-    并被 SQLite 降级成浮点，使所有组的随机键塌成同一个值（随机退化为只打乱组内）。
+    先取模：导入库的 id 是毫秒时间戳量级，Telegram 的 msg_id 也很大，
+    不取模会让后续乘散列溢出 int64 并被 SQLite 降级成浮点。
     """
-    gid = f"(ABS(f.grouped_id) % {GROUP_KEY_MOD}) * 2 + 1"
-    mid = f"(ABS(f.msg_id) % {GROUP_KEY_MOD}) * 2"
-    return f"COALESCE({gid}, {mid})"
+    return f"(ABS(COALESCE(f.msg_id, 0)) % {FILE_KEY_MOD})"
 
 
 def _rand_val(key: int, seed: int) -> int:
@@ -213,17 +214,17 @@ def _rand_val(key: int, seed: int) -> int:
     return (h * (int(seed) % RAND_MOD)) % RAND_MOD
 
 
-def rand_group_key(item: dict, seed: int) -> tuple:
-    """与 _rand_key_expr 对齐的 Python 版随机排序键（组整体打乱、组内保持原序）。"""
-    gid = item.get("grouped_id")
+def rand_file_key(item: dict, seed: int) -> tuple:
+    """与 _rand_key_expr 对齐的 Python 版随机排序键（逐文件随机）。
+
+    末尾带上 library_id / msg_id，保证多库聚合时全序确定、不随查询顺序抖动。
+    """
     try:
-        if gid:
-            key = (abs(int(gid)) % GROUP_KEY_MOD) * 2 + 1
-        else:
-            key = (abs(int(item.get("msg_id") or 0)) % GROUP_KEY_MOD) * 2
+        key = abs(int(item.get("msg_id") or 0)) % FILE_KEY_MOD
     except (TypeError, ValueError):
         key = 0
-    return (_rand_val(key, seed), key)
+    return (_rand_val(key, seed), key, str(item.get("library_id") or ""),
+            item.get("msg_id") or 0)
 
 
 def _query_library(lib: dict, tag: str, kind: str, q: str,
@@ -266,9 +267,8 @@ def _query_library(lib: dict, tag: str, kind: str, q: str,
             if rand_seed is None:
                 order_by = f"f.date {order}, f.msg_id {order}"
             else:
-                # 组整体打乱：同一组键落在一起，组内仍按时间
-                order_by = (f"{_rand_key_expr(rand_seed)}, {_group_key_expr()}, "
-                            f"f.date {order}, f.msg_id {order}")
+                # 逐文件打乱：每个文件独立一个随机序值，组/目录不再成块粘连
+                order_by = f"{_rand_key_expr(rand_seed)}, f.msg_id {order}"
             sql = (f"SELECT f.sha256,f.path,f.name,f.size,f.duration,f.mime,f.kind,f.msg_id,f.grouped_id,"
                    f"f.caption,f.tags,f.date,{_meta_select(conn)}{gone} AS remote_deleted,"
                    f"{hidden_col} AS hidden,"
@@ -405,11 +405,8 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
             merged.sort(key=lambda it: ((it.get("date") or ""), (it.get("msg_id") or 0)),
                         reverse=desc)
         else:
-            # 先按时间排好组内顺序，再稳定地按（随机键, 组键）重排：
-            # 组整体打乱，组内仍是原时间序
-            merged.sort(key=lambda it: ((it.get("date") or ""), (it.get("msg_id") or 0)),
-                        reverse=desc)
-            merged.sort(key=lambda it: rand_group_key(it, rand_seed))
+            # 逐文件随机：按（随机键, 文件键, 库, msg_id）整体重排，多库也得到确定全序
+            merged.sort(key=lambda it: rand_file_key(it, rand_seed))
         items = merged[offset:offset + per]
     else:
         total, _ = _query_library(lib, tag, kind, q, since, until,

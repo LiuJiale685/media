@@ -2417,10 +2417,10 @@ class MetaExposeTest(unittest.TestCase):
 
 
 class RandomOrderTest(unittest.TestCase):
-    """随机排序：组整体重排、组内保序、跨页稳定。
+    """随机排序：逐文件打散、跨页稳定。
 
-    导入库的 grouped_id 是 63 位负数，组键必须先在 SQL 里取模再乘 2，
-    否则溢出 int64 被降级成浮点，所有组塌成同一随机键，随机退化成只打乱组内。
+    随机粒度为「单个文件」：同一目录/相册的成员各自独立排序，不再成块粘连，
+    因此选父标签时整棵子树的叶子文件是混在一起随机的。
     """
 
     GIDS = [-4611686022627585118 + i for i in range(4)]  # 导入器风格的负数组 id
@@ -2446,35 +2446,29 @@ class RandomOrderTest(unittest.TestCase):
         with mock.patch.object(mlib, "load_libraries", return_value=([lib], "tmp")):
             return srv.list_files("tmp", kw.pop("page", 1), kw.pop("per", 60), "", "", "", **kw)
 
-    def test_groups_shuffled_between_seeds(self):
-        """不同 seed 下，组块的出现顺序应当不同（组间确实被打乱）。"""
+    def test_files_shuffled_between_seeds(self):
+        """不同 seed 下文件顺序应当不同（随机确实生效）。"""
         with tempfile.TemporaryDirectory() as td:
             self._seed(td)
             orders = []
             for seed in (11, 22, 33, 44):
-                items = self._run(td, seed=seed)["items"]
-                block = []
-                for it in items:
-                    if not block or block[-1] != it["grouped_id"]:
-                        block.append(it["grouped_id"])
-                orders.append(tuple(block))
-        self.assertGreater(len(set(orders)), 1, "所有 seed 的组顺序都一样，随机没生效")
+                orders.append(tuple(x["msg_id"] for x in self._run(td, seed=seed)["items"]))
+        self.assertGreater(len(set(orders)), 1, "所有 seed 的顺序都一样，随机没生效")
 
-    def test_group_members_stay_contiguous_and_in_date_order(self):
-        """组不被拆散，且组内保持时间序。"""
+    def test_group_members_are_scattered(self):
+        """同一组的文件被打散到不同位置，不再成块粘连。"""
         with tempfile.TemporaryDirectory() as td:
             self._seed(td)
-            items = self._run(td, seed=7)["items"]
-        seen = []
-        for it in items:
-            gid = it["grouped_id"]
-            if not seen or seen[-1][0] != gid:
-                seen.append([gid, []])
-            seen[-1][1].append(it["msg_id"])
-        self.assertEqual(len(seen), len(self.GIDS))  # 4 组各占一段连续区间
-        for gid, mids in seen:
-            # 默认 order=desc，组内按时间倒序
-            self.assertEqual(mids, sorted(mids, reverse=True), f"组 {gid} 内顺序被打乱")
+            scattered = False
+            for seed in (7, 13, 21, 42):
+                items = self._run(td, seed=seed)["items"]
+                pos = {}
+                for i, it in enumerate(items):
+                    pos.setdefault(it["grouped_id"], []).append(i)
+                for idxs in pos.values():
+                    if idxs[-1] - idxs[0] + 1 != len(idxs):
+                        scattered = True
+            self.assertTrue(scattered, "所有 seed 下同组文件都严格连续，组仍未被拆散")
 
     def test_paging_is_stable_across_pages(self):
         """同 seed 分页拼接结果与一次性取全量一致。"""

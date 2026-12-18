@@ -101,6 +101,8 @@ function appendSlides(count, offset){
 
 function rebuildGroups(){
   S.groups = [];
+  // 随机模式是逐文件混排，没有「组」：不建组，换组按钮置灰、组内缩略图条隐藏
+  if(S.order === "rand") return;
   S.items.forEach((it, i)=>{
     const k = it.grouped_id ? "g:" + it.grouped_id : "m:" + it.msg_id + ":" + it.library_id;
     const last = S.groups[S.groups.length - 1];
@@ -189,6 +191,7 @@ async function step(delta){
 
 async function stepGroup(delta){
   if(S.idx < 0) return;
+  if(S.order === "rand"){ say("随机模式下不分组，已按文件逐个混排"); return; }
   const gi = groupOf(S.idx);
   let target = gi + delta;
   if(target >= S.groups.length){
@@ -223,7 +226,12 @@ function renderCurrent(){
   updateCount();
   $("btnPrev").disabled = S.idx <= 0;
   $("btnNext").disabled = S.idx >= S.items.length - 1 && !S.hasMore;
-  $("btnPrevG").disabled = groupOf(S.idx) <= 0;
+  // 换组只在顺序模式下有意义（随机是逐文件混排）
+  const canGroup = S.order !== "rand";
+  $("btnPrevG").disabled = !canGroup || groupOf(S.idx) <= 0;
+  $("btnNextG").disabled = !canGroup;
+  $("btnPrevG").title = canGroup ? "上一组（PgUp）" : "随机模式下不分组";
+  $("btnNextG").title = canGroup ? "下一组（PgDn）" : "随机模式下不分组";
   if(!it){
     $("empty").style.display = "";
     strip.style.display = "none";

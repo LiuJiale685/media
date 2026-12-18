@@ -20,7 +20,7 @@
   <select id="tagSelect" class="tagpick"><option value="">全部标签</option></select>
   <div class="seg" id="orderSeg">
     <button type="button" data-order="seq" class="on" title="按时间顺序，同组连看">顺序</button>
-    <button type="button" data-order="rand" title="打乱顺序（组内仍连续）">随机</button>
+    <button type="button" data-order="rand" title="逐文件随机打乱（不分组）">随机</button>
   </div>
   <span class="cnt" id="cnt"></span>
   <span style="flex:1"></span>
@@ -57,7 +57,7 @@
 </div>
 
 <div class="photo-hint">
-  点击画面隐藏/显示菜单 · ↑↓ / 滚轮 上下张 · PgUp/PgDn 换组 · 双击逐档放大（放大后拖动浏览，再双击还原）· F 全屏 · Esc 返回
+  点击画面隐藏/显示菜单 · ↑↓ / 滚轮 上下张 · PgUp/PgDn 换组（顺序模式）· 双击逐档放大（放大后拖动浏览，再双击还原）· F 全屏 · Esc 返回
 </div>
 <div class="photo-empty" id="empty" style="display:none">这里没有可浏览的内容</div>
 <div class="photo-toast" id="toast"></div>
