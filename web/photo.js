@@ -17,9 +17,24 @@ const S = {
   library: "", kind: "", tag: "", order: "seq", q: "",
   items: [], page: 0, pages: 0, total: 0, hasMore: false, loading: false,
   groups: [], idx: -1, zoom: 1, tx: 0, ty: 0,
-  seed: 0,
+  seed: 0, muted: true,
   collections: [], stripFor: "", slideEls: [], playingEl: -1, gen: 0,
 };
+
+/* 声音是整页的全局开关：切换视频不重置，且记住上次选择 */
+const MUTE_KEY = "photo.muted";
+try{ S.muted = localStorage.getItem(MUTE_KEY) !== "0"; }catch(e){ /* 隐私模式忽略 */ }
+
+function saveMuted(){
+  try{ localStorage.setItem(MUTE_KEY, S.muted ? "1" : "0"); }catch(e){ /* 忽略 */ }
+}
+
+/* 把全局声音状态套到一个 video 上；改成有声时顺手尝试继续播放 */
+function applyMuted(v){
+  if(!v) return;
+  v.muted = S.muted;
+  if(!S.muted && v.paused) v.play().catch(()=>{});
+}
 
 const stage = $("stage"), strip = $("strip");
 
@@ -135,8 +150,9 @@ function slideContent(it){
   if(it.kind === "video" || it.kind === "animation"){
     const poster = it.thumb ? ` poster="${it.thumb}"` : "";
     // 不用原生 controls：切视频时弹出的进度条/暂停键很打断节奏，改用底部自定义控制条
+    // muted 属性先按全局开关落好，避免切到新视频时先响一下
     return `<video class="pmedia" src="${it.url}"${poster}
-      disablepictureinpicture playsinline preload="metadata" muted loop></video>`;
+      disablepictureinpicture playsinline preload="metadata"${S.muted ? " muted" : ""} loop></video>`;
   }
   if(isPicture(it)) return `<img src="${it.url}" alt="">`;
   if(it.kind === "text") return `<div class="pnote" style="max-width:760px;padding:0 24px;line-height:1.9;color:#cfd8e6;white-space:pre-wrap">${escapeHtml(it.caption || "（空文本）")}</div>`;
@@ -245,7 +261,7 @@ function renderCurrent(){
     if(pv && !pv.paused) pv.pause();
   }
   const cv = S.slideEls[S.idx] && S.slideEls[S.idx].querySelector("video");
-  if(cv){ cv.play().catch(()=>{}); S.playingEl = S.idx; } else S.playingEl = -1;
+  if(cv){ applyMuted(cv); cv.play().catch(()=>{}); S.playingEl = S.idx; } else S.playingEl = -1;
   // 视频铺满整屏后底部让给自定义控制条，组内缩略图条先让位（⌃⌄ 仍可换组）
   document.body.classList.toggle("video-cur", it.kind === "video" || it.kind === "animation");
   syncVideoBar(cv);
@@ -276,7 +292,7 @@ function syncVideoBar(v){
   if(!v){ bar.style.display = "none"; return; }
   bar.style.display = "";
   $("vPlay").textContent = v.paused ? "▶" : "❚❚";
-  $("vMute").textContent = v.muted ? "🔇" : "🔊";
+  $("vMute").textContent = S.muted ? "🔇" : "🔊";
   $("vSeek").value = v.duration ? (v.currentTime / v.duration) * 1000 : 0;
   $("vTime").textContent = fmtTime(v.currentTime) + " / " + fmtTime(v.duration);
 }
@@ -327,9 +343,14 @@ $("vPlay").onclick = ()=>{
   if(v.paused) v.play().catch(()=>{}); else v.pause();
 };
 $("vMute").onclick = ()=>{
-  const v = currentVideo(); if(!v) return;
-  v.muted = !v.muted;
-  $("vMute").textContent = v.muted ? "🔇" : "🔊";
+  S.muted = !S.muted;              // 全局开关：后续切到的视频沿用同一状态
+  saveMuted();
+  const v = currentVideo();
+  if(v){
+    if(S.muted) v.muted = true;
+    else applyMuted(v);            // 取消静音后浏览器若暂停了，顺手续播
+  }
+  $("vMute").textContent = S.muted ? "🔇" : "🔊";
 };
 $("vFs").onclick = ()=>fullscreen();
 
