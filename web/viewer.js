@@ -1610,12 +1610,15 @@ function vCardHtml(it, keep, gidx){
   const tags = (it.tags||[]).slice(0,4).map(t=>`<span class="tag">${escapeHtml(t.split("/").pop())}</span>`).join("");
   const decBadge = done==="trashed" ? `<span class="pill err">已清理</span>`
     : done==="hidden" ? `<span class="pill warn">已隐藏</span>` : "";
+  const sha = String(it.sha256||"");
+  const shaLine = sha ? `<div class="muted" style="font-size:11px;margin-top:4px;font-family:ui-monospace,Consolas,monospace;word-break:break-all" title="${escapeHtml(sha)}">sha ${escapeHtml(sha.slice(0,16))}…</div>` : "";
   return `<div class="vcard${isKeep?" keep":""}${done?" done":""}" data-g="${gidx}" data-sha="${escapeHtml(it.sha256)}">
     <div class="vthumb">${thumb}<div class="vbadges">${isKeep?'<span class="pill ok">推荐保留</span>':""}${decBadge}</div></div>
     <div class="vmeta"><div class="t" title="${escapeHtml(it.name||'')}">${escapeHtml(it.name||'(无文件名)')}</div>
       <div class="muted" style="font-size:11.5px;margin-top:4px">${vMetaLine(it)}</div>
       <div style="margin-top:5px;min-height:16px">${tags}</div>
       <div class="muted" style="font-size:11px;margin-top:4px">硬链接路径 ${it.copies_paths} 条</div>
+      ${shaLine}
       <div class="vctl">
         <label class="chk-inline"><input type="radio" name="keep-${gidx}" value="${escapeHtml(it.sha256)}" ${isKeep?"checked":""}> 保留</label>
         <label class="chk-inline"><input type="checkbox" name="hide-${gidx}" value="${escapeHtml(it.sha256)}"> 隐藏</label>
