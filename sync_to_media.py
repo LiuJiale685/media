@@ -6,7 +6,7 @@
   - B 库 media.sqlite：媒体业务（state/archive_id/tags/缩略图/归档账本）。
 新下载只落 A，媒体浏览页在同步前看不到（已接受的新鲜度延迟）。
 
-本工具两个子命令：
+本工具三个子命令：
 
     python sync_to_media.py split [库]
         一次性把旧单库（含 state/tags 等业务列的 index.sqlite）拆成
@@ -15,6 +15,11 @@
     python sync_to_media.py sync [库] [--dry-run]
         按 path 主键幂等 upsert A 身份行 → B；新增行把 caption 标签作为初始 tags。
         输出「新增/更新/跳过/冲突」对账摘要。失败整批重跑幂等。
+
+    python sync_to_media.py ingest <下载暂存目录> [--library 库] [--dry-run] [--no-move]
+        下载端与媒体库分目录后的回灌：把下载暂存目录（只含 A 库与文件）里的新文件、
+        缩略图按相对路径搬进媒体库，并补 B 行、messages.jsonl、deleted_messages。
+        幂等：搬完后源文件消失，B 行已存在的下次直接跳过。执行前请关闭媒体服务。
 
 判重只看 A 库记录：只要 A 有记录即视为已下载，不 stat 磁盘。
 
@@ -25,6 +30,9 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -175,6 +183,257 @@ def run_sync(library: dict, *, dry_run: bool = False, log_cb=None) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# ingest：下载暂存库（A + 文件）→ 媒体库（搬文件/缩略图 + 补 B 行 + messages）
+# --------------------------------------------------------------------------- #
+MESSAGES_NAME = "messages.jsonl"
+
+
+def _read_messages(path: Path) -> dict[int, dict]:
+    """逐行读取 messages.jsonl，返回 {msg_id: record}；坏行跳过。"""
+    out: dict[int, dict] = {}
+    if not path.is_file():
+        return out
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                out[int(rec["id"])] = rec
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+def _file_sha(path: Path) -> str | None:
+    try:
+        return ml.sha256_file(path)
+    except OSError:
+        return None
+
+
+def _unique_rel(out_dir: Path, b_conn: sqlite3.Connection, rel: str, sha: str | None) -> str:
+    """同名路径被占用（磁盘或 B 库）时追加 _n；同内容可直接复用该路径。"""
+    stem = Path(rel)
+    cand = rel
+    n = 1
+    while True:
+        exists = (out_dir / cand).exists()
+        row = b_conn.execute("SELECT sha256 FROM files WHERE path=?", (cand,)).fetchone()
+        if not exists and row is None:
+            return cand
+        if sha:
+            if exists and _file_sha(out_dir / cand) == sha:
+                return cand
+            if not exists and row is not None and (row[0] or "") == sha:
+                return cand
+        cand = str(stem.with_name(f"{stem.stem}_{n}{stem.suffix}"))
+        n += 1
+
+
+def run_ingest(source: Path | str, library: dict, *, dry_run: bool = False,
+               move: bool = True, log_cb=None) -> dict:
+    """把下载暂存目录的新文件/缩略图搬进媒体库，并补 B 行与消息记录。
+
+    源目录只需有 index.sqlite(A) 与（可选的）messages.jsonl、media/、.thumbs/；
+    目标库按 path 主键幂等 upsert。规则见 docs/plans/下载与媒体目录拆分方案.md §4.4：
+      - 目标 B 已有同 path 同 sha 且文件在位 → 跳过；
+      - 同名不同内容 → 自动改名 `<stem>_n<suffix>` 后入库；
+      - 源文件缺失但目标文件在（上次搬到一半）→ 只补 B 行；
+      - 两边都没有文件 → missing，不写库。
+    move=False 时只补记录不搬文件（应急）。执行前应关闭媒体服务。
+    """
+    log = log_cb or _log
+    source = ml.normalize_lib_path(source)
+    out_dir = ml.library_out_dir(library)
+    if source == out_dir:
+        raise SystemExit("源目录与目标库相同，无需 ingest。")
+    a_path = source / ml.DB_NAME
+    if not a_path.is_file():
+        raise SystemExit(f"源 A 库不存在：{a_path}")
+
+    a_conn = sqlite3.connect(f"file:{a_path.as_posix()}?mode=ro", uri=True, timeout=10)
+    try:
+        a_cols = ml._files_columns(a_conn)
+        rows = [dict(zip(a_cols, r)) for r in
+                a_conn.execute(f"SELECT {','.join(a_cols)} FROM files")]
+        deleted = ([(r[0], r[1]) for r in
+                    a_conn.execute("SELECT msg_id, deleted_at FROM deleted_messages")]
+                   if _table_exists(a_conn, "deleted_messages") else [])
+    finally:
+        a_conn.close()
+
+    src_messages = _read_messages(source / MESSAGES_NAME)
+    dst_messages = _read_messages(out_dir / MESSAGES_NAME)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    b_conn = ml.open_b_db(out_dir / ml.MEDIA_DB_NAME)
+    summary = {"source": str(source), "library": str(out_dir), "source_rows": len(rows),
+               "added": 0, "updated": 0, "skipped": 0, "moved": 0, "renamed": 0,
+               "deduped": 0, "missing": [], "thumbs": 0, "messages": 0,
+               "deleted": 0, "dry_run": dry_run}
+    path_map: dict[str, str] = {}
+    try:
+        b_cols = ml._files_columns(b_conn)
+        shared = [c for c in a_cols if c in b_cols and c != "path"]
+        changed = 0
+        for row in rows:
+            rel = row.get("path") or ""
+            if not rel:
+                continue
+            sha = row.get("sha256") or ""
+            is_text = rel.startswith("@text/")
+            dst_file = out_dir / rel
+            src_file = source / rel
+            existing = b_conn.execute(
+                "SELECT sha256 FROM files WHERE path=?", (rel,)).fetchone()
+            same_sha = existing is not None and (existing[0] or "") == sha
+            if same_sha and (is_text or dst_file.is_file()):
+                # 目标已有同 path 同内容：暂存目录里若还留着副本就清掉，避免双份
+                if not is_text and move and src_file.is_file():
+                    summary["deduped"] += 1
+                    if not dry_run:
+                        try:
+                            src_file.unlink()
+                        except OSError:
+                            pass
+                else:
+                    summary["skipped"] += 1
+                continue
+
+            target_rel = rel
+            if existing is not None and not same_sha:
+                target_rel = _unique_rel(out_dir, b_conn, rel, sha)
+            dst_file = out_dir / target_rel
+
+            if not is_text:
+                if src_file.is_file():
+                    same_at_dst = (dst_file.is_file() and sha
+                                   and _file_sha(dst_file) == sha)
+                    if same_at_dst:
+                        # 目标已有同内容：不重复占空间，删掉暂存副本
+                        summary["deduped"] += 1
+                        if move and not dry_run:
+                            try:
+                                src_file.unlink()
+                            except OSError:
+                                pass
+                    else:
+                        if dst_file.exists():
+                            target_rel = _unique_rel(out_dir, b_conn, target_rel, sha)
+                            dst_file = out_dir / target_rel
+                        if not dry_run:
+                            dst_file.parent.mkdir(parents=True, exist_ok=True)
+                            if move:
+                                try:  # 同卷秒级移动；跨卷退化为复制后删除
+                                    os.replace(src_file, dst_file)
+                                except OSError:
+                                    shutil.move(str(src_file), str(dst_file))
+                        summary["moved"] += 1
+                        if target_rel != rel:
+                            summary["renamed"] += 1
+                        path_map[rel] = target_rel
+                elif dst_file.is_file():
+                    pass  # 上次已搬完、只差记账
+                else:
+                    summary["missing"].append(rel)
+                    continue
+
+            action = "updated" if (existing is not None and target_rel == rel) else "added"
+            summary[action] += 1
+            if action == "added" or target_rel != rel:
+                path_map[rel] = target_rel
+            if dry_run:
+                continue
+
+            if action == "added":
+                cols = ["path", *shared, "state", "source"]
+                vals = [target_rel, *[row.get(c) for c in shared],
+                        ml.FILE_STATE_LOCAL, ml.SOURCE_TELEGRAM]
+                b_conn.execute(
+                    f"INSERT OR REPLACE INTO files({','.join(cols)}) "
+                    f"VALUES({','.join('?' * len(cols))})", vals)
+                _seed_tags_from_caption(b_conn, sha, row.get("caption"))
+            else:
+                b_conn.execute(
+                    f"UPDATE files SET {','.join(f'{c}=?' for c in shared)} WHERE path=?",
+                    [row.get(c) for c in shared] + [target_rel])
+
+            if sha and not is_text:
+                thumb_src = ml.thumb_path(source, sha)
+                thumb_dst = ml.thumb_path(out_dir, sha)
+                if thumb_src.is_file():
+                    if thumb_dst.exists():
+                        try:
+                            thumb_src.unlink()
+                        except OSError:
+                            pass
+                    else:
+                        thumb_dst.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.replace(thumb_src, thumb_dst)
+                        except OSError:
+                            shutil.move(str(thumb_src), str(thumb_dst))
+                    summary["thumbs"] += 1
+
+            changed += 1
+            if changed % 50 == 0:
+                b_conn.commit()
+
+        for msg_id, deleted_at in deleted:
+            seen = b_conn.execute(
+                "SELECT 1 FROM deleted_messages WHERE msg_id=?", (msg_id,)).fetchone()
+            if seen is not None:
+                continue
+            if dry_run:
+                summary["deleted"] += 1
+                continue
+            b_conn.execute(
+                "INSERT OR IGNORE INTO deleted_messages(msg_id, deleted_at) VALUES(?,?)",
+                (msg_id, deleted_at))
+            summary["deleted"] += 1
+
+        new_msgs = sorted(mid for mid in src_messages if mid not in dst_messages)
+        if new_msgs and not dry_run:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with (out_dir / MESSAGES_NAME).open("a", encoding="utf-8") as fh:
+                for mid in new_msgs:
+                    rec = dict(src_messages[mid])
+                    info = rec.get("file")
+                    if isinstance(info, dict):
+                        old_rel = info.get("path")
+                        if old_rel in path_map:
+                            info = dict(info)
+                            info["path"] = path_map[old_rel]
+                            rec["file"] = info
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        summary["messages"] = len(new_msgs)
+
+        if dry_run:
+            b_conn.rollback()
+        else:
+            b_conn.commit()
+    finally:
+        b_conn.close()
+
+    log(f"\n===== 下载目录回灌{'（预演）' if dry_run else ''} =====")
+    log(f"源：{source}")
+    log(f"库：{out_dir}")
+    log(f"源 A 记录：{summary['source_rows']}  新增：{summary['added']}  "
+        f"更新：{summary['updated']}  跳过：{summary['skipped']}")
+    log(f"搬文件：{summary['moved']}（改名 {summary['renamed']}，同内容清理 "
+        f"{summary['deduped']}）  缩略图：{summary['thumbs']}  "
+        f"消息：{summary['messages']}  云端已删：{summary['deleted']}")
+    if summary["missing"]:
+        log(f"缺文件跳过：{len(summary['missing'])} 条")
+        for rel in summary["missing"][:10]:
+            log(f"  [缺文件] {rel}")
+    if dry_run:
+        log("--dry-run：未写入任何变更、未搬任何文件")
+    return summary
+
+
+# --------------------------------------------------------------------------- #
 # split：旧单库 index.sqlite → A（身份行）+ B（业务行/业务表）一次性拆分
 # --------------------------------------------------------------------------- #
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -305,12 +564,21 @@ def main() -> None:
     p_sync.add_argument("--dry-run", action="store_true", help="只报告不写入")
     p_sp = sub.add_parser("split", help="旧单库 index.sqlite → A 身份库 + B 业务库（一次性）")
     p_sp.add_argument("library", nargs="?", help="库 id 或路径（默认活跃库）")
+    p_in = sub.add_parser("ingest", help="下载暂存目录 → 媒体库：搬文件/缩略图并补 B 行")
+    p_in.add_argument("source", help="下载暂存目录（含 index.sqlite、messages.jsonl）")
+    p_in.add_argument("--library", help="目标媒体库 id 或路径（默认活跃库）")
+    p_in.add_argument("--dry-run", action="store_true", help="只报告不写入、不搬文件")
+    p_in.add_argument("--no-move", action="store_true",
+                      help="只补记录不搬文件（应急，文件留在暂存目录）")
     args = ap.parse_args()
 
     cmd = args.cmd or "sync"
     if cmd == "split":
         lib = resolve_library(getattr(args, "library", None))
         run_split(lib)
+    elif cmd == "ingest":
+        lib = resolve_library(getattr(args, "library", None))
+        run_ingest(args.source, lib, dry_run=args.dry_run, move=not args.no_move)
     else:
         lib = resolve_library(getattr(args, "library", None))
         run_sync(lib, dry_run=args.dry_run)
