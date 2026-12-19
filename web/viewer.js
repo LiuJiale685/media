@@ -1621,7 +1621,7 @@ function vCardHtml(it, keep, gidx){
       ${shaLine}
       <div class="vctl">
         <label class="chk-inline"><input type="radio" name="keep-${gidx}" value="${escapeHtml(it.sha256)}" ${isKeep?"checked":""}> 保留</label>
-        <label class="chk-inline"><input type="checkbox" name="hide-${gidx}" value="${escapeHtml(it.sha256)}"> 隐藏</label>
+        <label class="chk-inline"><input type="checkbox" name="hide-${gidx}" value="${escapeHtml(it.sha256)}" ${(!isKeep && !done)?"checked":""}> 隐藏</label>
       </div>
     </div></div>`;
 }
@@ -1655,9 +1655,11 @@ function restoreVisualPicks(){
       const el = document.querySelector(`input[name="keep-${gidx}"][value="${g._keep}"]`);
       if(el) el.checked = true;
     }
-    (g._hide||[]).forEach(sha=>{
-      const el = document.querySelector(`input[name="hide-${gidx}"][value="${sha}"]`);
-      if(el) el.checked = true;
+    // 有快照就按快照精确还原（含取消勾选），没有才沿用默认的「除保留项外全勾隐藏」
+    if(!Array.isArray(g._hide)) return;
+    g.items.forEach(it=>{
+      const el = document.querySelector(`input[name="hide-${gidx}"][value="${it.sha256}"]`);
+      if(el) el.checked = g._hide.includes(it.sha256);
     });
   });
 }
@@ -1772,8 +1774,10 @@ async function applyVisual(){
       body:JSON.stringify({library_id:visualLibParam(), groups})});
     const d = await r.json();
     if(!d.ok){ toast(d.error||"应用失败"); return; }
-    toast(`已隐藏 ${d.updated||0} 个内容`);
-    await loadVisualGroups(); loadStats(); loadTags(); load();
+    await loadVisualGroups();
+    // 已处置的组默认退出列表，这里直接换出下一批待处置组
+    toast(`已隐藏 ${d.updated||0} 个内容，剩余待处置 ${vstate.pending} 组`);
+    loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); }
 }
 async function restoreVisual(){
@@ -1838,6 +1842,19 @@ $("visualClose").onclick=()=>{ stopVisualPoll(); $("visualModal").close(); };
 $("visualModal").addEventListener("click",e=>{ if(e.target===$("visualModal")){ stopVisualPoll(); $("visualModal").close(); } });
 $("visualScan").onclick=startVisualScan;
 $("visualIncludeDone").addEventListener("change",loadVisualGroups);
+/* 改「保留」项后，同组其余项同步为勾选隐藏（已处置项除外），保持 N 选 1 */
+$("visualList").addEventListener("change",e=>{
+  const t = e.target;
+  if(!(t instanceof HTMLInputElement) || t.type!=="radio" || !t.name.startsWith("keep-")) return;
+  const gidx = t.name.slice(5);
+  const g = vstate.groups[Number(gidx)];
+  if(!g) return;
+  g.items.forEach(it=>{
+    const el = document.querySelector(`input[name="hide-${gidx}"][value="${it.sha256}"]`);
+    if(!el) return;
+    el.checked = !it.decision && it.sha256 !== t.value;
+  });
+});
 $("visualApply").onclick=applyVisual;
 $("visualRestore").onclick=restoreVisual;
 $("visualTrash").onclick=openVisualTrashConfirm;

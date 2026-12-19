@@ -1992,10 +1992,15 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
             g["last_date"] = r["last_date"]
     out = []
     for gid, g in groups.items():
+        # 「已处置」= 组内至多剩一个未决定项（N 选 1 达成），且确实做过决定。
+        # 不用 all(decision)：保留项本身不写 dup_decisions（写了会被全站隐藏），
+        # 用 all() 会让刚处理完的组一直留在待处置列表里。
+        undecided = sum(1 for m in g["members"] if not m["decision"])
+        done = undecided <= 1 and undecided < len(g["members"])
         out.append({"group_id": gid, "library_id": l["id"], "library_name": l["name"],
                     "scan_id": scan_id, "members": g["members"],
                     "last_date": g["last_date"],
-                    "done": all(m["decision"] for m in g["members"])})
+                    "done": done})
     return out
 
 
