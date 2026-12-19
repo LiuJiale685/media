@@ -1447,6 +1447,142 @@ $("impStart").onclick=async ()=>{
   }catch(e){ $("impStart").disabled=false; toast("请求失败："+e.message); }
 };
 
+/* ===================== 导入下载（Telegram 回灌） =====================
+ * 与「导入文件夹」独立：源是下载端暂存目录（含 index.sqlite + media/ + .thumbs/），
+ * 后端调用 sync_to_media.run_ingest 搬文件并补 B 行；下载目录可在弹窗内修改并记住。 */
+let tgPolling = null;
+
+async function openTgImportModal(viewOnly){
+  if(!viewOnly && (!viewer.state.library || viewer.state.library==="all")){
+    toast("请先选择一个具体的库再回灌"); return;
+  }
+  $("tgLib").textContent = "目标库：" + currentLibName();
+  if(!viewOnly){
+    $("tgProgress").style.display="none"; $("tgProgress").textContent="";
+    $("tgResult").innerHTML=""; $("tgStart").disabled=false;
+  }
+  $("tgImportModal").showModal();
+  if(!$("tgDir").value){
+    try{
+      const r = await fetch("/api/telegram/status");
+      const d = await r.json();
+      if(d.source_dir) $("tgDir").value = d.source_dir;
+    }catch(e){ /* 忽略 */ }
+  }
+  if(window.__tgRunning) startTgPolling();
+}
+
+function renderTgResult(im){
+  const box = $("tgResult");
+  const s = im.summary;
+  if(!s){ box.innerHTML=""; return; }
+  let html = `<div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px">
+    <div style="font-size:13px;line-height:1.9">
+      源记录 <b>${s.source_rows||0}</b> ·
+      新增 <b>${s.added||0}</b> · 更新 <b>${s.updated||0}</b> · 跳过 <b>${s.skipped||0}</b><br>
+      搬文件 <b>${s.moved||0}</b>（改名 ${s.renamed||0}，同内容清理 ${s.deduped||0}） ·
+      缩略图 <b>${s.thumbs||0}</b> · 消息 <b>${s.messages||0}</b> · 云端已删 ${s.deleted||0}
+    </div>`;
+  const missing = s.missing || [];
+  if(missing.length){
+    html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">
+      缺文件跳过（${missing.length}）</summary>
+      <div style="font-size:12px;line-height:1.7;max-height:160px;overflow:auto;padding-left:8px">
+      ${missing.slice(0,200).map(p=>`<div>${escapeHtml(p)}</div>`).join("")}</div></details>`;
+  }
+  box.innerHTML = html + `</div>`;
+}
+
+async function pollTg(){
+  try{
+    const r = await fetch("/api/telegram/status");
+    const d = await r.json();
+    const im = d.telegram || {};
+    window.__tgRunning = im.status === "running";
+    const box = $("tgProgress");
+    if(im.status === "running"){
+      if(box){
+        box.style.display="block";
+        const p = im.progress || {};
+        const logs = im.logs || [];
+        box.textContent = (p.total ? `回灌中 ${p.done||0}/${p.total}` : (logs[logs.length-1] || "回灌中…"));
+      }
+      return;
+    }
+    clearInterval(tgPolling); tgPolling=null;
+    const st = $("tgStart"); if(st) st.disabled=false;
+    if(im.status === "error"){
+      if(box){ box.style.display="block"; box.textContent = "回灌失败：" + (im.error||"未知错误"); }
+      toast("回灌失败：" + (im.error||"未知错误"));
+      return;
+    }
+    if(im.status === "done" && im.summary){
+      if(box) box.style.display="none";
+      renderTgResult(im);
+      toast(`回灌完成：新增 ${im.summary.added||0}，搬文件 ${im.summary.moved||0}`);
+      loadStats(); loadTags(); load();
+    }
+  }catch(e){ /* 忽略轮询抖动 */ }
+}
+
+function startTgPolling(){
+  if(tgPolling) clearInterval(tgPolling);
+  tgPolling = setInterval(pollTg, 800);
+  pollTg();
+}
+
+/* 页面加载：若已有回灌在跑，自动打开弹窗接管进度 */
+(async function resumeTgIfRunning(){
+  try{
+    const r = await fetch("/api/telegram/status");
+    const d = await r.json();
+    const im = d.telegram || {};
+    if(im.status === "running"){
+      window.__tgRunning = true;
+      openTgImportModal(true);
+    }
+  }catch(e){ /* 忽略 */ }
+})();
+
+$("btnTgImport").onclick = ()=>openTgImportModal(false);
+$("tgClose").onclick = ()=>$("tgImportModal").close();
+$("tgImportModal").addEventListener("click", e=>{
+  if(e.target === $("tgImportModal")) $("tgImportModal").close();
+});
+$("tgBrowse").onclick = async ()=>{
+  $("tgBrowse").disabled = true;
+  try{
+    const r = await fetch("/api/pick-folder", {method:"POST"});
+    const d = await r.json();
+    if(d.ok && d.path) $("tgDir").value = d.path;
+    else toast("未选择目录，可手动粘贴绝对路径");
+  }catch(e){ toast("打开目录选择框失败，请手动填写路径"); }
+  finally{ $("tgBrowse").disabled = false; }
+};
+$("tgStart").onclick = async ()=>{
+  const dir = $("tgDir").value.trim();
+  if(!dir){ toast("请填写或选择下载目录"); return; }
+  $("tgStart").disabled = true;
+  $("tgProgress").style.display = "block";
+  $("tgProgress").textContent = "正在提交…";
+  $("tgResult").innerHTML = "";
+  try{
+    const r = await fetch("/api/telegram/import", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:viewer.state.library, source_dir:dir})});
+    const d = await r.json();
+    if(!d.ok){
+      $("tgStart").disabled = false;
+      $("tgProgress").style.display = "none";
+      toast(d.error || "启动回灌失败");
+      return;
+    }
+    window.__tgRunning = true;
+    $("tgDir").value = d.source_dir || dir;
+    startTgPolling();
+  }catch(e){ $("tgStart").disabled = false; toast("请求失败：" + e.message); }
+};
+
 /* ===================== 视觉判重（媒体端） =====================
  * 方案见 docs/plans/视觉判重方案.md。分组页人工勾选，默认推荐保留项，
  * 其余勾「隐藏」；动作只影响展示/移入回收站，可逆，不阻断下载、不删 A 库。 */

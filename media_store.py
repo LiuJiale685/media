@@ -309,7 +309,8 @@ def save_config(cfg: dict, path: Path | str | None = None) -> None:
 
 
 # 媒体端独占配置（libraries.json）：库列表 / 活跃库 / 归档密码。
-_MEDIA_CONFIG_KEYS = ("libraries", "active_library", "archive_password")
+_MEDIA_CONFIG_KEYS = ("libraries", "active_library", "archive_password",
+                      "telegram_source_dir")
 _config_split_done = False
 
 
@@ -351,6 +352,30 @@ def save_media_config(cfg: dict) -> None:
     """
     _migrate_config_split()
     _atomic_write(LIBRARIES_PATH, {k: cfg[k] for k in _MEDIA_CONFIG_KEYS if k in cfg})
+
+
+def get_telegram_source_dir() -> str:
+    """下载端暂存目录（Telegram 下载 → 媒体库回灌的源目录）；未配置返回空串。"""
+    return str(load_media_config().get("telegram_source_dir") or "")
+
+
+def set_telegram_source_dir(path: str) -> str:
+    """保存下载端暂存目录配置（空串表示清除），返回规范化后的路径。"""
+    text = str(path or "").strip()
+    norm = ""
+    if text:
+        target = normalize_lib_path(text)
+        if not target.is_dir():
+            raise ValueError(f"下载目录不存在或不是目录：{target}")
+        norm = str(target)
+    with _LIB_LOCK:
+        cfg = load_media_config()
+        if norm:
+            cfg["telegram_source_dir"] = norm
+        else:
+            cfg.pop("telegram_source_dir", None)
+        save_media_config(cfg)
+    return norm
 
 
 def service_config() -> dict:

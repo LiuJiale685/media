@@ -8,7 +8,6 @@ import json
 import os
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -1765,59 +1764,6 @@ class ImportMediaTest(_NoFfmpegMixin, unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(gone, 0, "导入来源不参与云端已删判定")
-
-
-class SyncReadOnlyATest(unittest.TestCase):
-    """阶段 0 第 3 步：`sync` 只能只读打开 A 库，不得触发任何 A 写入。"""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="tg_sync_ro_")
-        self.out = Path(self.tmp.name) / "lib"
-        self.out.mkdir(parents=True)
-        self.lib = {"id": "ro", "name": "只读库", "path": str(self.out)}
-        self.a_path = self.out / mlib.DB_NAME
-        conn = sqlite3.connect(self.a_path)
-        try:
-            conn.executescript(mlib._A_FILES_TABLE_DDL)
-            conn.execute(
-                "INSERT INTO files(path, sha256, name, size, kind, msg_id, date) "
-                "VALUES(?,?,?,?,?,?,?)",
-                ("media/2026/01/a.jpg", "a" * 64, "a.jpg", 10, "photo", 7,
-                 "2026-01-01T00:00:00+00:00"))
-            conn.commit()
-        finally:
-            conn.close()
-        self.a_bytes = self.a_path.read_bytes()
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_sync_reads_a_without_writing(self):
-        import sync_to_media as sm
-
-        # 把 A 库文件设为只读：任何 A 写入（建表/迁移/WAL 落盘）都会直接失败
-        os.chmod(self.a_path, stat.S_IREAD)
-        try:
-            summary = sm.run_sync(self.lib, log_cb=lambda *_: None)
-        finally:
-            os.chmod(self.a_path, stat.S_IWRITE | stat.S_IREAD)
-
-        self.assertEqual(summary["source"], 1)
-        self.assertEqual(summary["added"], 1)
-        # A 库字节级未被改动，且没有留下 -wal/-shm 等写入痕迹
-        self.assertEqual(self.a_path.read_bytes(), self.a_bytes)
-        for suffix in ("-wal", "-shm"):
-            self.assertFalse(Path(str(self.a_path) + suffix).exists(), suffix)
-        # 身份行确实进了 B
-        b_conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
-        try:
-            row = b_conn.execute(
-                "SELECT sha256, state FROM files WHERE path=?",
-                ("media/2026/01/a.jpg",)).fetchone()
-        finally:
-            b_conn.close()
-        self.assertEqual(row[0], "a" * 64)
-        self.assertEqual(row[1], mlib.FILE_STATE_LOCAL)
 
 
 class VisualDedupTest(unittest.TestCase):

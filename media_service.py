@@ -1384,6 +1384,61 @@ class ImportJob(ArchiveJob):
 IMPORT_JOB = ImportJob()
 
 
+class TelegramIngestJob(ArchiveJob):
+    """下载目录回灌任务（sync_to_media.run_ingest）：把下载端暂存目录里的
+    新文件/缩略图搬进媒体库并补 B 行。单实例串行，进度由 run_ingest 回调驱动。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.source = None        # 本次回灌的下载目录
+        self.logs: list[str] = []  # 最近若干行日志（供前端展示）
+
+    def log(self, line: str) -> None:
+        with self.lock:
+            self.logs.append(line)
+            if len(self.logs) > 200:
+                del self.logs[:len(self.logs) - 200]
+            self.message = line
+
+    def report_progress(self, done: int, total: int) -> None:
+        with self.lock:
+            self.progress = {"done": done, "total": total}
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"status": self.status, "message": self.message,
+                    "error": self.error, "progress": dict(self.progress),
+                    "summary": self.summary, "started_at": self.started_at,
+                    "finished_at": self.finished_at, "source": self.source,
+                    "logs": list(self.logs)}
+
+
+TELEGRAM_INGEST_JOB = TelegramIngestJob()
+
+
+def start_telegram_ingest(source: str, lib: dict) -> None:
+    """后台线程执行一次下载目录回灌（调用前须已确认无其它任务在跑）。"""
+    TELEGRAM_INGEST_JOB.logs = []
+    TELEGRAM_INGEST_JOB.source = source
+    TELEGRAM_INGEST_JOB.begin(f"正在回灌：{source}")
+
+    def _run() -> None:
+        try:
+            import sync_to_media
+            summary = sync_to_media.run_ingest(
+                source, lib, log_cb=TELEGRAM_INGEST_JOB.log,
+                progress_cb=TELEGRAM_INGEST_JOB.report_progress)
+            with TELEGRAM_INGEST_JOB.lock:
+                TELEGRAM_INGEST_JOB.summary = summary
+            TELEGRAM_INGEST_JOB.finish()
+        except SystemExit as exc:      # run_ingest 用 SystemExit 报前置条件错误
+            TELEGRAM_INGEST_JOB.finish(str(exc))
+        except Exception as exc:
+            TELEGRAM_INGEST_JOB.finish(f"{type(exc).__name__}: {exc}")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 # 导入串行队列：配好多个目录后逐个排队，前一个结束自动跑下一个。
 _IMPORT_PENDING: list[dict] = []          # 待执行任务 {"root","lib","params"}
 _IMPORT_LOCK = threading.Condition()
@@ -1491,6 +1546,8 @@ def _job_busy() -> str | None:
     """
     if ARCHIVE_JOB.running:
         return "归档任务正在进行中，请等它结束"
+    if TELEGRAM_INGEST_JOB.running:
+        return "下载目录回灌正在进行中，请等它结束"
     if RESTORE_JOB.running:
         return "已有还原任务在进行"
     if MIGRATE.status == "running":
@@ -2485,6 +2542,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/import/status":
             self.send_json({"ok": True, "import": IMPORT_JOB.snapshot()})
             return
+        if path == "/api/telegram/status":
+            self.send_json({"ok": True,
+                            "telegram": TELEGRAM_INGEST_JOB.snapshot(),
+                            "source_dir": ml.get_telegram_source_dir()})
+            return
         if path == "/api/visual/status":
             self.send_json({"ok": True, "visual": VISUAL_JOB.snapshot()})
             return
@@ -3032,6 +3094,48 @@ class Handler(BaseHTTPRequestHandler):
             # 用子进程跑 tkinter 弹原生目录选择框（规避需 GUI 主线程的问题）
             folder = pick_folder()
             self.send_json({"ok": True, "path": folder})
+            return
+        if path == "/api/telegram/import":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            if IMPORT_JOB.running or IMPORT_JOB.queue:
+                self.send_error_json("导入文件夹任务正在进行中，请等它结束", 409)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            raw_source = str(body.get("source_dir") or "").strip()
+            if raw_source:
+                try:
+                    source = ml.normalize_lib_path(raw_source)
+                except Exception:
+                    self.send_error_json("下载目录路径不合法")
+                    return
+                if not source.is_dir():
+                    self.send_error_json(f"下载目录不存在：{source}")
+                    return
+                try:  # 手动指定的目录一并记住，下次免填
+                    ml.set_telegram_source_dir(str(source))
+                except ValueError:
+                    pass
+                source_str = str(source)
+            else:
+                source_str = ml.get_telegram_source_dir()
+                if not source_str:
+                    self.send_error_json("请先配置 Telegram 下载目录")
+                    return
+                if not Path(source_str).is_dir():
+                    self.send_error_json(f"下载目录不存在：{source_str}")
+                    return
+            if source_str == str(ml.library_out_dir(lib)):
+                self.send_error_json("下载目录与媒体库目录相同，无需回灌")
+                return
+            start_telegram_ingest(source_str, lib)
+            self.send_json({"ok": True, "started": True, "source_dir": source_str})
             return
         if path == "/api/collections/create":
             body = self.read_json()
