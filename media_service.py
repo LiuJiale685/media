@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import mimetypes
 import socket
 import sqlite3
@@ -1965,17 +1966,80 @@ VISUAL_GROUPS_PER = 20          # 分组页默认每页组数
 VISUAL_GROUPS_PER_MAX = 100     # 单页上限，防止前端传大值把全量拉回来
 
 
+def _visual_confidence(members: list[dict]) -> tuple[int, str, list[str]]:
+    """组置信度 → (0-100 分, high/mid/low, 依据)。只用于展示与「一键处理」，不改判重结果。
+
+    分量：组内两两最大 dHash 距离（无指纹时退回存储的 hamming）、尺寸比、
+    视频额外看时长差与分辨率。任一「指纹缺失 / kind 混杂 / 视频分辨率不一致」直接判低。
+    """
+    kinds = {m.get("kind") for m in members if m.get("kind")}
+    sigs = [bytes(m["sig"]) for m in members if m.get("sig")]
+    reasons: list[str] = []
+    if len(kinds) > 1:
+        return 0, "low", ["kind_mixed"]
+    timed = next(iter(kinds), None) in ml.VISUAL_TIMED_KINDS
+
+    if len(sigs) >= 2:
+        dmax = max(visual_dedup.hamming(a, b)
+                   for i, a in enumerate(sigs) for b in sigs[i + 1:])
+        reasons.append(f"hamming={dmax}")
+    else:
+        dmax = max(int(m.get("hamming") or 0) for m in members)
+        reasons.append("hamming=stored" if sigs else "sig_missing")
+    # 有成员缺指纹时组内距离不可信，不给高置信
+    sig_missing = len(sigs) < len(members)
+
+    sizes = [int(m["size"]) for m in members if m.get("size")]
+    ratio = (min(sizes) / max(sizes)) if len(sizes) == len(members) and max(sizes) > 0 else 0.0
+    reasons.append(f"size_ratio={ratio:.2f}")
+
+    s_hash = max(0.0, 1.0 - dmax / ml.VISUAL_HAMMING_MAX)
+    s_size = 0.0 if ratio <= 0 else max(
+        0.0, 1.0 - min(1.0, abs(math.log(ratio)) / math.log(ml.VISUAL_SIZE_RATIO_MAX)))
+
+    if timed:
+        durs = [float(m["duration"]) for m in members if m.get("duration")]
+        if len(durs) != len(members) or max(durs) <= 0:
+            return 40, "low", reasons + ["dur_missing"]
+        delta = (max(durs) - min(durs)) / max(durs)
+        s_dur = max(0.0, 1.0 - min(1.0, delta / ml.VISUAL_DURATION_TOL))
+        res = {(m.get("width"), m.get("height")) for m in members}
+        reasons.append(f"dur_delta={delta:.3f}")
+        if len(res) > 1:
+            return 60, "low", reasons + ["res_mismatch"]
+        conf = 100.0 * (0.65 * s_hash + 0.15 * s_size + 0.20 * s_dur)
+        strict = dmax == 0 and ratio >= 0.95 and delta <= ml.VISUAL_DURATION_TOL / 2
+    else:
+        conf = 100.0 * (0.80 * s_hash + 0.20 * s_size)
+        strict = dmax == 0 and ratio >= 0.95
+
+    score = int(round(max(0.0, min(100.0, conf))))
+    if len(members) > ml.VISUAL_AUTO_MAX_MEMBERS:
+        return score, ("mid" if score >= ml.VISUAL_CONF_MID else "low"), reasons + ["group_too_big"]
+    if strict and not sig_missing and score >= ml.VISUAL_CONF_HIGH:
+        return score, "high", reasons
+    if score >= ml.VISUAL_CONF_MID:
+        return score, "mid", reasons
+    return score, "low", reasons
+
+
 def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
-    """取库内每组元信息（不加载成员详情）：成员 sha、最后日期、批次。
+    """取库内每组元信息（不加载成员详情）：成员 sha、最后日期、批次、置信度。
 
     大库（几万组）只在这一步做一次聚合查询；成员详情留给当前页。
     """
     if not _has_table(conn, "dup_groups"):
         return []
+    sig_join = ("LEFT JOIN visual_sigs v ON v.sha256=g.sha256"
+                if _has_table(conn, "visual_sigs") else "")
+    sig_cols = (", MAX(v.sig) AS sig, MAX(v.status) AS sig_status"
+                if sig_join else ", NULL AS sig, NULL AS sig_status")
     rows = conn.execute(
         "SELECT g.group_id AS group_id, g.sha256 AS sha256, g.hamming AS hamming, "
-        "MAX(g.scan_id) AS scan_id, MAX(f.date) AS last_date "
-        "FROM dup_groups g LEFT JOIN files f ON f.sha256=g.sha256 "
+        "MAX(g.scan_id) AS scan_id, MAX(f.date) AS last_date, "
+        "MAX(f.size) AS size, MAX(f.kind) AS kind, MAX(f.duration) AS duration, "
+        "MAX(f.width) AS width, MAX(f.height) AS height" + sig_cols + " "
+        "FROM dup_groups g LEFT JOIN files f ON f.sha256=g.sha256 " + sig_join + " "
         "GROUP BY g.group_id, g.sha256 "
         "ORDER BY g.group_id").fetchall()
     if not rows:
@@ -1987,7 +2051,11 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
     for r in rows:
         g = groups.setdefault(r["group_id"], {"members": [], "last_date": None})
         g["members"].append({"sha256": r["sha256"], "hamming": r["hamming"],
-                             "decision": decisions.get(r["sha256"])})
+                             "decision": decisions.get(r["sha256"]),
+                             "size": r["size"], "kind": r["kind"],
+                             "duration": r["duration"], "width": r["width"],
+                             "height": r["height"],
+                             "sig": r["sig"] if r["sig_status"] == "ok" else None})
         if r["last_date"] and (g["last_date"] or "") < r["last_date"]:
             g["last_date"] = r["last_date"]
     out = []
@@ -1997,9 +2065,11 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
         # 用 all() 会让刚处理完的组一直留在待处置列表里。
         undecided = sum(1 for m in g["members"] if not m["decision"])
         done = undecided <= 1 and undecided < len(g["members"])
+        conf, level, reasons = _visual_confidence(g["members"])
         out.append({"group_id": gid, "library_id": l["id"], "library_name": l["name"],
                     "scan_id": scan_id, "members": g["members"],
                     "last_date": g["last_date"],
+                    "confidence": conf, "conf_level": level, "conf_reasons": reasons,
                     "done": done})
     return out
 
@@ -2026,7 +2096,8 @@ def _group_items(conn: sqlite3.Connection, l: dict, group: dict) -> list[dict]:
 
 
 def visual_groups(library: str | None, include_done: bool = False,
-                  page: int = 1, per: int = VISUAL_GROUPS_PER) -> dict:
+                  page: int = 1, per: int = VISUAL_GROUPS_PER,
+                  min_conf: int | None = None) -> dict:
     """分组级分页返回当前扫描结果：先取全部组元信息，再只为当前页加载成员详情。"""
     lib, is_all = resolve_library(library)
     libs = online_libraries() if is_all else [lib]
@@ -2044,6 +2115,8 @@ def visual_groups(library: str | None, include_done: bool = False,
             metas.extend(_group_meta(conn, l))
         pending = [g for g in metas if not g["done"]]
         shown = metas if include_done else pending
+        if min_conf:
+            shown = [g for g in shown if g.get("confidence", 0) >= int(min_conf)]
         # 稳定排序：最后日期倒序 → 库 id → 组号，保证翻页不重不漏
         shown.sort(key=lambda g: (g["last_date"] or "", g["library_id"], g["group_id"]),
                    reverse=True)
@@ -2061,6 +2134,9 @@ def visual_groups(library: str | None, include_done: bool = False,
             out.append({"group_id": g["group_id"], "library_id": g["library_id"],
                         "library_name": g["library_name"],
                         "keep": items[0]["sha256"] if items else None,
+                        "confidence": g.get("confidence", 0),
+                        "conf_level": g.get("conf_level", "low"),
+                        "conf_reasons": g.get("conf_reasons", []),
                         "items": items})
         scan_id = next((g["scan_id"] for g in metas if g["scan_id"]), None)
     finally:
@@ -2101,6 +2177,76 @@ def visual_apply(library: str | None, groups: list[dict]) -> dict:
     finally:
         conn.close()
     return {"updated": changed}
+
+
+def visual_apply_auto(library: str | None, min_conf: int | None = None,
+                      max_members: int | None = None, max_groups: int | None = None,
+                      dry_run: bool = True) -> dict:
+    """高置信组一键处理：按推荐保留项留 1、其余写 hidden（reason='auto'）。
+
+    不看前端分页，直接遍历该库全部组；dry_run=True 只返回计划不写库。
+    只写「隐藏」，不动文件，可用「恢复全部」整体回滚。
+    """
+    min_conf = ml.VISUAL_CONF_HIGH if min_conf is None else int(min_conf)
+    max_members = (ml.VISUAL_AUTO_MAX_MEMBERS if max_members is None
+                   else max(2, int(max_members)))
+    max_groups = (ml.VISUAL_AUTO_MAX_GROUPS if max_groups is None
+                  else max(1, int(max_groups)))
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    db_path = ml.library_db_path(lib)
+    plan: list[dict] = []
+    updated = 0
+    skipped = {"low_conf": 0, "too_many": 0}
+    pending = 0
+    if db_path.exists():
+        conn = _connect(db_path)
+        try:
+            metas = _group_meta(conn, lib)
+            pend = [g for g in metas if not g["done"]]
+            pending = len(pend)
+            cand = []
+            for g in pend:
+                if g["conf_level"] != "high" or g["confidence"] < min_conf:
+                    skipped["low_conf"] += 1
+                    continue
+                if len(g["members"]) > max_members:
+                    skipped["too_many"] += 1
+                    continue
+                cand.append(g)
+            cand.sort(key=lambda g: (g["confidence"], g["last_date"] or ""), reverse=True)
+            for g in cand[:max_groups]:
+                items = _group_items(conn, lib, g)
+                if len(items) < 2:
+                    continue
+                keep_sha = items[0]["sha256"]
+                hide = [it["sha256"] for it in items if it["sha256"] != keep_sha]
+                plan.append({
+                    "group_id": g["group_id"], "keep": keep_sha,
+                    "keep_name": items[0].get("name"),
+                    "keep_thumb": items[0].get("thumb"),
+                    "confidence": g["confidence"], "conf_reasons": g["conf_reasons"],
+                    "hide": hide,
+                    "items": [{"sha256": it["sha256"], "name": it.get("name"),
+                               "thumb": it.get("thumb"), "size": it.get("size"),
+                               "width": it.get("width"), "height": it.get("height"),
+                               "duration": it.get("duration")} for it in items]})
+            if not dry_run and plan:
+                scan_id = visual_dedup.latest_scan_id(conn)
+                now = _now_iso()
+                rows = [(sha, "hidden", scan_id, p["keep"], "auto", now)
+                        for p in plan for sha in p["hide"]]
+                conn.executemany(
+                    "INSERT OR REPLACE INTO dup_decisions"
+                    "(sha256,action,group_scan,keep_sha256,reason,decided_at,trashed_at) "
+                    "VALUES(?,?,?,?,?,?,NULL)", rows)
+                conn.commit()
+                updated = len(rows)
+        finally:
+            conn.close()
+    return {"dry_run": dry_run, "plan": plan, "groups": len(plan),
+            "updated": updated, "pending": pending, "skipped": skipped,
+            "min_conf": min_conf, "max_members": max_members, "max_groups": max_groups}
 
 
 def visual_restore(library: str | None, shas: list[str] | None = None,
@@ -2567,10 +2713,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 page = int(query.get("page", ["1"])[0])
                 per = int(query.get("per", [str(VISUAL_GROUPS_PER)])[0])
+                min_conf = int(query.get("min_conf", ["0"])[0] or 0)
             except ValueError:
-                self.send_error_json("page/per 必须是数字")
+                self.send_error_json("page/per/min_conf 必须是数字")
                 return
-            self.send_json({"ok": True, **visual_groups(vlib, include_done, page, per)})
+            self.send_json({"ok": True, **visual_groups(
+                vlib, include_done, page, per, min_conf or None)})
             return
         if path == "/api/libraries":
             self.send_json({"ok": True, **library_snapshot()})
@@ -2945,6 +3093,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 result = visual_apply(body.get("library_id"), groups)
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/visual/apply_auto":
+            body = self.read_json()
+            try:
+                result = visual_apply_auto(
+                    body.get("library_id"),
+                    min_conf=body.get("min_conf"),
+                    max_members=body.get("max_members"),
+                    max_groups=body.get("max_groups"),
+                    dry_run=bool(body.get("dry_run", True)))
             except sqlite3.OperationalError as exc:
                 self.send_error_json(
                     f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)

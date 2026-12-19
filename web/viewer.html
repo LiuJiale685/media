@@ -253,17 +253,27 @@
   <div class="body">
     <p class="muted" style="font-size:12px;margin:0 0 12px;line-height:1.6">
       按缩略图 dHash 视觉相似度分组，仅影响展示与整理，<b>不阻断下载、不删除内容</b>。
-      默认勾选推荐保留项（本地存在 → 分辨率 → 码率 → 大小），其余勾选「隐藏」。</p>
+      默认勾选推荐保留项（本地存在 → 分辨率 → 码率 → 大小），其余勾选「隐藏」。
+      组头的置信度由指纹距离、尺寸与时长吻合度算出：高置信组可用「一键处理高置信组」批量留一隐藏其余（先预览后执行，可「恢复全部」回滚）。</p>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
       <button class="primary" id="visualScan">开始扫描</button>
       <label class="chk-inline"><input type="checkbox" id="visualIncludeDone"> 显示已处置组</label>
+      <label class="muted" style="font-size:12px">置信度
+        <select id="visualConf" style="padding:3px 6px">
+          <option value="0">全部</option>
+          <option value="80">≥80（中）</option>
+          <option value="95">≥95（高）</option>
+        </select></label>
       <span class="muted" id="visualStatus" style="font-size:12.5px"></span>
       <div style="margin-left:auto;display:flex;gap:10px">
+        <button class="primary" id="visualAuto">一键处理高置信组…</button>
         <button class="ghost" id="visualApply">应用筛选（隐藏未选）</button>
         <button class="ghost" id="visualRestore">恢复全部</button>
         <button class="danger" id="visualTrash">清理已隐藏</button>
       </div>
     </div>
+    <div id="visualAutoBox" style="display:none;margin-bottom:12px;padding:12px 14px;
+         border:1px solid var(--line);border-radius:10px"></div>
     <div id="visualList" style="max-height:62vh;overflow:auto"></div>
     <div id="visualConfirm" style="display:none;margin-top:14px;padding:12px 14px;
          border:1px solid var(--line);border-radius:10px">

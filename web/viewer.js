@@ -1601,7 +1601,15 @@ function vMetaLine(it){
   if(it.duration) bits.push(fmtDuration(it.duration));
   bits.push(fmtDate(it.date));
   bits.push(it.state==="cold" ? "冷归档" : (it.exists_any ? "本地存在" : "本地缺失"));
+  if(it.hamming!==undefined && it.hamming!==null) bits.push(`dHash ${it.hamming}`);
   return bits.map(escapeHtml).join(" · ");
+}
+const CONF_LABEL = {high:"高", mid:"中", low:"低"};
+function confBadge(g){
+  const lv = g.conf_level || "low";
+  const cls = lv==="high" ? "ok" : (lv==="mid" ? "warn" : "");
+  const title = (g.conf_reasons||[]).join(" · ");
+  return `<span class="pill ${cls}" title="${escapeHtml(title)}">置信度 ${g.confidence||0}% · ${CONF_LABEL[lv]||"低"}</span>`;
 }
 function vCardHtml(it, keep, gidx){
   const isKeep = it.sha256===keep;
@@ -1633,7 +1641,7 @@ function renderVisualGroups(){
     box.innerHTML = vstate.groups.map((g,gidx)=>{
       const cards = g.items.map(it=>vCardHtml(it, g.keep, gidx)).join("");
       return `<div class="vgroup">
-        <div class="vgroup-head">第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")}</div>
+        <div class="vgroup-head">第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")} · ${confBadge(g)}</div>
         <div class="vcards">${cards}</div></div>`;
     }).join("");
     restoreVisualPicks();
@@ -1698,6 +1706,8 @@ async function fetchVisualGroups(page){
   vstate.loading = true;
   const p = new URLSearchParams({include_done: $("visualIncludeDone").checked?"1":"0",
     page: String(page)});
+  const minConf = Number($("visualConf").value||0);
+  if(minConf > 0) p.set("min_conf", String(minConf));
   const lp = visualLibParam(); if(lp) p.set("library", lp);
   try{
     const d = await (await fetch("/api/visual/groups?"+p)).json();
@@ -1780,6 +1790,74 @@ async function applyVisual(){
     loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); }
 }
+/* 高置信一键处理：先 dry_run 预览，确认后才写决定（只隐藏，可「恢复全部」回滚） */
+async function postVisualAuto(dryRun){
+  const v = Number($("visualConf").value||0);
+  const r = await fetch("/api/visual/apply_auto",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({library_id:visualLibParam(), dry_run:dryRun,
+      min_conf: v >= 80 ? v : 95, max_groups: 200})});
+  return r.json();
+}
+function hideVisualAutoBox(){
+  const b = $("visualAutoBox"); b.style.display = "none"; b.innerHTML = "";
+}
+async function previewVisualAuto(){
+  if(!visualLibParam()){ toast("请先在顶部选择一个具体的库（一键处理按库执行）"); return; }
+  $("visualAuto").disabled = true;
+  try{
+    const d = await postVisualAuto(true);
+    if(!d.ok){ toast(d.error||"预览失败"); return; }
+    renderVisualAutoBox(d);
+  }catch(e){ toast("请求失败："+e.message); }
+  finally{ $("visualAuto").disabled = false; }
+}
+function renderVisualAutoBox(d){
+  const box = $("visualAutoBox");
+  const plan = d.plan||[];
+  const sk = d.skipped||{};
+  box.style.display = "block";
+  if(!plan.length){
+    box.innerHTML = `<div style="font-size:12.5px;line-height:1.7">
+        没有达到置信度 ≥${d.min_conf||95}% 且可直接处理的组。<br>
+        待处置 ${d.pending||0} 组：未达阈值 ${sk.low_conf||0} 组、成员过多 ${sk.too_many||0} 组，需人工复审。</div>
+      <div style="text-align:right;margin-top:8px"><button class="ghost" id="visualAutoCancel">关闭</button></div>`;
+    $("visualAutoCancel").onclick = hideVisualAutoBox;
+    return;
+  }
+  const hidden = plan.reduce((n,p)=>n+p.hide.length,0);
+  const rows = plan.slice(0,20).map(p=>{
+    const thumbs = (p.items||[]).map(it=>`<span style="display:inline-flex;align-items:center;gap:4px;margin-right:10px">
+        ${it.thumb?`<img src="${it.thumb}" alt="" style="width:40px;height:40px;object-fit:cover;border-radius:4px">`:""}
+        <span class="muted" style="font-size:11px">${escapeHtml((it.name||"(无文件名)").slice(0,20))}${it.sha256===p.keep?"（保留）":""}</span>
+      </span>`).join("");
+    return `<div style="padding:6px 0;border-bottom:1px dashed var(--line)">
+      <div style="font-size:12px">第 ${p.group_id} 组 · 置信度 ${p.confidence}% · 保留 ${escapeHtml(p.keep_name||"(无文件名)")} · 隐藏 ${p.hide.length} 个</div>
+      <div style="margin-top:4px">${thumbs}</div></div>`;
+  }).join("");
+  box.innerHTML = `<div style="font-size:12.5px;line-height:1.7">
+      将自动处理 <b>${plan.length}</b> 组高置信分组，隐藏 <b>${hidden}</b> 个内容（每组保留推荐项）。<br>
+      另有未达阈值 ${sk.low_conf||0} 组、成员过多 ${sk.too_many||0} 组留待人工复审。
+      ${plan.length>20?`<br>以下为前 20 组预览：`:""}</div>
+    <div style="max-height:260px;overflow:auto;margin-top:8px">${rows}</div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:10px">
+      <button class="ghost" id="visualAutoCancel">取消</button>
+      <button class="primary" id="visualAutoDo">确认执行</button>
+    </div>`;
+  $("visualAutoCancel").onclick = hideVisualAutoBox;
+  $("visualAutoDo").onclick = doVisualAuto;
+}
+async function doVisualAuto(){
+  const btn = $("visualAutoDo"); if(btn) btn.disabled = true;
+  try{
+    const d = await postVisualAuto(false);
+    if(!d.ok){ toast(d.error||"处理失败"); if(btn) btn.disabled = false; return; }
+    hideVisualAutoBox();
+    await loadVisualGroups();
+    toast(`已自动处理 ${d.groups||0} 组，隐藏 ${d.updated||0} 个内容，剩余待处置 ${vstate.pending} 组`);
+    loadStats(); loadTags(); load();
+  }catch(e){ toast("请求失败："+e.message); if(btn) btn.disabled = false; }
+}
 async function restoreVisual(){
   // 分页后前端只持有已加载的组，恢复全部交给后端一次性清空该库决定行
   if(!confirm("恢复该库全部「隐藏 / 已清理」内容为正常展示？（已移入回收站的文件需自行取回）")) return;
@@ -1834,6 +1912,7 @@ $("btnVisual").onclick=async ()=>{
     toast("请先在顶部选择一个具体的库（视觉判重按库扫描）"); return;
   }
   $("visualConfirm").style.display="none";
+  hideVisualAutoBox();
   $("visualModal").showModal();
   await loadVisualGroups();
   pollVisualStatus();
@@ -1856,6 +1935,8 @@ $("visualList").addEventListener("change",e=>{
   });
 });
 $("visualApply").onclick=applyVisual;
+$("visualAuto").onclick=previewVisualAuto;
+$("visualConf").addEventListener("change",()=>{ hideVisualAutoBox(); loadVisualGroups(); });
 $("visualRestore").onclick=restoreVisual;
 $("visualTrash").onclick=openVisualTrashConfirm;
 $("visualConfirmChk").addEventListener("change",e=>{ $("visualConfirmDo").disabled=!e.target.checked; });

@@ -1933,6 +1933,63 @@ class VisualDedupTest(unittest.TestCase):
         self.assertEqual(off["pending_groups"], 0)
         self.assertEqual(len(on["groups"]), 1)
 
+    def test_confidence_levels(self):
+        # 距离 0 + 同尺寸 → 高；距离 1 → 中；尺寸比 0.4 → 不给高
+        cases = [
+            (1, bytes(8), bytes(8), 1000, 1000),
+            (2, bytes(8), bytes([0, 0, 0, 0, 0, 0, 0, 1]), 1000, 1000),
+            (3, bytes(8), bytes(8), 1000, 2500),
+        ]
+        for gid, sig1, sig2, sz1, sz2 in cases:
+            for i, (sig, size) in enumerate(((sig1, sz1), (sig2, sz2))):
+                sha = chr(ord("a") + gid * 2 + i) * 64
+                self._add(sha, f"media/{gid}_{i}.jpg", size=size)
+                self._sig(sha, sig)
+                self.conn.execute(
+                    "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                    "VALUES('s1',?,?,0,'now')", (gid, sha))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            d = srv.visual_groups("tmp", include_done=True)
+        conf = {g["group_id"]: g for g in d["groups"]}
+        self.assertEqual(conf[1]["conf_level"], "high")
+        self.assertEqual(conf[1]["confidence"], 100)
+        self.assertLess(conf[2]["confidence"], 95)      # 差 1 bit 不给高置信
+        self.assertNotEqual(conf[3]["conf_level"], "high")  # 尺寸差 2.5 倍不给高
+        self.assertEqual(d["groups"][0]["conf_reasons"][0].split("=")[0], "hamming")
+
+    def test_apply_auto_dry_run_then_apply(self):
+        # 前两组高置信可一键处理；第三组距离远，必须留给人工
+        groups = {1: (bytes(8), bytes(8)), 2: (bytes(8), bytes(8)),
+                  3: (bytes(8), bytes([255] * 8))}
+        for gid, (sig1, sig2) in groups.items():
+            for i, sig in enumerate((sig1, sig2)):
+                sha = chr(ord("a") + gid * 2 + i) * 64
+                self._add(sha, f"media/{gid}_{i}.jpg", size=1000)
+                self._sig(sha, sig)
+                self.conn.execute(
+                    "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                    "VALUES('s1',?,?,0,'now')", (gid, sha))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            dry = srv.visual_apply_auto("tmp", dry_run=True)
+            self.assertEqual(dry["groups"], 2)
+            self.assertEqual(dry["updated"], 0)
+            self.assertEqual(dry["skipped"]["low_conf"], 1)
+            n = self.conn.execute("SELECT COUNT(*) FROM dup_decisions").fetchone()[0]
+            self.assertEqual(n, 0, "dry_run 不得写库")
+            real = srv.visual_apply_auto("tmp", dry_run=False)
+            self.assertEqual(real["groups"], 2)
+            self.assertEqual(real["updated"], 2)
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            off = srv.visual_groups("tmp", include_done=False)
+        self.assertEqual(off["pending_groups"], 1)
+        self.assertEqual([g["group_id"] for g in off["groups"]], [3])
+
 class ContractGoldenTest(unittest.TestCase):
     """冻结规则黄金样本（媒体端副本，方案 §10.3 阶段 0 第 5 步）。
 

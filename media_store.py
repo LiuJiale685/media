@@ -81,6 +81,11 @@ VISUAL_SIZE_RATIO_MAX = 3.0     # 候选粗筛大小比上限
 VISUAL_DURATION_TOL = 0.02      # 视频时长相对差（2%）
 VISUAL_SCAN_BATCH = 500         # 每批处理 sha 数，便于进度与中断
 VISUAL_MIN_THUMB_EDGE = 32      # 缩略图边长 <32 记 failed（dHash 退化）
+# 置信度（仅展示与「高置信一键处理」，不参与判重）：阈值与一键处理护栏
+VISUAL_CONF_HIGH = 95           # 高置信阈值（页面上「可一键处理」的门槛）
+VISUAL_CONF_MID = 80            # 中置信阈值
+VISUAL_AUTO_MAX_MEMBERS = 4     # 一键处理允许的最大单组成员数（防链式聚类误并）
+VISUAL_AUTO_MAX_GROUPS = 200    # 单次一键处理的组数上限（防误操作）
 # 参与视觉判重的 kind：photo/sticker 只比 dHash；video/animation 追加时长/宽高双闸。
 VISUAL_KINDS = ("photo", "sticker", "video", "animation")
 VISUAL_TIMED_KINDS = ("video", "animation")
