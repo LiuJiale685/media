@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import mimetypes
@@ -2023,6 +2024,12 @@ def _visual_confidence(members: list[dict]) -> tuple[int, str, list[str]]:
     return score, "low", reasons
 
 
+def _dup_group_key(shas: list[str]) -> str:
+    """组身份摘要：组号会随重扫变化，用「成员 sha 集合」判定仍是同一组，忽略状态才可跨重扫保留。"""
+    uniq = sorted({(s or "").strip().lower() for s in shas if s})
+    return hashlib.sha1(",".join(uniq).encode("utf-8")).hexdigest()
+
+
 def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
     """取库内每组元信息（不加载成员详情）：成员 sha、最后日期、批次、置信度。
 
@@ -2046,6 +2053,9 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
         return []
     decisions = {r["sha256"]: r["action"] for r in conn.execute(
         "SELECT sha256, action FROM dup_decisions").fetchall()}
+    ignored_keys = ({r[0] for r in conn.execute(
+        "SELECT group_key FROM dup_ignored_groups")}
+        if _has_table(conn, "dup_ignored_groups") else set())
     scan_id = next((r["scan_id"] for r in rows if r["scan_id"]), None)
     groups: dict[int, dict] = {}
     for r in rows:
@@ -2066,11 +2076,12 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
         undecided = sum(1 for m in g["members"] if not m["decision"])
         done = undecided <= 1 and undecided < len(g["members"])
         conf, level, reasons = _visual_confidence(g["members"])
+        key = _dup_group_key([m["sha256"] for m in g["members"]])
         out.append({"group_id": gid, "library_id": l["id"], "library_name": l["name"],
                     "scan_id": scan_id, "members": g["members"],
-                    "last_date": g["last_date"],
+                    "last_date": g["last_date"], "group_key": key,
                     "confidence": conf, "conf_level": level, "conf_reasons": reasons,
-                    "done": done})
+                    "done": done, "ignored": key in ignored_keys})
     return out
 
 
@@ -2081,7 +2092,12 @@ def _group_items(conn: sqlite3.Connection, l: dict, group: dict) -> list[dict]:
         shas = _member_rows(conn, m["sha256"])
         if not shas:
             continue
-        enr = _enrich([shas[0]], l)[0]
+        # 优先选一个本地存在的路径（同内容多硬链接时，首条可能已归档），视频点播要用它
+        lib_root = ml.library_out_dir(l)
+        pick = next((s for s in shas
+                     if s.get("state") != "restore_deleted"
+                     and (lib_root / s["path"]).exists()), shas[0])
+        enr = _enrich([pick], l)[0]
         enr["bitrate"] = (int(enr["size"] * 8 / max(1, enr["duration"]))
                           if enr.get("duration") and enr.get("size") else None)
         enr["hamming"] = m["hamming"]
@@ -2097,8 +2113,24 @@ def _group_items(conn: sqlite3.Connection, l: dict, group: dict) -> list[dict]:
 
 def visual_groups(library: str | None, include_done: bool = False,
                   page: int = 1, per: int = VISUAL_GROUPS_PER,
-                  min_conf: int | None = None) -> dict:
-    """分组级分页返回当前扫描结果：先取全部组元信息，再只为当前页加载成员详情。"""
+                  min_conf: int | None = None,
+                  status: str = "pending", order: str = "conf_desc") -> dict:
+    """分组级分页返回当前扫描结果：先取全部组元信息，再只为当前页加载成员详情。
+
+    status 三态（另加 all）：
+        pending  待处置：未处置且未忽略
+        done     已处置：组内已完成 N 选 1
+        ignored  已忽略：人工点过「忽略」
+        all      全部
+    order 排序：conf_desc 置信度从高到低（默认）/ conf_asc 从低到高。
+    include_done 仅为老调用方保留，等价于 status='all'。
+    """
+    if include_done:
+        status = "all"
+    if status not in ("pending", "done", "ignored", "all"):
+        status = "pending"
+    if order not in ("conf_desc", "conf_asc"):
+        order = "conf_desc"
     lib, is_all = resolve_library(library)
     libs = online_libraries() if is_all else [lib]
     metas: list[dict] = []
@@ -2113,13 +2145,18 @@ def visual_groups(library: str | None, include_done: bool = False,
             conns[l["id"]] = conn
             libs_by_id[l["id"]] = l
             metas.extend(_group_meta(conn, l))
-        pending = [g for g in metas if not g["done"]]
-        shown = metas if include_done else pending
+        pending = [g for g in metas if not g["done"] and not g["ignored"]]
+        done = [g for g in metas if g["done"] and not g["ignored"]]
+        ignored = [g for g in metas if g["ignored"]]
+        shown = {"pending": pending, "done": done,
+                 "ignored": ignored, "all": metas}[status]
         if min_conf:
             shown = [g for g in shown if g.get("confidence", 0) >= int(min_conf)]
-        # 稳定排序：最后日期倒序 → 库 id → 组号，保证翻页不重不漏
-        shown.sort(key=lambda g: (g["last_date"] or "", g["library_id"], g["group_id"]),
-                   reverse=True)
+        # 先按最后日期/库/组号定稳定次序，再按置信度排序（稳定排序，同分保持日期序）
+        shown = sorted(shown, key=lambda g: (g["last_date"] or "", g["library_id"],
+                                             g["group_id"]), reverse=True)
+        shown = sorted(shown, key=lambda g: g.get("confidence") or 0,
+                       reverse=(order == "conf_desc"))
         per = max(1, min(int(per or VISUAL_GROUPS_PER), VISUAL_GROUPS_PER_MAX))
         pages = max(1, (len(shown) + per - 1) // per)
         page = max(1, min(int(page or 1), pages))
@@ -2132,7 +2169,8 @@ def visual_groups(library: str | None, include_done: bool = False,
                 continue
             items = _group_items(conn, lib_meta, g)
             out.append({"group_id": g["group_id"], "library_id": g["library_id"],
-                        "library_name": g["library_name"],
+                        "library_name": g["library_name"], "group_key": g["group_key"],
+                        "done": g["done"], "ignored": g["ignored"],
                         "keep": items[0]["sha256"] if items else None,
                         "confidence": g.get("confidence", 0),
                         "conf_level": g.get("conf_level", "low"),
@@ -2144,7 +2182,54 @@ def visual_groups(library: str | None, include_done: bool = False,
             conn.close()
     return {"scan_id": scan_id, "groups": out, "job": VISUAL_JOB.snapshot(),
             "page": page, "per": per, "pages": pages, "total_groups": len(shown),
-            "pending_groups": len(pending)}
+            "status": status, "order": order,
+            "pending_groups": len(pending), "done_groups": len(done),
+            "ignored_groups": len(ignored), "all_groups": len(metas)}
+
+
+def visual_ignore(library: str | None, groups: list[dict] | None = None,
+                  group_keys: list[str] | None = None,
+                  ignored: bool = True) -> dict:
+    """组级「忽略 / 取消忽略」：只影响分组页展示，不隐藏内容、不动文件。
+
+    忽略按成员 sha 集合摘要（group_key）落库，重扫换组号后仍能对上；
+    ignored=False 时删除忽略记录（恢复待处置）。
+    """
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    lib_root = Path(ml.library_out_dir(lib))
+    targets: list[tuple[str, list[str]]] = [
+        (k, []) for k in (group_keys or []) if k]
+    for g in groups or []:
+        key = (g.get("group_key") or "").strip()
+        members = [it.get("sha256") for it in (g.get("items") or [])
+                   if it.get("sha256")]
+        if not key and members:
+            key = _dup_group_key(members)
+        if key:
+            targets.append((key, sorted(set(members))))
+    merged: dict[str, list[str]] = {}
+    for key, members in targets:
+        merged.setdefault(key, members)
+    conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+    try:
+        changed = 0
+        scan_id = visual_dedup.latest_scan_id(conn)
+        for key, members in merged.items():
+            if not ignored:
+                cur = conn.execute(
+                    "DELETE FROM dup_ignored_groups WHERE group_key=?", (key,))
+                changed += cur.rowcount or 0
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO dup_ignored_groups"
+                "(group_key,scan_id,shas,reason,created_at) VALUES(?,?,?,?,?)",
+                (key, scan_id, ",".join(members), "manual", _now_iso()))
+            changed += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return {"updated": changed, "ignored": bool(ignored)}
 
 
 def _now_iso() -> str:
@@ -2203,7 +2288,7 @@ def visual_apply_auto(library: str | None, min_conf: int | None = None,
         conn = _connect(db_path)
         try:
             metas = _group_meta(conn, lib)
-            pend = [g for g in metas if not g["done"]]
+            pend = [g for g in metas if not g["done"] and not g["ignored"]]
             pending = len(pend)
             cand = []
             for g in pend:
@@ -2292,9 +2377,12 @@ class VisualDependencyError(ml.DependencyError):
 
 
 def visual_trash(library: str | None, groups: list[dict] | None = None,
-                 shas: list[str] | None = None) -> dict:
+                 shas: list[str] | None = None, status: str | None = None,
+                 dry_run: bool = False) -> dict:
     """清理：按 sha 聚合全部硬链接 path 一起移入回收站，再移 .thumbs 缩略图。
 
+    目标来源两种：显式 groups/shas（按勾选），或 status='done'（清理全部「已处置」组
+    里被判为 hidden 的成员）。dry_run=True 只统计不移动，供前端确认框预览。
     只处理 state='local' 且实际存在的路径；cold 无本地文件跳过。
     写 dup_decisions action='trashed'；A 库零改动（判重命中，永不重下）。
     """
@@ -2312,12 +2400,23 @@ def visual_trash(library: str | None, groups: list[dict] | None = None,
         sha = (sha or "").strip().lower()
         if sha:
             targets.setdefault(sha, None)
-    if not targets:
-        return {"moved": 0, "failed": [], "freed": 0, "paths": 0, "thumbs": 0}
 
     conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
     conn.row_factory = sqlite3.Row
     try:
+        if status == "done" and not targets:
+            # 已处置组：保留项仍是组内唯一未决定成员，其余 hidden 成员即清理目标
+            for g in _group_meta(conn, lib):
+                if not g["done"] or g["ignored"]:
+                    continue
+                keep = next((m["sha256"] for m in g["members"]
+                             if not m["decision"]), None)
+                for m in g["members"]:
+                    if m["decision"] == "hidden":
+                        targets[m["sha256"]] = keep
+        if not targets:
+            return {"moved": 0, "failed": [], "freed": 0, "paths": 0, "thumbs": 0}
+
         file_paths: list[str] = []
         thumb_paths: list[str] = []
         freed = 0
@@ -2336,6 +2435,10 @@ def visual_trash(library: str | None, groups: list[dict] | None = None,
             tp = ml.thumb_path(lib_root, sha)
             if tp.is_file():
                 thumb_paths.append(str(tp))
+        if dry_run:
+            return {"dry_run": True, "contents": len(targets),
+                    "paths": len(file_paths), "freed": freed,
+                    "thumbs": len(thumb_paths)}
         if not file_paths and not thumb_paths:
             return {"moved": 0, "failed": [], "freed": 0, "paths": 0, "thumbs": 0,
                     "note": "没有可清理的本地文件（可能已归档为 cold）"}
@@ -2710,6 +2813,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/visual/groups":
             include_done = query.get("include_done", ["0"])[0] in ("1", "true", "yes")
             vlib = query.get("library", [""])[0] or None
+            vstatus = query.get("status", [""])[0] or None
+            vorder = query.get("order", [""])[0] or "conf_desc"
             try:
                 page = int(query.get("page", ["1"])[0])
                 per = int(query.get("per", [str(VISUAL_GROUPS_PER)])[0])
@@ -2718,7 +2823,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("page/per/min_conf 必须是数字")
                 return
             self.send_json({"ok": True, **visual_groups(
-                vlib, include_done, page, per, min_conf or None)})
+                vlib, include_done, page, per, min_conf or None,
+                status=vstatus or "pending", order=vorder)})
             return
         if path == "/api/libraries":
             self.send_json({"ok": True, **library_snapshot()})
@@ -3114,6 +3220,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json({"ok": True, **result})
             return
+        if path == "/api/visual/ignore":
+            body = self.read_json()
+            groups = body.get("groups") or []
+            keys = body.get("group_keys") or []
+            if not groups and not keys:
+                self.send_error_json("缺少要忽略的分组（groups 或 group_keys）")
+                return
+            try:
+                result = visual_ignore(body.get("library_id"), groups, keys,
+                                       ignored=bool(body.get("ignored", True)))
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
         if path == "/api/visual/restore":
             body = self.read_json()
             shas = body.get("shas") or []
@@ -3133,11 +3255,14 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             groups = body.get("groups") or []
             shas = body.get("shas") or []
-            if not groups and not shas:
-                self.send_error_json("缺少要清理的内容（groups 或 shas）")
+            status = (body.get("status") or "").strip() or None
+            dry_run = bool(body.get("dry_run"))
+            if not groups and not shas and status != "done":
+                self.send_error_json("缺少要清理的内容（groups / shas / status=done）")
                 return
             try:
-                result = visual_trash(body.get("library_id"), groups, shas)
+                result = visual_trash(body.get("library_id"), groups, shas,
+                                      status, dry_run)
             except VisualDependencyError as exc:
                 self.send_error_json(str(exc), 400)
                 return

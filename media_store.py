@@ -254,6 +254,19 @@ CREATE TABLE IF NOT EXISTS dup_decisions (
 );
 """
 
+# 组级「已忽略」：只影响分组页展示，不隐藏、不动文件。按组内 sha 集合摘要记录，
+# 重扫后组号会变但成员集合能对上，忽略状态得以保留。本表仅存在于 B 库，
+# 由 open_b_db 每次 executescript 补齐，无需升契约版本（A 库结构零改动）。
+DUP_IGNORED_DDL = """
+CREATE TABLE IF NOT EXISTS dup_ignored_groups (
+    group_key  TEXT PRIMARY KEY,
+    scan_id    TEXT,
+    shas       TEXT,
+    reason     TEXT,
+    created_at TEXT
+);
+"""
+
 # B 库（media.sqlite）：媒体业务全量——身份列 + state/archive_id/tags/缩略图 +
 # 打标历史/归档账本/file_tags/收藏夹/deleted_messages + 视觉判重三表。媒体端独占维护。
 B_SCHEMA = _FILES_TABLE_DDL + _FILES_INDEX_DDL + ARCHIVES_DDL + """
@@ -264,7 +277,7 @@ CREATE TABLE IF NOT EXISTS file_tags (
 );
 CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag);
 """ + COLLECTIONS_DDL + _DELETED_MESSAGES_DDL + TAG_VERSIONS_DDL + TAG_ALIASES_DDL \
-    + VISUAL_SIGS_DDL + DUP_GROUPS_DDL + DUP_DECISIONS_DDL
+    + VISUAL_SIGS_DDL + DUP_GROUPS_DDL + DUP_DECISIONS_DDL + DUP_IGNORED_DDL
 
 
 # 兼容别名：老调用方/单测仍用 SCHEMA（= B 全量）。新代码请用 A_SCHEMA / B_SCHEMA。

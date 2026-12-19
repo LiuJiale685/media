@@ -1933,6 +1933,76 @@ class VisualDedupTest(unittest.TestCase):
         self.assertEqual(off["pending_groups"], 0)
         self.assertEqual(len(on["groups"]), 1)
 
+    def test_visual_ignore_groups(self):
+        # 组级忽略：只影响分组页展示，不写 dup_decisions；按成员集合跨重扫保留
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        for sha in ("a" * 64, "b" * 64):
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',1,?,0,'now')", (sha,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            r = srv.visual_ignore("tmp", [{"items": [{"sha256": "a" * 64},
+                                                     {"sha256": "b" * 64}]}])
+            self.assertEqual(r["updated"], 1)
+            n = self.conn.execute("SELECT COUNT(*) FROM dup_decisions").fetchone()[0]
+            self.assertEqual(n, 0, "忽略不得写隐藏决定")
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            pending = srv.visual_groups("tmp", status="pending")
+            ignored = srv.visual_groups("tmp", status="ignored")
+        self.assertEqual(pending["groups"], [])
+        self.assertEqual(pending["pending_groups"], 0)
+        self.assertEqual(pending["ignored_groups"], 1)
+        self.assertEqual(len(ignored["groups"]), 1)
+        self.assertTrue(ignored["groups"][0]["ignored"])
+        # 取消忽略 → 回到待处置
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.visual_ignore("tmp", [{"items": [{"sha256": "b" * 64},
+                                                 {"sha256": "a" * 64}]}], ignored=False)
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            back = srv.visual_groups("tmp", status="pending")
+        self.assertEqual(back["pending_groups"], 1)
+
+    def test_visual_trash_done_groups(self):
+        # 「清理已处置」：只清已处置组里被判 hidden 的成员，保留项与待处置组不动
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        self._add("c" * 64, "media/c.jpg", "photo", size=1400)
+        self._add("d" * 64, "media/d.jpg", "photo", size=1600)
+        for sha, gid in (("a" * 64, 1), ("b" * 64, 1), ("c" * 64, 2), ("d" * 64, 2)):
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',?,?,0,'now')", (gid, sha))
+        # 组 1 已处置（a 保留、b 隐藏）；组 2 待处置
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256) "
+            "VALUES(?,'hidden','manual','now',?)", ("b" * 64, "a" * 64))
+        self.conn.commit()
+        for sha, name in (("b" * 64, "b.jpg"), ("d" * 64, "d.jpg")):
+            (self.tmp / "media").mkdir(exist_ok=True)
+            (self.tmp / "media" / name).write_bytes(b"payload")
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            dry = srv.visual_trash("tmp", status="done", dry_run=True)
+            self.assertEqual(dry["contents"], 1)
+            self.assertEqual(dry["paths"], 1)
+            self.assertEqual(dry["freed"], 1200)
+            self.assertTrue((self.tmp / "media" / "b.jpg").exists(), "预览不得移动文件")
+            with mock.patch.object(srv, "_send2trash",
+                                   lambda paths: (paths, [])):
+                res = srv.visual_trash("tmp", status="done")
+        self.assertEqual(res["moved"], 1)
+        self.assertEqual(res["freed"], 1200)
+        self.assertTrue((self.tmp / "media" / "d.jpg").exists(), "待处置组不得被清理")
+        acts = {r[0]: r[1] for r in self.conn.execute(
+            "SELECT sha256, action FROM dup_decisions").fetchall()}
+        self.assertEqual(acts.get("b" * 64), "trashed")
+        self.assertNotIn("d" * 64, acts)
+
     def test_confidence_levels(self):
         # 距离 0 + 同尺寸 → 高；距离 1 → 中；尺寸比 0.4 → 不给高
         cases = [
@@ -1959,6 +2029,31 @@ class VisualDedupTest(unittest.TestCase):
         self.assertLess(conf[2]["confidence"], 95)      # 差 1 bit 不给高置信
         self.assertNotEqual(conf[3]["conf_level"], "high")  # 尺寸差 2.5 倍不给高
         self.assertEqual(d["groups"][0]["conf_reasons"][0].split("=")[0], "hamming")
+
+    def test_visual_groups_order_by_confidence(self):
+        # 排序按置信度：高→低 / 低→高，同组两条数据保持一致
+        self._add("a" * 64, "media/1_a.jpg", size=1000)
+        self._add("b" * 64, "media/1_b.jpg", size=1000)
+        self._add("c" * 64, "media/2_c.jpg", size=1000)
+        self._add("d" * 64, "media/2_d.jpg", size=2500)
+        for sha, gid in (("a" * 64, 1), ("b" * 64, 1), ("c" * 64, 2), ("d" * 64, 2)):
+            self._sig(sha, bytes(8))
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',?,?,0,'now')", (gid, sha))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            desc = srv.visual_groups("tmp", include_done=True, order="conf_desc")
+            asc = srv.visual_groups("tmp", include_done=True, order="conf_asc")
+        desc_conf = [g["confidence"] for g in desc["groups"]]
+        asc_conf = [g["confidence"] for g in asc["groups"]]
+        self.assertEqual(desc_conf, sorted(desc_conf, reverse=True))
+        self.assertEqual(asc_conf, sorted(asc_conf))
+        self.assertEqual(desc["order"], "conf_desc")
+        self.assertEqual(desc_conf[0], 100)      # 同尺寸整组置信度最高
+        self.assertEqual(desc_conf[-1], asc_conf[0])
 
     def test_apply_auto_dry_run_then_apply(self):
         # 前两组高置信可一键处理；第三组距离远，必须留给人工

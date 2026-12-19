@@ -1587,7 +1587,8 @@ $("tgStart").onclick = async ()=>{
  * 方案见 docs/plans/视觉判重方案.md。分组页人工勾选，默认推荐保留项，
  * 其余勾「隐藏」；动作只影响展示/移入回收站，可逆，不阻断下载、不删 A 库。 */
 const vstate = { groups: [], scanId: null, poll: null, busy: false,
-                 page: 0, pages: 1, total: 0, pending: 0, loading: false };
+                 page: 0, pages: 1, total: 0, pending: 0, loading: false,
+                 status: "pending", counts: {pending: 0, done: 0, ignored: 0} };
 
 function visualLibParam(){
   const id = viewer.state.library;
@@ -1614,14 +1615,18 @@ function confBadge(g){
 function vCardHtml(it, keep, gidx){
   const isKeep = it.sha256===keep;
   const done = it.decision;
+  const isVideo = it.kind==="video" || it.kind==="animation";
+  const playable = isVideo && it.url && (it.exists_any ?? it.exists);
   const thumb = it.thumb ? `<img loading="lazy" src="${it.thumb}" alt="">` : `<div class="ph">${escapeHtml(KIND_LABEL[it.kind]||it.kind)}</div>`;
+  const playBtn = playable
+    ? `<button class="vplay" data-play="${escapeHtml(it.url)}" title="点击播放">▶</button>` : "";
   const tags = (it.tags||[]).slice(0,4).map(t=>`<span class="tag">${escapeHtml(t.split("/").pop())}</span>`).join("");
   const decBadge = done==="trashed" ? `<span class="pill err">已清理</span>`
     : done==="hidden" ? `<span class="pill warn">已隐藏</span>` : "";
   const sha = String(it.sha256||"");
   const shaLine = sha ? `<div class="muted" style="font-size:11px;margin-top:4px;font-family:ui-monospace,Consolas,monospace;word-break:break-all" title="${escapeHtml(sha)}">sha ${escapeHtml(sha.slice(0,16))}…</div>` : "";
   return `<div class="vcard${isKeep?" keep":""}${done?" done":""}" data-g="${gidx}" data-sha="${escapeHtml(it.sha256)}">
-    <div class="vthumb">${thumb}<div class="vbadges">${isKeep?'<span class="pill ok">推荐保留</span>':""}${decBadge}</div></div>
+    <div class="vthumb${playable?" playable":""}">${thumb}<div class="vbadges">${isKeep?'<span class="pill ok">推荐保留</span>':""}${decBadge}</div>${playBtn}</div>
     <div class="vmeta"><div class="t" title="${escapeHtml(it.name||'')}">${escapeHtml(it.name||'(无文件名)')}</div>
       <div class="muted" style="font-size:11.5px;margin-top:4px">${vMetaLine(it)}</div>
       <div style="margin-top:5px;min-height:16px">${tags}</div>
@@ -1636,12 +1641,24 @@ function vCardHtml(it, keep, gidx){
 function renderVisualGroups(){
   const box = $("visualList");
   if(!vstate.groups.length){
-    box.innerHTML = `<div class="empty">没有疑似重复分组。若尚未扫描，点上方「开始扫描」。</div>`;
+    const empty = {
+      pending: "没有待处置的疑似重复分组。若尚未扫描，点上方「开始扫描」。",
+      done: "还没有已处置的分组。处理完的组会出现在这里。",
+      ignored: "还没有已忽略的分组。",
+    }[vstate.status] || "没有疑似重复分组。";
+    box.innerHTML = `<div class="empty">${empty}</div>`;
   }else{
     box.innerHTML = vstate.groups.map((g,gidx)=>{
       const cards = g.items.map(it=>vCardHtml(it, g.keep, gidx)).join("");
-      return `<div class="vgroup">
-        <div class="vgroup-head">第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")} · ${confBadge(g)}</div>
+      const tab = vstate.status;
+      const ignoreBtn = g.ignored
+        ? `<button class="ghost" data-vact="unignore" data-g="${gidx}">取消忽略</button>`
+        : `<button class="ghost" data-vact="ignore" data-g="${gidx}">忽略本组</button>`;
+      return `<div class="vgroup${g.ignored?" ignored":""}">
+        <div class="vgroup-head">
+          <span>第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")} · ${confBadge(g)}</span>
+          <span class="acts">${tab==="done"?`<span class="pill ok">已处置</span>`:""}${ignoreBtn}</span>
+        </div>
         <div class="vcards">${cards}</div></div>`;
     }).join("");
     restoreVisualPicks();
@@ -1704,8 +1721,8 @@ async function loadMoreVisualGroups(){
 }
 async function fetchVisualGroups(page){
   vstate.loading = true;
-  const p = new URLSearchParams({include_done: $("visualIncludeDone").checked?"1":"0",
-    page: String(page)});
+  const p = new URLSearchParams({status: vstate.status, page: String(page),
+    order: $("visualOrder").value||"conf_desc"});
   const minConf = Number($("visualConf").value||0);
   if(minConf > 0) p.set("min_conf", String(minConf));
   const lp = visualLibParam(); if(lp) p.set("library", lp);
@@ -1717,8 +1734,11 @@ async function fetchVisualGroups(page){
     vstate.pages = d.pages||1;
     vstate.total = d.total_groups||vstate.groups.length;
     vstate.pending = d.pending_groups||0;
+    vstate.counts = {pending: d.pending_groups||0, done: d.done_groups||0,
+                     ignored: d.ignored_groups||0};
     vstate.scanId = d.scan_id||vstate.scanId;
     renderVisualGroups();
+    renderVisualCounts();
     const job = d.job||{};
     $("visualSub").textContent = vstate.scanId ? `批次 ${vstate.scanId}` : "";
     if(job.status==="running") $("visualStatus").textContent = job.message||"扫描中…";
@@ -1730,6 +1750,42 @@ async function fetchVisualGroups(page){
     if(badge){ badge.style.display = vstate.pending?"inline-block":"none"; badge.textContent = vstate.pending||""; }
   }catch(e){ /* 忽略 */ }
   finally{ vstate.loading = false; renderVisualMore(); }
+}
+function renderVisualCounts(){
+  $("vCntPending").textContent = vstate.counts.pending||0;
+  $("vCntDone").textContent = vstate.counts.done||0;
+  $("vCntIgnored").textContent = vstate.counts.ignored||0;
+  document.querySelectorAll("#visualStatusTabs button").forEach(b=>{
+    b.classList.toggle("on", b.dataset.status === vstate.status);
+  });
+  // 隐藏/一键处理只对待处置组有意义；「清理已处置」与当前页签无关，有已处置组即可用
+  const pend = vstate.status === "pending";
+  ["visualApply","visualAuto"].forEach(id=>{ $(id).disabled = !pend; });
+  $("visualTrash").disabled = !(vstate.counts.done > 0);
+}
+function switchVisualStatus(status){
+  if(vstate.status === status) return;
+  vstate.status = status;
+  hideVisualAutoBox();
+  renderVisualCounts();
+  loadVisualGroups();
+}
+/* 组级忽略 / 取消忽略：只改分组页展示，不隐藏内容、不动文件 */
+async function setVisualIgnored(gidx, ignored){
+  const g = vstate.groups[Number(gidx)];
+  if(!g) return;
+  try{
+    const r = await fetch("/api/visual/ignore",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:visualLibParam(),
+        groups:[{group_key:g.group_key, items:g.items.map(it=>({sha256:it.sha256}))}],
+        ignored})});
+    const d = await r.json();
+    if(!d.ok){ toast(d.error||"操作失败"); return; }
+    toast(ignored ? "已忽略该组（可在「已忽略」中取消）" : "已取消忽略，回到待处置");
+    await loadVisualGroups();
+    loadStats(); loadTags(); load();
+  }catch(e){ toast("请求失败："+e.message); }
 }
 function stopVisualPoll(){ if(vstate.poll){ clearInterval(vstate.poll); vstate.poll=null; } }
 async function pollVisualStatus(){
@@ -1766,6 +1822,7 @@ async function startVisualScan(){
 function collectVisualDecisions(){
   const out = [];
   vstate.groups.forEach((g,gidx)=>{
+    if(g.ignored) return;   // 已忽略的组不参与隐藏/清理
     const keepEl = document.querySelector(`input[name="keep-${gidx}"]:checked`);
     const keep = keepEl ? keepEl.value : g.keep;
     const hide = [...document.querySelectorAll(`input[name="hide-${gidx}"]:checked`)]
@@ -1871,34 +1928,32 @@ async function restoreVisual(){
     await loadVisualGroups(); loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); }
 }
-function openVisualTrashConfirm(){
-  const groups = collectVisualDecisions().filter(g=>g.hide.length);
-  const totalHide = groups.reduce((n,g)=>n+g.hide.length,0);
-  if(!totalHide){ toast("请先在分组里勾选要清理（隐藏）的内容"); return; }
-  // 预估：可清理项 = 成员里 state=local 且存在；按 sha 聚合 path 数
-  let paths = 0, freed = 0;
-  vstate.groups.forEach((g,gidx)=>{
-    g.items.forEach(it=>{
-      const hideEl = document.querySelector(`input[name="hide-${gidx}"][value="${it.sha256}"]`);
-      if(!hideEl || !hideEl.checked) return;
-      if(it.state==="local" && it.exists_any){ paths += it.copies_paths||1; freed += (+it.size||0); }
-    });
-  });
+async function openVisualTrashConfirm(){
+  if(!vstate.counts.done){ toast("还没有已处置的组可清理"); return; }
+  let d;
+  try{
+    const r = await fetch("/api/visual/trash",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:visualLibParam(), status:"done", dry_run:true})});
+    d = await r.json();
+    if(!d.ok){ toast(d.error||"预览失败"); return; }
+  }catch(e){ toast("请求失败："+e.message); return; }
+  if(!d.contents){ toast("已处置组里没有可清理的内容"); return; }
   $("visualConfirmText").innerHTML =
-    `将把 <b>${totalHide}</b> 个内容（共 <b>${paths}</b> 条硬链接路径）移入<b>回收站</b>，` +
-    `预计释放 <b>${fmtSize(freed)}</b>。<br>cold/缺失的内容本地无文件，只做隐藏处理。` +
+    `将把「已处置」组中未保留的 <b>${d.contents}</b> 个内容（共 <b>${d.paths}</b> 条硬链接路径）` +
+    `移入<b>回收站</b>，预计释放 <b>${fmtSize(d.freed||0)}</b>。<br>` +
+    `cold/缺失的内容本地无文件，只做隐藏处理。` +
     `<br>A 库下载记录保留，清理后不会重新下载；可从回收站还原。`;
   $("visualConfirmChk").checked = false;
   $("visualConfirmDo").disabled = true;
   $("visualConfirm").style.display = "block";
-  $("visualConfirm")._groups = groups;
+  $("visualConfirm")._groups = [];
 }
 async function doVisualTrash(){
-  const groups = $("visualConfirm")._groups || [];
   try{
     const r = await fetch("/api/visual/trash",{method:"POST",
       headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({library_id:visualLibParam(), groups})});
+      body:JSON.stringify({library_id:visualLibParam(), status:"done"})});
     const d = await r.json();
     if(!d.ok){ toast(d.error||"清理失败"); return; }
     $("visualConfirm").style.display = "none";
@@ -1913,14 +1968,51 @@ $("btnVisual").onclick=async ()=>{
   }
   $("visualConfirm").style.display="none";
   hideVisualAutoBox();
+  vstate.status = "pending";
+  renderVisualCounts();
   $("visualModal").showModal();
   await loadVisualGroups();
   pollVisualStatus();
 };
-$("visualClose").onclick=()=>{ stopVisualPoll(); $("visualModal").close(); };
-$("visualModal").addEventListener("click",e=>{ if(e.target===$("visualModal")){ stopVisualPoll(); $("visualModal").close(); } });
+$("visualClose").onclick=()=>{ stopVisualPoll(); closeVisualPlayer(); $("visualModal").close(); };
+$("visualModal").addEventListener("click",e=>{ if(e.target===$("visualModal")){ stopVisualPoll(); closeVisualPlayer(); $("visualModal").close(); } });
 $("visualScan").onclick=startVisualScan;
-$("visualIncludeDone").addEventListener("change",loadVisualGroups);
+document.querySelectorAll("#visualStatusTabs button").forEach(b=>{
+  b.onclick = ()=>switchVisualStatus(b.dataset.status);
+});
+/* 视频确认：分组页只有缩略图不方便判断，点缩略图/播放按钮弹层直接播放原文件 */
+function openVisualPlayer(url){
+  if(!url) return;
+  const box = $("visualPlayer");
+  $("visualPlayerVideo").src = url;
+  box.style.display = "flex";
+}
+function closeVisualPlayer(){
+  const box = $("visualPlayer");
+  box.style.display = "none";
+  const v = $("visualPlayerVideo");
+  v.pause(); v.removeAttribute("src"); v.load();
+}
+$("visualList").addEventListener("click",e=>{
+  const btn = e.target.closest("button[data-vact]");
+  if(btn){
+    e.preventDefault();
+    setVisualIgnored(btn.dataset.g, btn.dataset.vact === "ignore");
+    return;
+  }
+  // 点播放按钮或可播放的缩略图区域 → 弹层播放
+  const trigger = e.target.closest("[data-play]") ||
+    e.target.closest(".vthumb.playable");
+  if(!trigger) return;
+  e.preventDefault();
+  const url = trigger.dataset.play ||
+    trigger.closest(".vcard")?.querySelector("[data-play]")?.dataset.play;
+  openVisualPlayer(url);
+});
+$("visualPlayerClose").onclick=closeVisualPlayer;
+$("visualPlayer").addEventListener("click",e=>{
+  if(e.target === $("visualPlayer")) closeVisualPlayer();
+});
 /* 改「保留」项后，同组其余项同步为勾选隐藏（已处置项除外），保持 N 选 1 */
 $("visualList").addEventListener("change",e=>{
   const t = e.target;
@@ -1937,6 +2029,7 @@ $("visualList").addEventListener("change",e=>{
 $("visualApply").onclick=applyVisual;
 $("visualAuto").onclick=previewVisualAuto;
 $("visualConf").addEventListener("change",()=>{ hideVisualAutoBox(); loadVisualGroups(); });
+$("visualOrder").addEventListener("change",()=>{ hideVisualAutoBox(); loadVisualGroups(); });
 $("visualRestore").onclick=restoreVisual;
 $("visualTrash").onclick=openVisualTrashConfirm;
 $("visualConfirmChk").addEventListener("change",e=>{ $("visualConfirmDo").disabled=!e.target.checked; });
