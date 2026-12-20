@@ -1942,11 +1942,39 @@ def run_visual_scan(lib: dict) -> None:
     threading.Thread(target=worker, daemon=True).start()
 
 
+VISUAL_KEEP_QUALITY_GAP_RATIO = 2.0
+
+
 def _keep_sort_key(item: dict) -> tuple:
-    """推荐保留排序（方案 §4.7）：本地存在且 local → 分辨率像素 → 码率 → size，降序。"""
+    """基础质量排序（方案 §4.7）：本地存在且 local → 分辨率像素 → 码率 → size，降序。"""
     exists = 1 if (item.get("exists") and item.get("state") == ml.FILE_STATE_LOCAL) else 0
     pixels = int(item.get("width") or 0) * int(item.get("height") or 0)
     return (exists, pixels, int(item.get("bitrate") or 0), int(item.get("size") or 0))
+
+
+def _large_keep_quality_gap(best: dict, tagged: dict) -> bool:
+    """最佳质量项是否在像素、码率或大小上至少达到有标签项的 2 倍。"""
+    best_pixels = int(best.get("width") or 0) * int(best.get("height") or 0)
+    tagged_pixels = int(tagged.get("width") or 0) * int(tagged.get("height") or 0)
+    pairs = ((best_pixels, tagged_pixels),
+             (int(best.get("bitrate") or 0), int(tagged.get("bitrate") or 0)),
+             (int(best.get("size") or 0), int(tagged.get("size") or 0)))
+    return any(a >= b * VISUAL_KEEP_QUALITY_GAP_RATIO
+               for a, b in pairs if a > 0 and b > 0)
+
+
+def _prefer_tagged_keep(items: list[dict]) -> None:
+    """质量差距不大时把最高质量的有标签项提为推荐；本地可用优先级保持不变。"""
+    if not items or items[0].get("tags"):
+        return
+    best = items[0]
+    best_exists = _keep_sort_key(best)[0]
+    tagged = next((it for it in items[1:]
+                   if it.get("tags") and _keep_sort_key(it)[0] == best_exists
+                   and not _large_keep_quality_gap(best, it)), None)
+    if tagged is not None:
+        items.remove(tagged)
+        items.insert(0, tagged)
 
 
 def _member_rows(conn: sqlite3.Connection, sha: str) -> list[dict]:
@@ -2056,6 +2084,12 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
     ignored_keys = ({r[0] for r in conn.execute(
         "SELECT group_key FROM dup_ignored_groups")}
         if _has_table(conn, "dup_ignored_groups") else set())
+    # 组内被人工移出的成员：按「扫描出的完整组身份」记录，重扫后仍能对上
+    excluded_map: dict[str, set[str]] = {}
+    if _has_table(conn, "dup_excluded_members"):
+        for r in conn.execute(
+                "SELECT group_key, sha256 FROM dup_excluded_members").fetchall():
+            excluded_map.setdefault(r[0], set()).add(r[1])
     scan_id = next((r["scan_id"] for r in rows if r["scan_id"]), None)
     groups: dict[int, dict] = {}
     for r in rows:
@@ -2070,16 +2104,27 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
             g["last_date"] = r["last_date"]
     out = []
     for gid, g in groups.items():
+        full_key = _dup_group_key([m["sha256"] for m in g["members"]])
+        excluded = excluded_map.get(full_key, set())
+        kept = [m for m in g["members"] if m["sha256"] not in excluded]
+        dropped = [m for m in g["members"] if m["sha256"] in excluded]
+        if not kept:
+            continue          # 整组都被移出，不再作为分组出现
         # 「已处置」= 组内至多剩一个未决定项（N 选 1 达成），且确实做过决定。
         # 不用 all(decision)：保留项本身不写 dup_decisions（写了会被全站隐藏），
         # 用 all() 会让刚处理完的组一直留在待处置列表里。
-        undecided = sum(1 for m in g["members"] if not m["decision"])
-        done = undecided <= 1 and undecided < len(g["members"])
-        conf, level, reasons = _visual_confidence(g["members"])
-        key = _dup_group_key([m["sha256"] for m in g["members"]])
+        undecided = sum(1 for m in kept if not m["decision"])
+        done = undecided <= 1 and undecided < len(kept)
+        # 移出后不足 2 个已构不成重复，视为处理完毕（仍可从这里恢复移出项）
+        dissolved = len(kept) < 2
+        if dissolved:
+            done = True
+        conf, level, reasons = _visual_confidence(kept)
+        key = _dup_group_key([m["sha256"] for m in kept])
         out.append({"group_id": gid, "library_id": l["id"], "library_name": l["name"],
-                    "scan_id": scan_id, "members": g["members"],
+                    "scan_id": scan_id, "members": kept, "excluded": dropped,
                     "last_date": g["last_date"], "group_key": key,
+                    "full_key": full_key, "dissolved": dissolved,
                     "confidence": conf, "conf_level": level, "conf_reasons": reasons,
                     "done": done, "ignored": key in ignored_keys})
     return out
@@ -2108,13 +2153,32 @@ def _group_items(conn: sqlite3.Connection, l: dict, group: dict) -> list[dict]:
         enr["decision"] = m["decision"]
         items.append(enr)
     items.sort(key=_keep_sort_key, reverse=True)
+    _prefer_tagged_keep(items)
     return items
+
+
+def _tag_sha_set(conn: sqlite3.Connection, tag: str) -> set[str] | None:
+    """取「带某标签（含子标签）」的 sha 集合；tag 为空返回 None 表示不筛选。
+
+    tag 为 UNTAGGED_TAG 时返回「有标签」的 sha 集合，由调用方反向判断。
+    """
+    if not tag:
+        return None
+    if not _has_table(conn, "file_tags"):
+        return set()
+    if tag == UNTAGGED_TAG:
+        return {r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM file_tags")}
+    prefix = tag + ml.TAG_SEP
+    return {r[0] for r in conn.execute(
+        "SELECT DISTINCT sha256 FROM file_tags "
+        "WHERE tag=? OR substr(tag,1,?)=?", (tag, len(prefix), prefix))}
 
 
 def visual_groups(library: str | None, include_done: bool = False,
                   page: int = 1, per: int = VISUAL_GROUPS_PER,
                   min_conf: int | None = None,
-                  status: str = "pending", order: str = "conf_desc") -> dict:
+                  status: str = "pending", order: str = "conf_desc",
+                  tag: str | None = None) -> dict:
     """分组级分页返回当前扫描结果：先取全部组元信息，再只为当前页加载成员详情。
 
     status 三态（另加 all）：
@@ -2136,6 +2200,7 @@ def visual_groups(library: str | None, include_done: bool = False,
     metas: list[dict] = []
     conns: dict[str, sqlite3.Connection] = {}
     libs_by_id: dict[str, dict] = {}
+    tag_sets: dict[str, set[str] | None] = {}
     try:
         for l in libs:
             db_path = ml.library_db_path(l)
@@ -2144,7 +2209,20 @@ def visual_groups(library: str | None, include_done: bool = False,
             conn = _connect(db_path)
             conns[l["id"]] = conn
             libs_by_id[l["id"]] = l
+            if tag:
+                tag_sets[l["id"]] = _tag_sha_set(conn, tag)
             metas.extend(_group_meta(conn, l))
+        if tag:
+            # 组内任一成员带该标签即保留本组（含子标签、含已移出成员）；
+            # 选「无标签」时反过来：整组成员都没有任何标签的组才展示
+            def _hit(g: dict) -> bool:
+                pool = tag_sets.get(g["library_id"]) or set()
+                return any(m["sha256"] in pool
+                           for m in list(g["members"]) + list(g["excluded"]))
+            if tag == UNTAGGED_TAG:
+                metas = [g for g in metas if not _hit(g)]
+            else:
+                metas = [g for g in metas if _hit(g)]
         pending = [g for g in metas if not g["done"] and not g["ignored"]]
         done = [g for g in metas if g["done"] and not g["ignored"]]
         ignored = [g for g in metas if g["ignored"]]
@@ -2168,21 +2246,24 @@ def visual_groups(library: str | None, include_done: bool = False,
             if conn is None or lib_meta is None:
                 continue
             items = _group_items(conn, lib_meta, g)
+            excluded_items = (_group_items(conn, lib_meta, {"members": g["excluded"]})
+                              if g.get("excluded") else [])
             out.append({"group_id": g["group_id"], "library_id": g["library_id"],
                         "library_name": g["library_name"], "group_key": g["group_key"],
+                        "full_key": g["full_key"], "dissolved": g["dissolved"],
                         "done": g["done"], "ignored": g["ignored"],
                         "keep": items[0]["sha256"] if items else None,
                         "confidence": g.get("confidence", 0),
                         "conf_level": g.get("conf_level", "low"),
                         "conf_reasons": g.get("conf_reasons", []),
-                        "items": items})
+                        "items": items, "excluded": excluded_items})
         scan_id = next((g["scan_id"] for g in metas if g["scan_id"]), None)
     finally:
         for conn in conns.values():
             conn.close()
     return {"scan_id": scan_id, "groups": out, "job": VISUAL_JOB.snapshot(),
             "page": page, "per": per, "pages": pages, "total_groups": len(shown),
-            "status": status, "order": order,
+            "status": status, "order": order, "tag": tag or "",
             "pending_groups": len(pending), "done_groups": len(done),
             "ignored_groups": len(ignored), "all_groups": len(metas)}
 
@@ -2232,8 +2313,63 @@ def visual_ignore(library: str | None, groups: list[dict] | None = None,
     return {"updated": changed, "ignored": bool(ignored)}
 
 
+def visual_exclude(library: str | None, full_key: str, sha256: str,
+                   excluded: bool = True) -> dict:
+    """把单条内容移出所在分组（或撤销移出）。
+
+    按扫描出的「完整组身份摘要 full_key」+ sha 落库：重扫后组号变了仍能对上，
+    剩余成员 <2 时该组自然消失。只影响分组展示，不隐藏、不动文件。
+    """
+    full_key = (full_key or "").strip()
+    sha256 = (sha256 or "").strip().lower()
+    if not full_key or not sha256:
+        raise ValueError("缺少 full_key 或 sha256")
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    conn = ml.open_b_db(ml.library_out_dir(lib) / ml.MEDIA_DB_NAME)
+    try:
+        if excluded:
+            conn.execute(
+                "INSERT OR REPLACE INTO dup_excluded_members"
+                "(group_key,sha256,created_at) VALUES(?,?,?)",
+                (full_key, sha256, _now_iso()))
+        else:
+            conn.execute(
+                "DELETE FROM dup_excluded_members WHERE group_key=? AND sha256=?",
+                (full_key, sha256))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"excluded": bool(excluded), "sha256": sha256}
+
+
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _merge_tags_to_keep(conn: sqlite3.Connection, keep: str,
+                        hides: list[str]) -> list[str]:
+    """把被隐藏内容的标签并入保留项（按内容 sha 生效）。
+
+    例：A 标签 m,q、B 标签 p,q，推荐保留 A → A 变为 m,q,p。
+    保留项原有标签全部留下，只做并集；顺带展开祖先并记一条标签历史。
+    """
+    if not keep or not hides or not _has_table(conn, "file_tags"):
+        return []
+    before = _tags_of(conn, keep)
+    incoming: list[str] = []
+    for sha in hides:
+        for tg in _tags_of(conn, sha):
+            if tg not in incoming:
+                incoming.append(tg)
+    final = ml.expand_tags(before + incoming)
+    added = [t for t in final if t not in before]
+    if not added:
+        return []
+    _write_tags(conn, keep, final)
+    _ensure_tag_versions(conn)
+    _record_version(conn, "dedupe", added, [], {keep: {"before": before, "after": final}})
+    return added
 
 
 def visual_apply(library: str | None, groups: list[dict]) -> dict:
@@ -2245,12 +2381,12 @@ def visual_apply(library: str | None, groups: list[dict]) -> dict:
     try:
         scan_id = visual_dedup.latest_scan_id(conn)
         changed = 0
+        merged = 0
         for g in groups or []:
             keep = (g.get("keep") or "").strip() or None
-            for sha in (g.get("hide") or []):
-                sha = (sha or "").strip().lower()
-                if not sha or sha == keep:
-                    continue
+            hide = [(sha or "").strip().lower() for sha in (g.get("hide") or [])]
+            hide = [sha for sha in hide if sha and sha != keep]
+            for sha in hide:
                 conn.execute(
                     "INSERT OR REPLACE INTO dup_decisions"
                     "(sha256,action,group_scan,keep_sha256,reason,decided_at,trashed_at) "
@@ -2258,10 +2394,12 @@ def visual_apply(library: str | None, groups: list[dict]) -> dict:
                     (sha, "hidden", scan_id, keep,
                      "manual", _now_iso()))
                 changed += 1
+            if keep and hide:
+                merged += len(_merge_tags_to_keep(conn, keep, hide))
         conn.commit()
     finally:
         conn.close()
-    return {"updated": changed}
+    return {"updated": changed, "tags_merged": merged}
 
 
 def visual_apply_auto(library: str | None, min_conf: int | None = None,
@@ -2282,6 +2420,7 @@ def visual_apply_auto(library: str | None, min_conf: int | None = None,
     db_path = ml.library_db_path(lib)
     plan: list[dict] = []
     updated = 0
+    merged = 0
     skipped = {"low_conf": 0, "too_many": 0}
     pending = 0
     if db_path.exists():
@@ -2325,12 +2464,15 @@ def visual_apply_auto(library: str | None, min_conf: int | None = None,
                     "INSERT OR REPLACE INTO dup_decisions"
                     "(sha256,action,group_scan,keep_sha256,reason,decided_at,trashed_at) "
                     "VALUES(?,?,?,?,?,?,NULL)", rows)
+                for p in plan:
+                    merged += len(_merge_tags_to_keep(conn, p["keep"], p["hide"]))
                 conn.commit()
                 updated = len(rows)
         finally:
             conn.close()
     return {"dry_run": dry_run, "plan": plan, "groups": len(plan),
             "updated": updated, "pending": pending, "skipped": skipped,
+            "tags_merged": merged,
             "min_conf": min_conf, "max_members": max_members, "max_groups": max_groups}
 
 
@@ -2379,12 +2521,13 @@ class VisualDependencyError(ml.DependencyError):
 def visual_trash(library: str | None, groups: list[dict] | None = None,
                  shas: list[str] | None = None, status: str | None = None,
                  dry_run: bool = False) -> dict:
-    """清理：按 sha 聚合全部硬链接 path 一起移入回收站，再移 .thumbs 缩略图。
+    """清理：按 sha 聚合全部硬链接 path 一起移入回收站（不动缩略图）。
 
     目标来源两种：显式 groups/shas（按勾选），或 status='done'（清理全部「已处置」组
     里被判为 hidden 的成员）。dry_run=True 只统计不移动，供前端确认框预览。
     只处理 state='local' 且实际存在的路径；cold 无本地文件跳过。
     写 dup_decisions action='trashed'；A 库零改动（判重命中，永不重下）。
+    缩略图一律保留：内容可能仍从回收站还原，也便于日后复查分组。
     """
     lib = ml.get_library(library) if library else None
     lib = lib or ml.active_library()
@@ -2418,7 +2561,6 @@ def visual_trash(library: str | None, groups: list[dict] | None = None,
             return {"moved": 0, "failed": [], "freed": 0, "paths": 0, "thumbs": 0}
 
         file_paths: list[str] = []
-        thumb_paths: list[str] = []
         freed = 0
         plan: dict[str, list[str]] = {}
         for sha in targets:
@@ -2432,20 +2574,22 @@ def visual_trash(library: str | None, groups: list[dict] | None = None,
                 if fp.exists():
                     file_paths.append(str(fp))
                     freed += int(r["size"] or 0)
-            tp = ml.thumb_path(lib_root, sha)
-            if tp.is_file():
-                thumb_paths.append(str(tp))
         if dry_run:
             return {"dry_run": True, "contents": len(targets),
-                    "paths": len(file_paths), "freed": freed,
-                    "thumbs": len(thumb_paths)}
-        if not file_paths and not thumb_paths:
+                    "paths": len(file_paths), "freed": freed, "thumbs": 0}
+        if not file_paths:
             return {"moved": 0, "failed": [], "freed": 0, "paths": 0, "thumbs": 0,
                     "note": "没有可清理的本地文件（可能已归档为 cold）"}
-        moved, failed = _send2trash(file_paths + thumb_paths)
+        moved, failed = _send2trash(file_paths)
         moved_set = set(moved)
         scan_id = visual_dedup.latest_scan_id(conn)
         trashed = 0
+        merged: dict[str, list[str]] = {}
+        for sha, keep in targets.items():
+            if keep:
+                merged.setdefault(keep, []).append(sha)
+        merged_tags = sum(len(_merge_tags_to_keep(conn, keep, hides))
+                          for keep, hides in merged.items())
         for sha, paths in plan.items():
             if not any(str((lib_root / p)) in moved_set for p in paths):
                 # 该 sha 没有任何路径被移动（可能全 cold/缺失），仍按决定隐藏
@@ -2461,8 +2605,8 @@ def visual_trash(library: str | None, groups: list[dict] | None = None,
     finally:
         conn.close()
     return {"moved": len(moved), "failed": failed, "freed": freed,
-            "paths": len(file_paths), "thumbs": len(thumb_paths),
-            "trashed": trashed}
+            "paths": len(file_paths), "thumbs": 0,
+            "trashed": trashed, "tags_merged": merged_tags}
 
 
 def run_restore_job(params: dict, lib: dict) -> dict | None:
@@ -2815,6 +2959,7 @@ class Handler(BaseHTTPRequestHandler):
             vlib = query.get("library", [""])[0] or None
             vstatus = query.get("status", [""])[0] or None
             vorder = query.get("order", [""])[0] or "conf_desc"
+            vtag = query.get("tag", [""])[0] or None
             try:
                 page = int(query.get("page", ["1"])[0])
                 per = int(query.get("per", [str(VISUAL_GROUPS_PER)])[0])
@@ -2824,7 +2969,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json({"ok": True, **visual_groups(
                 vlib, include_done, page, per, min_conf or None,
-                status=vstatus or "pending", order=vorder)})
+                status=vstatus or "pending", order=vorder, tag=vtag)})
             return
         if path == "/api/libraries":
             self.send_json({"ok": True, **library_snapshot()})
@@ -3230,6 +3375,22 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = visual_ignore(body.get("library_id"), groups, keys,
                                        ignored=bool(body.get("ignored", True)))
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/visual/exclude":
+            body = self.read_json()
+            try:
+                result = visual_exclude(body.get("library_id"),
+                                        body.get("full_key", ""),
+                                        body.get("sha256", ""),
+                                        excluded=bool(body.get("excluded", True)))
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
             except sqlite3.OperationalError as exc:
                 self.send_error_json(
                     f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)

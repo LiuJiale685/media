@@ -575,6 +575,18 @@ dialog.modal dd { margin: 0; word-break: break-all; }
 .vcard .vthumb { position: relative; background: #000; aspect-ratio: 4/3; overflow: hidden; }
 .vcard .vthumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .vcard .vthumb .ph { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; }
+/* 缩略图右上角叉：把这一个资源单独移出本组（不隐藏、不动文件） */
+.vcard .vthumb .vexclude {
+  position: absolute; top: 5px; right: 5px; z-index: 3; width: 22px; height: 22px;
+  border-radius: 50%; border: 0; cursor: pointer; padding: 0; line-height: 1;
+  background: rgba(0,0,0,.62); color: #fff; font-size: 15px;
+  display: flex; align-items: center; justify-content: center;
+}
+.vcard .vthumb .vexclude:hover { background: var(--err); }
+/* 已移出本组的成员：折叠区，样式弱化并标明「已移出本组」 */
+.vexcluded { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.vcard.excluded { opacity: .6; border-style: dashed; width: 180px; }
+.vcard.excluded .vthumb { aspect-ratio: 16/9; }
 /* 视频：缩略图上覆盖播放按钮，点缩略图或按钮即弹层播放原文件（便于人工确认是否重复） */
 .vcard .vthumb.playable { cursor: pointer; }
 .vcard .vthumb .vplay {

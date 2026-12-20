@@ -1588,11 +1588,29 @@ $("tgStart").onclick = async ()=>{
  * 其余勾「隐藏」；动作只影响展示/移入回收站，可逆，不阻断下载、不删 A 库。 */
 const vstate = { groups: [], scanId: null, poll: null, busy: false,
                  page: 0, pages: 1, total: 0, pending: 0, loading: false,
-                 status: "pending", counts: {pending: 0, done: 0, ignored: 0} };
+                 status: "pending", counts: {pending: 0, done: 0, ignored: 0},
+                 excludedOpen: new Set(), picks: new Map() };
 
 function visualLibParam(){
   const id = viewer.state.library;
   return (id && id !== "all") ? String(id) : "";
+}
+/* 标签筛选下拉：填充当前库有内容的标签（含无标签项），保留已选值 */
+async function loadVisualTags(){
+  const sel = $("visualTag");
+  if(!sel) return;
+  const cur = sel.value||"";
+  try{
+    const r = await fetch("/api/tags?library="+encodeURIComponent(visualLibParam()));
+    const {tags} = await r.json();
+    const opts = (tags||[]).filter(t=>t.count>0)
+      .sort((a,b)=>a.tag.localeCompare(b.tag,"zh"))
+      .map(t=>`<option value="${escapeHtml(t.tag)}">${escapeHtml(t.tag)} (${t.count})</option>`);
+    sel.innerHTML = `<option value="">全部标签</option>`
+      + `<option value="__untagged__">无标签</option>` + opts.join("");
+    sel.value = cur;
+    if(sel.value !== cur) sel.value = "";   // 换库后原标签不存在则回到全部
+  }catch(e){ /* 忽略 */ }
 }
 function vMetaLine(it){
   const bits = [];
@@ -1625,8 +1643,11 @@ function vCardHtml(it, keep, gidx){
     : done==="hidden" ? `<span class="pill warn">已隐藏</span>` : "";
   const sha = String(it.sha256||"");
   const shaLine = sha ? `<div class="muted" style="font-size:11px;margin-top:4px;font-family:ui-monospace,Consolas,monospace;word-break:break-all" title="${escapeHtml(sha)}">sha ${escapeHtml(sha.slice(0,16))}…</div>` : "";
+  // 右上角叉：这条和组内其余内容无关，单独移出本组（不隐藏、不动文件）
+  const excludeBtn = `<button class="vexclude" data-exclude="${escapeHtml(it.sha256)}" data-g="${gidx}"
+    title="与组内其余内容无关，移出本组">×</button>`;
   return `<div class="vcard${isKeep?" keep":""}${done?" done":""}" data-g="${gidx}" data-sha="${escapeHtml(it.sha256)}">
-    <div class="vthumb${playable?" playable":""}">${thumb}<div class="vbadges">${isKeep?'<span class="pill ok">推荐保留</span>':""}${decBadge}</div>${playBtn}</div>
+    <div class="vthumb${playable?" playable":""}">${thumb}${excludeBtn}<div class="vbadges">${isKeep?'<span class="pill ok">推荐保留</span>':""}${decBadge}</div>${playBtn}</div>
     <div class="vmeta"><div class="t" title="${escapeHtml(it.name||'')}">${escapeHtml(it.name||'(无文件名)')}</div>
       <div class="muted" style="font-size:11.5px;margin-top:4px">${vMetaLine(it)}</div>
       <div style="margin-top:5px;min-height:16px">${tags}</div>
@@ -1636,6 +1657,17 @@ function vCardHtml(it, keep, gidx){
         <label class="chk-inline"><input type="radio" name="keep-${gidx}" value="${escapeHtml(it.sha256)}" ${isKeep?"checked":""}> 保留</label>
         <label class="chk-inline"><input type="checkbox" name="hide-${gidx}" value="${escapeHtml(it.sha256)}" ${(!isKeep && !done)?"checked":""}> 隐藏</label>
       </div>
+    </div></div>`;
+}
+/* 已移出的成员：折叠展示，可一键移回本组 */
+function vExcludedHtml(it, gidx){
+  const thumb = it.thumb ? `<img loading="lazy" src="${it.thumb}" alt="">` : `<div class="ph">${escapeHtml(KIND_LABEL[it.kind]||it.kind)}</div>`;
+  return `<div class="vcard excluded" data-sha="${escapeHtml(it.sha256)}">
+    <div class="vthumb">${thumb}</div>
+    <div class="vmeta"><div class="t" title="${escapeHtml(it.name||'')}">${escapeHtml(it.name||'(无文件名)')}</div>
+      <div class="muted" style="font-size:11.5px;margin-top:4px">${vMetaLine(it)}</div>
+      <div class="vctl"><button class="ghost" data-vact="unexclude" data-g="${gidx}"
+        data-sha="${escapeHtml(it.sha256)}">移回本组</button></div>
     </div></div>`;
 }
 function renderVisualGroups(){
@@ -1654,37 +1686,61 @@ function renderVisualGroups(){
       const ignoreBtn = g.ignored
         ? `<button class="ghost" data-vact="unignore" data-g="${gidx}">取消忽略</button>`
         : `<button class="ghost" data-vact="ignore" data-g="${gidx}">忽略本组</button>`;
+      const nExc = (g.excluded||[]).length;
+      const openExc = vstate.excludedOpen.has(g.full_key);
+      const excBtn = nExc
+        ? `<button class="ghost" data-vact="showexcluded" data-g="${gidx}">已移出 ${nExc} 项${openExc?" ▲":" ▼"}</button>` : "";
+      const excPanel = (nExc && openExc)
+        ? `<div class="vexcluded"><div class="muted" style="font-size:11.5px;margin:0 0 6px">
+             以下内容已单独移出本组，不再参与判重；文件本身保持不变。</div>
+            <div class="vcards">${g.excluded.map(it=>vExcludedHtml(it, gidx)).join("")}</div></div>`
+        : "";
+      const stateBadge = g.dissolved
+        ? `<span class="pill warn">已移出</span>`
+        : tab==="done" ? `<span class="pill ok">已处置</span>` : "";
+      const headCount = g.dissolved
+        ? `剩 ${g.items.length} 个内容`
+        : `${g.items.length} 个内容`;
       return `<div class="vgroup${g.ignored?" ignored":""}">
         <div class="vgroup-head">
-          <span>第 ${gidx+1} 组 · ${g.items.length} 个内容 · ${escapeHtml(g.library_name||"")} · ${confBadge(g)}</span>
-          <span class="acts">${tab==="done"?`<span class="pill ok">已处置</span>`:""}${ignoreBtn}</span>
+          <span>第 ${gidx+1} 组 · ${headCount} · ${escapeHtml(g.library_name||"")} · ${confBadge(g)}</span>
+          <span class="acts">${stateBadge}${excBtn}${ignoreBtn}</span>
         </div>
-        <div class="vcards">${cards}</div></div>`;
+        <div class="vcards">${cards}</div>${excPanel}</div>`;
     }).join("");
     restoreVisualPicks();
   }
   renderVisualMore();
 }
-/* 追加分页会整块重渲染，先把已勾选的保留/隐藏项记到 vstate，渲染后再回填 */
+/* 分组页的「保留 / 隐藏」人工勾选存在 vstate.picks（按组身份 group_key），
+   这样点别的组（忽略、移出成员、翻页）触发整块重渲染后，本组的手动改选仍能还原，
+   不会被服务端默认推荐保留项覆盖。 */
+function visualPickKey(g){
+  return g ? (g.full_key || g.group_key || "") : "";
+}
 function snapshotVisualPicks(){
   vstate.groups.forEach((g,gidx)=>{
+    const key = visualPickKey(g);
+    if(!key) return;
     const keepEl = document.querySelector(`input[name="keep-${gidx}"]:checked`);
-    g._keep = keepEl ? keepEl.value : null;
-    g._hide = [...document.querySelectorAll(`input[name="hide-${gidx}"]:checked`)]
-      .map(el=>el.value);
+    vstate.picks.set(key, {
+      keep: keepEl ? keepEl.value : null,
+      hide: [...document.querySelectorAll(`input[name="hide-${gidx}"]:checked`)]
+        .map(el=>el.value)});
   });
 }
 function restoreVisualPicks(){
   vstate.groups.forEach((g,gidx)=>{
-    if(g._keep){
-      const el = document.querySelector(`input[name="keep-${gidx}"][value="${g._keep}"]`);
+    const p = vstate.picks.get(visualPickKey(g));
+    if(!p) return;
+    if(p.keep){
+      const el = document.querySelector(`input[name="keep-${gidx}"][value="${p.keep}"]`);
       if(el) el.checked = true;
     }
-    // 有快照就按快照精确还原（含取消勾选），没有才沿用默认的「除保留项外全勾隐藏」
-    if(!Array.isArray(g._hide)) return;
+    // 精确还原隐藏勾选（含取消勾选），没有快照才沿用默认的「除保留项外全勾隐藏」
     g.items.forEach(it=>{
       const el = document.querySelector(`input[name="hide-${gidx}"][value="${it.sha256}"]`);
-      if(el) el.checked = g._hide.includes(it.sha256);
+      if(el) el.checked = p.hide.includes(it.sha256);
     });
   });
 }
@@ -1711,6 +1767,7 @@ function renderVisualMore(){
   }
 }
 async function loadVisualGroups(){
+  snapshotVisualPicks();      // groups 清空前先记下当前页的手动勾选
   vstate.page = 0; vstate.pages = 1; vstate.groups = [];
   await fetchVisualGroups(1);
 }
@@ -1720,11 +1777,15 @@ async function loadMoreVisualGroups(){
   await fetchVisualGroups(vstate.page + 1);
 }
 async function fetchVisualGroups(page){
+  // 重渲染前先把手动勾选记下来：点忽略/移出成员/翻页都会走这里
+  snapshotVisualPicks();
   vstate.loading = true;
   const p = new URLSearchParams({status: vstate.status, page: String(page),
     order: $("visualOrder").value||"conf_desc"});
   const minConf = Number($("visualConf").value||0);
   if(minConf > 0) p.set("min_conf", String(minConf));
+  const vtag = $("visualTag").value||"";
+  if(vtag) p.set("tag", vtag);
   const lp = visualLibParam(); if(lp) p.set("library", lp);
   try{
     const d = await (await fetch("/api/visual/groups?"+p)).json();
@@ -1787,6 +1848,21 @@ async function setVisualIgnored(gidx, ignored){
     loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); }
 }
+/* 把单条内容移出所在分组（excluded=false 为移回），不隐藏、不动文件 */
+async function excludeVisualMember(g, sha256, excluded=true){
+  if(!g.full_key || !sha256) return;
+  try{
+    const r = await fetch("/api/visual/exclude",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:g.library_id, full_key:g.full_key,
+        sha256, excluded})});
+    const d = await r.json();
+    if(!d.ok){ toast(d.error||"操作失败"); return; }
+    toast(excluded ? "已移出本组，不再参与判重" : "已移回本组");
+    await loadVisualGroups();
+    loadStats(); loadTags(); load();
+  }catch(e){ toast("请求失败："+e.message); }
+}
 function stopVisualPoll(){ if(vstate.poll){ clearInterval(vstate.poll); vstate.poll=null; } }
 async function pollVisualStatus(){
   try{
@@ -1843,7 +1919,7 @@ async function applyVisual(){
     if(!d.ok){ toast(d.error||"应用失败"); return; }
     await loadVisualGroups();
     // 已处置的组默认退出列表，这里直接换出下一批待处置组
-    toast(`已隐藏 ${d.updated||0} 个内容，剩余待处置 ${vstate.pending} 组`);
+    toast(`已隐藏 ${d.updated||0} 个内容，合并 ${d.tags_merged||0} 个标签到保留项，剩余待处置 ${vstate.pending} 组`);
     loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); }
 }
@@ -1911,7 +1987,7 @@ async function doVisualAuto(){
     if(!d.ok){ toast(d.error||"处理失败"); if(btn) btn.disabled = false; return; }
     hideVisualAutoBox();
     await loadVisualGroups();
-    toast(`已自动处理 ${d.groups||0} 组，隐藏 ${d.updated||0} 个内容，剩余待处置 ${vstate.pending} 组`);
+    toast(`已自动处理 ${d.groups||0} 组，隐藏 ${d.updated||0} 个内容，合并 ${d.tags_merged||0} 个标签到保留项，剩余待处置 ${vstate.pending} 组`);
     loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); if(btn) btn.disabled = false; }
 }
@@ -1942,7 +2018,7 @@ async function openVisualTrashConfirm(){
   $("visualConfirmText").innerHTML =
     `将把「已处置」组中未保留的 <b>${d.contents}</b> 个内容（共 <b>${d.paths}</b> 条硬链接路径）` +
     `移入<b>回收站</b>，预计释放 <b>${fmtSize(d.freed||0)}</b>。<br>` +
-    `cold/缺失的内容本地无文件，只做隐藏处理。` +
+    `cold/缺失的内容本地无文件，只做隐藏处理。<b>缩略图全部保留</b>，便于复查与还原。` +
     `<br>A 库下载记录保留，清理后不会重新下载；可从回收站还原。`;
   $("visualConfirmChk").checked = false;
   $("visualConfirmDo").disabled = true;
@@ -1971,6 +2047,7 @@ $("btnVisual").onclick=async ()=>{
   vstate.status = "pending";
   renderVisualCounts();
   $("visualModal").showModal();
+  loadVisualTags();
   await loadVisualGroups();
   pollVisualStatus();
 };
@@ -1994,10 +2071,35 @@ function closeVisualPlayer(){
   v.pause(); v.removeAttribute("src"); v.load();
 }
 $("visualList").addEventListener("click",e=>{
+  // 缩略图右上角叉：只把这一条移出所在分组，不隐藏、不动文件
+  const exBtn = e.target.closest("button[data-exclude]");
+  if(exBtn){
+    e.preventDefault();
+    e.stopPropagation();
+    const g = vstate.groups[+exBtn.dataset.g];
+    if(!g) return;
+    excludeVisualMember(g, exBtn.dataset.exclude);
+    return;
+  }
   const btn = e.target.closest("button[data-vact]");
   if(btn){
     e.preventDefault();
-    setVisualIgnored(btn.dataset.g, btn.dataset.vact === "ignore");
+    const act = btn.dataset.vact, gidx = +btn.dataset.g;
+    if(act === "unexclude"){
+      const g = vstate.groups[gidx];
+      if(g){ vstate.excludedOpen.add(g.full_key); excludeVisualMember(g, btn.dataset.sha, false); }
+      return;
+    }
+    if(act === "showexcluded"){
+      const g = vstate.groups[gidx];
+      if(g){
+        if(vstate.excludedOpen.has(g.full_key)) vstate.excludedOpen.delete(g.full_key);
+        else vstate.excludedOpen.add(g.full_key);
+        renderVisualGroups();
+      }
+      return;
+    }
+    setVisualIgnored(btn.dataset.g, act === "ignore");
     return;
   }
   // 点播放按钮或可播放的缩略图区域 → 弹层播放
@@ -2029,6 +2131,7 @@ $("visualList").addEventListener("change",e=>{
 $("visualApply").onclick=applyVisual;
 $("visualAuto").onclick=previewVisualAuto;
 $("visualConf").addEventListener("change",()=>{ hideVisualAutoBox(); loadVisualGroups(); });
+$("visualTag").addEventListener("change",()=>{ hideVisualAutoBox(); loadVisualGroups(); });
 $("visualOrder").addEventListener("change",()=>{ hideVisualAutoBox(); loadVisualGroups(); });
 $("visualRestore").onclick=restoreVisual;
 $("visualTrash").onclick=openVisualTrashConfirm;

@@ -267,6 +267,18 @@ CREATE TABLE IF NOT EXISTS dup_ignored_groups (
 );
 """
 
+# 组内「移出成员」：人工审核发现某条与组内其余内容无关，单独移出该组。
+# 按「完整组身份摘要 + 被移出的 sha」记录，重扫后组号变化仍能对上；
+# 移出后剩余成员 <2 时该组自然消失。仅存在于 B 库，A 库零改动。
+DUP_EXCLUDED_DDL = """
+CREATE TABLE IF NOT EXISTS dup_excluded_members (
+    group_key  TEXT NOT NULL,
+    sha256     TEXT NOT NULL,
+    created_at TEXT,
+    PRIMARY KEY (group_key, sha256)
+);
+"""
+
 # B 库（media.sqlite）：媒体业务全量——身份列 + state/archive_id/tags/缩略图 +
 # 打标历史/归档账本/file_tags/收藏夹/deleted_messages + 视觉判重三表。媒体端独占维护。
 B_SCHEMA = _FILES_TABLE_DDL + _FILES_INDEX_DDL + ARCHIVES_DDL + """
@@ -277,7 +289,8 @@ CREATE TABLE IF NOT EXISTS file_tags (
 );
 CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag);
 """ + COLLECTIONS_DDL + _DELETED_MESSAGES_DDL + TAG_VERSIONS_DDL + TAG_ALIASES_DDL \
-    + VISUAL_SIGS_DDL + DUP_GROUPS_DDL + DUP_DECISIONS_DDL + DUP_IGNORED_DDL
+    + VISUAL_SIGS_DDL + DUP_GROUPS_DDL + DUP_DECISIONS_DDL + DUP_IGNORED_DDL \
+    + DUP_EXCLUDED_DDL
 
 
 # 兼容别名：老调用方/单测仍用 SCHEMA（= B 全量）。新代码请用 A_SCHEMA / B_SCHEMA。

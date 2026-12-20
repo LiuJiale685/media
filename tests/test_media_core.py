@@ -1911,6 +1911,100 @@ class VisualDedupTest(unittest.TestCase):
                       [it["sha256"] for it in p1["groups"][0]["items"]])
         self.assertNotIn("paths", p1["groups"][0]["items"][0])  # 冗余字段不再下发
 
+    def test_visual_keep_prefers_tags_unless_quality_gap_large(self):
+        # 差距不足 2 倍时优先有标签项；任一质量指标达到 2 倍则仍推荐高质量项
+        rows = [
+            ("a" * 64, "media/a.mp4", 12_000_000, 1),
+            ("b" * 64, "media/b.mp4", 8_000_000, 1),
+            ("c" * 64, "media/c.mp4", 30_000_000, 2),
+            ("d" * 64, "media/d.mp4", 8_000_000, 2),
+        ]
+        for sha, path, size, gid in rows:
+            self._add(sha, path, kind="video", size=size, dur=10, w=1280, h=720)
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',?,?,0,'now')", (gid, sha))
+        for sha in ("b" * 64, "d" * 64):
+            self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'收藏')", (sha,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            result = srv.visual_groups("tmp", include_done=True)
+        keeps = {g["group_id"]: g["keep"] for g in result["groups"]}
+        self.assertEqual(keeps[1], "b" * 64)
+        self.assertEqual(keeps[2], "c" * 64)
+
+    def test_visual_apply_merges_hidden_tags_into_keep(self):
+        # 隐藏 B 时把 B 的标签并入推荐保留项 A：A(m,q) + B(p,q) → A(m,q,p)
+        for sha, path in (("a" * 64, "media/a.jpg"), ("b" * 64, "media/b.jpg")):
+            self._add(sha, path, size=1000)
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',1,?,0,'now')", (sha,))
+        for sha, tags in (("a" * 64, ("m", "q")), ("b" * 64, ("p", "q"))):
+            for tg in tags:
+                self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,?)",
+                                  (sha, tg))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            r = srv.visual_apply("tmp", [{"keep": "a" * 64, "hide": ["b" * 64]}])
+        self.assertEqual(r["updated"], 1)
+        self.assertEqual(r["tags_merged"], 1)
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("a" * 64,))]
+        self.assertEqual(sorted(tags), ["m", "p", "q"])
+        # 隐藏项标签原样保留，便于「恢复」后不丢标签
+        b_tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("b" * 64,))]
+        self.assertEqual(sorted(b_tags), ["p", "q"])
+        # files.tags 展示列同步
+        shown = self.conn.execute(
+            "SELECT tags FROM files WHERE sha256=?", ("a" * 64,)).fetchone()[0]
+        self.assertEqual(sorted(shown.split(",")), ["m", "p", "q"])
+
+    def test_visual_apply_keeps_hierarchy_when_merging(self):
+        # 层级标签并入也展开祖先：A/B 并入后补上 A
+        for sha in ("a" * 64, "b" * 64):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000)
+        self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'A/B')", ("b" * 64,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.visual_apply("tmp", [{"keep": "a" * 64, "hide": ["b" * 64]}])
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("a" * 64,))]
+        self.assertEqual(tags, ["A", "A/B"])
+
+    def test_visual_apply_auto_merges_tags(self):
+        # 一键处理同样并标签：隐藏项的标签并入该组保留项
+        sig = bytes(8)
+        for sha, w, h in (("c" * 64, 1920, 1080), ("d" * 64, 1280, 720)):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000, w=w, h=h)
+            self._sig(sha, sig)
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',1,?,0,'now')", (sha,))
+        self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'m')", ("c" * 64,))
+        self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'p')", ("d" * 64,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            dry = srv.visual_apply_auto("tmp", dry_run=True, min_conf=95)
+            self.assertEqual(dry["groups"], 1)
+            self.assertEqual([x[0] for x in self.conn.execute(
+                "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("c" * 64,))],
+                ["m"], "dry_run 不得写标签")
+            real = srv.visual_apply_auto("tmp", dry_run=False, min_conf=95)
+        self.assertEqual(real["tags_merged"], 1)
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("c" * 64,))]
+        self.assertEqual(tags, ["m", "p"])
+
     def test_visual_groups_hide_done(self):
         # 全组已处置时默认不展示，include_done 才返回
         self._add("a" * 64, "media/a.jpg", "photo", size=1000)
@@ -1965,6 +2059,46 @@ class VisualDedupTest(unittest.TestCase):
         with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
             back = srv.visual_groups("tmp", status="pending")
         self.assertEqual(back["pending_groups"], 1)
+
+    def test_visual_groups_tag_filter_all_statuses(self):
+        # 标签筛选对待处置/已处置/已忽略三组都生效，且组内任一成员命中即保留整组
+        for sha, gid in (("a" * 64, 1), ("b" * 64, 1), ("c" * 64, 2),
+                         ("d" * 64, 2), ("e" * 64, 3), ("f" * 64, 3)):
+            self._add(sha, f"media/{sha[:1]}.jpg", "photo", size=1000)
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',?,?,0,'now')", (gid, sha))
+        # 组 1 待处置、组 2 已处置、组 3 已忽略；只有组 1/2 带 宠物 标签
+        self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'宠物')", ("b" * 64,))
+        self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'宠物/猫')",
+                          ("c" * 64,))
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at) "
+            "VALUES(?,'hidden','manual','now')", ("d" * 64,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.visual_ignore("tmp", [{"group_key": srv._dup_group_key(
+                ["e" * 64, "f" * 64]), "items": []}])
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            pending = srv.visual_groups("tmp", status="pending", tag="宠物")
+            done = srv.visual_groups("tmp", status="done", tag="宠物")
+            ignored = srv.visual_groups("tmp", status="ignored", tag="宠物")
+            allp = srv.visual_groups("tmp", status="all")
+            untagged = srv.visual_groups("tmp", status="all",
+                                         tag=srv.UNTAGGED_TAG)
+        self.assertEqual([g["group_id"] for g in pending["groups"]], [1])
+        self.assertEqual(pending["pending_groups"], 1,
+                         "计数随筛选同步（已忽略组不带标签被排除）")
+        self.assertEqual([g["group_id"] for g in done["groups"]], [2],
+                         "子标签 宠物/猫 命中父标签筛选")
+        self.assertEqual(done["done_groups"], 1)
+        self.assertEqual(ignored["groups"], [])
+        self.assertEqual(ignored["ignored_groups"], 0)
+        self.assertEqual([g["group_id"] for g in untagged["groups"]], [3])
+        self.assertEqual(sorted(g["group_id"] for g in allp["groups"]), [1, 2, 3],
+                         "不筛选时三组都在 all 里")
 
     def test_visual_trash_done_groups(self):
         # 「清理已处置」：只清已处置组里被判 hidden 的成员，保留项与待处置组不动
@@ -2054,6 +2188,54 @@ class VisualDedupTest(unittest.TestCase):
         self.assertEqual(desc["order"], "conf_desc")
         self.assertEqual(desc_conf[0], 100)      # 同尺寸整组置信度最高
         self.assertEqual(desc_conf[-1], asc_conf[0])
+
+    def test_visual_exclude_member_from_group(self):
+        # 1/2/3 同组：审核发现 1 与 2 重复、3 无关 → 把 3 单独移出本组
+        shas = ["a" * 64, "b" * 64, "c" * 64]
+        for i, sha in enumerate(shas):
+            self._add(sha, f"media/{i}.jpg", size=1000)
+            self._sig(sha, bytes(8))
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',1,?,0,'now')", (sha,))
+        self.conn.commit()
+        (self.tmp / "media").mkdir(exist_ok=True)
+        for i in range(3):
+            (self.tmp / "media" / f"{i}.jpg").write_bytes(b"x")
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)), \
+                mock.patch.object(mlib, "get_library", return_value=lib):
+            before = srv.visual_groups("tmp", status="pending")
+            self.assertEqual(len(before["groups"]), 1)
+            g = before["groups"][0]
+            self.assertEqual(len(g["items"]), 3)
+            full_key = g["full_key"]
+            srv.visual_exclude("tmp", full_key, "c" * 64)
+            after = srv.visual_groups("tmp", status="pending")
+            self.assertEqual(len(after["groups"]), 1)
+            g2 = after["groups"][0]
+            self.assertEqual([it["sha256"] for it in g2["items"]], shas[:2])
+            self.assertEqual([it["sha256"] for it in g2["excluded"]], ["c" * 64])
+            self.assertFalse(g2["dissolved"])
+            self.assertNotEqual(g2["group_key"], full_key)
+            # 移出只影响分组展示，不写隐藏、不动文件
+            self.assertEqual(self.conn.execute(
+                "SELECT COUNT(*) FROM dup_decisions").fetchone()[0], 0)
+            self.assertTrue((self.tmp / "media" / "2.jpg").exists())
+            # 再移出 1 条 → 剩 1 个已构不成重复，组进入已处置且标「已移出」
+            srv.visual_exclude("tmp", full_key, "b" * 64)
+            one = srv.visual_groups("tmp", status="done")
+            self.assertEqual(len(one["groups"]), 1)
+            self.assertTrue(one["groups"][0]["dissolved"])
+            self.assertEqual(one["groups"][0]["items"][0]["sha256"], "a" * 64)
+            # 移回 → 恢复三条成员，回到待处置
+            srv.visual_exclude("tmp", full_key, "c" * 64, excluded=False)
+            back = srv.visual_groups("tmp", status="pending")
+            self.assertEqual(len(back["groups"]), 1)
+            self.assertEqual(len(back["groups"][0]["items"]), 2)
+            self.assertEqual([it["sha256"] for it in back["groups"][0]["excluded"]],
+                             ["b" * 64])
 
     def test_apply_auto_dry_run_then_apply(self):
         # 前两组高置信可一键处理；第三组距离远，必须留给人工
