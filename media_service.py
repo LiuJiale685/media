@@ -2115,6 +2115,7 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
         # 用 all() 会让刚处理完的组一直留在待处置列表里。
         undecided = sum(1 for m in kept if not m["decision"])
         done = undecided <= 1 and undecided < len(kept)
+        n_trashed = sum(1 for m in kept if m["decision"] == "trashed")
         # 移出后不足 2 个已构不成重复，视为处理完毕（仍可从这里恢复移出项）
         dissolved = len(kept) < 2
         if dissolved:
@@ -2126,7 +2127,8 @@ def _group_meta(conn: sqlite3.Connection, l: dict) -> list[dict]:
                     "last_date": g["last_date"], "group_key": key,
                     "full_key": full_key, "dissolved": dissolved,
                     "confidence": conf, "conf_level": level, "conf_reasons": reasons,
-                    "done": done, "ignored": key in ignored_keys})
+                    "done": done, "ignored": key in ignored_keys,
+                    "trashed_count": n_trashed})
     return out
 
 
@@ -2252,6 +2254,7 @@ def visual_groups(library: str | None, include_done: bool = False,
                         "library_name": g["library_name"], "group_key": g["group_key"],
                         "full_key": g["full_key"], "dissolved": g["dissolved"],
                         "done": g["done"], "ignored": g["ignored"],
+                        "trashed_count": g.get("trashed_count", 0),
                         "keep": items[0]["sha256"] if items else None,
                         "confidence": g.get("confidence", 0),
                         "conf_level": g.get("conf_level", "low"),
@@ -2501,6 +2504,60 @@ def visual_restore(library: str | None, shas: list[str] | None = None,
     finally:
         conn.close()
     return {"restored": restored}
+
+
+def visual_recover(library: str | None, shas: list[str] | None = None) -> dict:
+    """取消处置：把指定内容的决定行删掉，回到待处置。
+
+    若内容已被「清理」（决定 action='trashed'、本地文件缺失），先从回收站按原路径
+    拉回文件再取消处置；还原失败的内容保留 trashed 决定，方便重试。
+    """
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    lib_root = Path(ml.library_out_dir(lib))
+    uniq = [s for s in dict.fromkeys((x or "").strip().lower()
+                                     for x in (shas or [])) if s]
+    result = {"cleared": 0, "restored_files": 0, "paths": 0, "failed": []}
+    if not uniq:
+        return result
+    conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+    conn.row_factory = sqlite3.Row
+    try:
+        marks = ",".join("?" * len(uniq))
+        decisions = {r["sha256"]: r["action"] for r in conn.execute(
+            f"SELECT sha256, action FROM dup_decisions WHERE sha256 IN ({marks})",
+            uniq).fetchall()}
+        # 只对被清理过的内容做「回收站 → 原位」还原；本地文件还在的不必动
+        missing: dict[str, list[str]] = {}
+        for sha in uniq:
+            if decisions.get(sha) != "trashed":
+                continue
+            rows = conn.execute("SELECT path, state FROM files WHERE sha256=?",
+                                (sha,)).fetchall()
+            need = [str(lib_root / r["path"]) for r in rows
+                    if (r["state"] or "local") == "local"
+                    and not (lib_root / r["path"]).exists()]
+            if need:
+                missing[sha] = need
+        ok_paths: set[str] = set()
+        failed: list[dict] = []
+        if missing:
+            restored, failed = ml.restore_from_trash(
+                [p for paths in missing.values() for p in paths])
+            ok_paths = set(restored)
+        blocked = {sha for sha, paths in missing.items()
+                   if not set(paths) <= ok_paths}
+        cleared = 0
+        for sha in uniq:
+            if sha in blocked:
+                continue
+            cur = conn.execute("DELETE FROM dup_decisions WHERE sha256=?", (sha,))
+            cleared += cur.rowcount or 0
+        conn.commit()
+    finally:
+        conn.close()
+    return {"cleared": cleared, "restored_files": len(ok_paths),
+            "paths": sum(len(v) for v in missing.values()), "failed": failed}
 
 
 def _send2trash(paths: list[str]) -> tuple[list[str], list[dict]]:
@@ -3406,6 +3463,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 result = visual_restore(body.get("library_id"), shas, restore_all)
+            except sqlite3.OperationalError as exc:
+                self.send_error_json(
+                    f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/visual/recover":
+            body = self.read_json()
+            shas = body.get("shas") or []
+            if not shas:
+                self.send_error_json("缺少要恢复的内容（shas）")
+                return
+            try:
+                result = visual_recover(body.get("library_id"), shas)
+            except ml.DependencyError as exc:
+                self.send_error_json(str(exc), 400)
+                return
             except sqlite3.OperationalError as exc:
                 self.send_error_json(
                     f"索引库被占用（可能有任务正在写入），请稍后重试：{exc}", 409)

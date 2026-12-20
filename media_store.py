@@ -1160,6 +1160,82 @@ def send_to_trash(paths: list[str]) -> tuple[list[str], list[dict]]:
     return moved, failed
 
 
+_RESTORE_VERB_WORDS = ("restore", "还原", "還原", "復元", "wiederherstellen",
+                       "restaurer")
+
+
+def _recycle_item_paths(folder, item) -> list[str]:
+    """取回收站条目的「原始路径」候选：Shell 的 Path，以及原位置+文件名。"""
+    cands: list[str] = []
+    try:
+        cands.append(item.Path)
+    except Exception:      # COM 取不到 Path 时只靠原位置拼
+        pass
+    try:
+        loc = folder.GetDetailsOf(item, 1)      # 列 1 = 原位置
+        name = item.Name
+        if loc and name:
+            cands.append(os.path.join(loc, name))
+    except Exception:
+        pass
+    return [c for c in cands if c]
+
+
+def _invoke_restore_verb(item) -> bool:
+    """调用回收站条目的「还原」动词；动词名随系统语言变化，按关键词匹配。"""
+    try:
+        for verb in item.Verbs():
+            name = (verb.Name or "").replace("&", "").strip().lower()
+            if any(w in name for w in _RESTORE_VERB_WORDS):
+                verb.DoIt()
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def restore_from_trash(paths: list[str]) -> tuple[list[str], list[dict]]:
+    """把回收站里的指定原始路径还原回原位。仅 Windows，依赖 pywin32。
+
+    返回 (已还原路径, 失败明细)。按原始完整路径精确匹配条目，找不到或没有
+    「还原」动作一律计入失败并说明原因，绝不移动无关文件。
+    """
+    if os.name != "nt":
+        raise DependencyError("从回收站还原仅支持 Windows。")
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError as exc:
+        raise DependencyError(
+            "未安装 pywin32，无法从回收站还原（请 pip install pywin32）。"
+            "已拒绝执行，未改动任何文件。") from exc
+    wanted = {str(Path(p)).lower(): p for p in paths}
+    restored: list[str] = []
+    failed: list[dict] = []
+    pythoncom.CoInitialize()
+    try:
+        folder = win32com.client.Dispatch("Shell.Application").Namespace(0x0A)
+        if folder is None:
+            raise DependencyError("无法打开回收站。")
+        pending = dict(wanted)
+        for item in folder.Items():
+            hit = next((pending[k] for k in
+                        (str(Path(c)).lower() for c in _recycle_item_paths(folder, item))
+                        if k in pending), None)
+            if hit is None:
+                continue
+            pending.pop(str(Path(hit)).lower(), None)
+            if _invoke_restore_verb(item):
+                restored.append(hit)
+            else:
+                failed.append({"path": hit, "error": "该回收站条目没有可用的「还原」动作"})
+        for src in pending.values():
+            failed.append({"path": src, "error": "回收站中未找到该文件（可能已清空）"})
+    finally:
+        pythoncom.CoUninitialize()
+    return restored, failed
+
+
 _BUSINESS_TABLES_BY_SHA = ("file_tags", "collection_files", "visual_sigs",
                            "dup_decisions", "dup_groups")
 

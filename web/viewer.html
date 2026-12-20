@@ -255,14 +255,15 @@
       按缩略图 dHash 视觉相似度分组，仅影响展示与整理，<b>不阻断下载、不删除内容</b>。
       默认勾选推荐保留项（本地存在 → 分辨率 → 码率 → 大小），其余勾选「隐藏」。
       组头的置信度由指纹距离、尺寸与时长吻合度算出：高置信组可用「一键处理高置信组」批量留一隐藏其余（先预览后执行，可「恢复全部」回滚）。
-      不属于重复的组可点「忽略本组」，只在「已忽略」里留存，不影响文件；上方页签可切换查看<b>待处置 / 已处置 / 已忽略</b>。
+      不属于重复的组可点「标记为非重复」，只在「非重复」页签里留存，不影响文件；上方页签可切换查看<b>待处置 / 已处置 / 非重复</b>。
+      「已处置」组可用「取消处置」回到待处置；若该组已清理，按钮变为「恢复（回收站还原）」，会按原路径把移入回收站的文件拉回来。
       「清理已处置」会把已处置组中未保留的内容移入回收站。</p>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
       <button class="primary" id="visualScan">开始扫描</button>
       <div class="seg" id="visualStatusTabs">
         <button class="ghost on" data-status="pending">待处置 <span class="n" id="vCntPending">0</span></button>
         <button class="ghost" data-status="done">已处置 <span class="n" id="vCntDone">0</span></button>
-        <button class="ghost" data-status="ignored">已忽略 <span class="n" id="vCntIgnored">0</span></button>
+        <button class="ghost" data-status="ignored">非重复 <span class="n" id="vCntIgnored">0</span></button>
       </div>
       <label class="muted" style="font-size:12px">排序
         <select id="visualOrder" style="padding:3px 6px">

@@ -1676,7 +1676,7 @@ function renderVisualGroups(){
     const empty = {
       pending: "没有待处置的疑似重复分组。若尚未扫描，点上方「开始扫描」。",
       done: "还没有已处置的分组。处理完的组会出现在这里。",
-      ignored: "还没有已忽略的分组。",
+      ignored: "还没有标记为非重复的分组。",
     }[vstate.status] || "没有疑似重复分组。";
     box.innerHTML = `<div class="empty">${empty}</div>`;
   }else{
@@ -1684,8 +1684,15 @@ function renderVisualGroups(){
       const cards = g.items.map(it=>vCardHtml(it, g.keep, gidx)).join("");
       const tab = vstate.status;
       const ignoreBtn = g.ignored
-        ? `<button class="ghost" data-vact="unignore" data-g="${gidx}">取消忽略</button>`
-        : `<button class="ghost" data-vact="ignore" data-g="${gidx}">忽略本组</button>`;
+        ? `<button class="ghost" data-vact="unignore" data-g="${gidx}">重新纳入判重</button>`
+        : `<button class="ghost" data-vact="ignore" data-g="${gidx}" title="该组不是重复，移出判重列表（不隐藏内容、不动文件）">标记为非重复</button>`;
+      // 已处置组：未清理的可以取消处置回到待处置；已清理的顺带从回收站拉回文件
+      const nDecided = g.items.filter(it=>it.decision).length;
+      const recoverBtn = (tab==="done" && nDecided)
+        ? (g.trashed_count
+            ? `<button class="ghost" data-vact="recover" data-g="${gidx}" title="从回收站还原文件并取消处置">恢复（回收站还原）</button>`
+            : `<button class="ghost" data-vact="recover" data-g="${gidx}" title="取消处置，回到待处置">取消处置</button>`)
+        : "";
       const nExc = (g.excluded||[]).length;
       const openExc = vstate.excludedOpen.has(g.full_key);
       const excBtn = nExc
@@ -1704,7 +1711,7 @@ function renderVisualGroups(){
       return `<div class="vgroup${g.ignored?" ignored":""}">
         <div class="vgroup-head">
           <span>第 ${gidx+1} 组 · ${headCount} · ${escapeHtml(g.library_name||"")} · ${confBadge(g)}</span>
-          <span class="acts">${stateBadge}${excBtn}${ignoreBtn}</span>
+          <span class="acts">${stateBadge}${excBtn}${recoverBtn}${ignoreBtn}</span>
         </div>
         <div class="vcards">${cards}</div>${excPanel}</div>`;
     }).join("");
@@ -1843,7 +1850,31 @@ async function setVisualIgnored(gidx, ignored){
         ignored})});
     const d = await r.json();
     if(!d.ok){ toast(d.error||"操作失败"); return; }
-    toast(ignored ? "已忽略该组（可在「已忽略」中取消）" : "已取消忽略，回到待处置");
+    toast(ignored ? "已标记为非重复（可在「非重复」中重新纳入判重）" : "已重新纳入判重，回到待处置");
+    await loadVisualGroups();
+    loadStats(); loadTags(); load();
+  }catch(e){ toast("请求失败："+e.message); }
+}
+/* 已处置组「取消处置 / 恢复」：清掉组内已决定的隐藏记录，回到待处置。
+   若该组已清理过，同时把移入回收站的文件按原路径拉回原位。 */
+async function recoverVisualGroup(gidx){
+  const g = vstate.groups[Number(gidx)];
+  if(!g) return;
+  const shas = g.items.filter(it=>it.decision).map(it=>it.sha256);
+  if(!shas.length){ toast("该组没有可恢复的处置记录"); return; }
+  if(g.trashed_count && !confirm(
+      `该组有 ${g.trashed_count} 个内容已被移入回收站，将按原路径还原文件并取消处置。继续？`)) return;
+  try{
+    const r = await fetch("/api/visual/recover",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:g.library_id, shas})});
+    const d = await r.json();
+    if(!d.ok){ toast(d.error||"恢复失败"); return; }
+    const fail = (d.failed||[]).length;
+    let msg = `已取消处置 ${d.cleared||0} 个内容`;
+    if(d.restored_files) msg += `，从回收站还原 ${d.restored_files} 个文件`;
+    if(fail) msg += `，${fail} 项未能还原（需手动从回收站取回）`;
+    toast(msg);
     await loadVisualGroups();
     loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); }
@@ -2099,6 +2130,7 @@ $("visualList").addEventListener("click",e=>{
       }
       return;
     }
+    if(act === "recover"){ recoverVisualGroup(btn.dataset.g); return; }
     setVisualIgnored(btn.dataset.g, act === "ignore");
     return;
   }

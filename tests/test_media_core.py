@@ -2137,6 +2137,80 @@ class VisualDedupTest(unittest.TestCase):
         self.assertEqual(acts.get("b" * 64), "trashed")
         self.assertNotIn("d" * 64, acts)
 
+    def test_visual_recover_untrash_and_clear_decision(self):
+        # 「恢复」：已清理的内容先从回收站拉回原位，再取消处置回到待处置
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        for sha in ("a" * 64, "b" * 64):
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',1,?,0,'now')", (sha,))
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256,"
+            "trashed_at) VALUES(?,'trashed','auto_trash','now',?,'now')",
+            ("b" * 64, "a" * 64))
+        self.conn.commit()
+        (self.tmp / "media").mkdir(exist_ok=True)
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        calls = []
+
+        def fake_restore(paths):
+            calls.append(list(paths))
+            return list(paths), []
+
+        with mock.patch.object(mlib, "get_library", return_value=lib), \
+                mock.patch.object(mlib, "restore_from_trash", fake_restore):
+            r = srv.visual_recover("tmp", ["b" * 64])
+        self.assertEqual(r["cleared"], 1)
+        self.assertEqual(r["restored_files"], 1)
+        self.assertEqual([Path(p).name for p in calls[0]], ["b.jpg"])
+        n = self.conn.execute("SELECT COUNT(*) FROM dup_decisions").fetchone()[0]
+        self.assertEqual(n, 0, "恢复后应清掉处置记录")
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            pending = srv.visual_groups("tmp", status="pending")
+        self.assertEqual(len(pending["groups"]), 1, "组应回到待处置")
+
+    def test_visual_recover_keeps_decision_when_trash_missing(self):
+        # 回收站里找不到文件 → 不清决定，便于用户手动取回后重试
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256,"
+            "trashed_at) VALUES(?,'trashed','auto_trash','now',?,'now')",
+            ("b" * 64, "a" * 64))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib), \
+                mock.patch.object(mlib, "restore_from_trash",
+                                  lambda paths: ([], [{"path": p, "error": "x"} for p in paths])):
+            r = srv.visual_recover("tmp", ["b" * 64])
+        self.assertEqual(r["cleared"], 0)
+        self.assertEqual(len(r["failed"]), 1)
+        act = self.conn.execute(
+            "SELECT action FROM dup_decisions WHERE sha256=?", ("b" * 64,)).fetchone()[0]
+        self.assertEqual(act, "trashed")
+
+    def test_visual_groups_expose_trashed_count(self):
+        # 已处置组带 trashed 计数，前端据此决定按钮文案（取消处置 / 恢复）
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        for sha in ("a" * 64, "b" * 64):
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',1,?,0,'now')", (sha,))
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256) "
+            "VALUES(?,'hidden','manual','now',?)", ("b" * 64, "a" * 64))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(srv, "resolve_library", return_value=(lib, False)):
+            done = srv.visual_groups("tmp", status="done")
+        g = done["groups"][0]
+        self.assertEqual(g["trashed_count"], 0)
+
     def test_confidence_levels(self):
         # 距离 0 + 同尺寸 → 高；距离 1 → 中；尺寸比 0.4 → 不给高
         cases = [
