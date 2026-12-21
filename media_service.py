@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import mimetypes
+import os
 import socket
 import sqlite3
 import threading
@@ -1507,13 +1508,16 @@ def enqueue_import(root: str, lib: dict, params: dict) -> dict:
     return {"queued": ahead > 0, "position": ahead}
 
 
+# 选中的路径写入 argv[1] 指定的文件（UTF-8），不走 stdout：
+# 子进程 stdout 编码取决于其启动环境（cp936/UTF-8 都可能），按固定编码解码中文路径会失败。
 _PICK_FOLDER_SCRIPT = (
+    "import sys\n"
     "import tkinter as tk\n"
     "from tkinter import filedialog\n"
     "root=tk.Tk(); root.withdraw(); root.attributes('-topmost', True)\n"
-    "p=filedialog.askdirectory(title='选择要导入的文件夹')\n"
+    "p=filedialog.askdirectory(title='选择文件夹')\n"
     "root.destroy()\n"
-    "print(p or '')\n"
+    "open(sys.argv[1],'w',encoding='utf-8').write(p or '')\n"
 )
 
 
@@ -1524,14 +1528,26 @@ def pick_folder() -> str:
     """
     import subprocess
     import sys as _sys
+    import tempfile
+    fd, out_name = tempfile.mkstemp(prefix="pickdir_", suffix=".txt")
+    os.close(fd)
     try:
-        proc = subprocess.run([_sys.executable, "-c", _PICK_FOLDER_SCRIPT],
-                              capture_output=True, timeout=180)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if proc.returncode != 0:
-        return ""
-    path = proc.stdout.decode("utf-8", "replace").strip()
+        try:
+            proc = subprocess.run([_sys.executable, "-c", _PICK_FOLDER_SCRIPT, out_name],
+                                  capture_output=True, timeout=180)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if proc.returncode != 0:
+            return ""
+        try:
+            path = Path(out_name).read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+    finally:
+        try:
+            os.unlink(out_name)
+        except OSError:
+            pass
     if not path:
         return ""
     try:
@@ -2362,19 +2378,47 @@ def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _save_tag_merge(conn: sqlite3.Connection, keep: str, from_sha: str,
+                    tags: list[str]) -> None:
+    """登记「from_sha 的标签被并入 keep」，供取消处置时精确撤销。"""
+    if not _has_table(conn, "dup_tag_merges"):
+        return
+    row = conn.execute(
+        "SELECT tags FROM dup_tag_merges WHERE keep_sha=? AND from_sha=?",
+        (keep, from_sha)).fetchone()
+    merged = list(tags)
+    if row:
+        try:
+            merged = list(dict.fromkeys(json.loads(row[0] or "[]") + merged))
+        except (ValueError, TypeError):
+            pass
+        conn.execute(
+            "UPDATE dup_tag_merges SET tags=? WHERE keep_sha=? AND from_sha=?",
+            (json.dumps(merged, ensure_ascii=False), keep, from_sha))
+    else:
+        conn.execute(
+            "INSERT INTO dup_tag_merges(keep_sha,from_sha,tags,created_at) "
+            "VALUES(?,?,?,?)",
+            (keep, from_sha, json.dumps(merged, ensure_ascii=False), _now_iso()))
+
+
 def _merge_tags_to_keep(conn: sqlite3.Connection, keep: str,
                         hides: list[str]) -> list[str]:
     """把被隐藏内容的标签并入保留项（按内容 sha 生效）。
 
     例：A 标签 m,q、B 标签 p,q，推荐保留 A → A 变为 m,q,p。
     保留项原有标签全部留下，只做并集；顺带展开祖先并记一条标签历史。
+    每个来源贡献的标签记入 dup_tag_merges，取消处置时按来源精确撤销。
     """
     if not keep or not hides or not _has_table(conn, "file_tags"):
         return []
     before = _tags_of(conn, keep)
+    own: dict[str, set[str]] = {}
     incoming: list[str] = []
     for sha in hides:
-        for tg in _tags_of(conn, sha):
+        tags = ml.expand_tags(_tags_of(conn, sha))
+        own[sha] = set(tags)
+        for tg in tags:
             if tg not in incoming:
                 incoming.append(tg)
     final = ml.expand_tags(before + incoming)
@@ -2382,9 +2426,81 @@ def _merge_tags_to_keep(conn: sqlite3.Connection, keep: str,
     if not added:
         return []
     _write_tags(conn, keep, final)
+    # 祖先标签可能没有任何来源直接持有，归属到第一个来源，保证撤销时一并回收
+    for tg in added:
+        owners = [sha for sha in hides if tg in own.get(sha, ())] or [hides[0]]
+        for sha in owners:
+            _save_tag_merge(conn, keep, sha, [tg])
     _ensure_tag_versions(conn)
     _record_version(conn, "dedupe", added, [], {keep: {"before": before, "after": final}})
     return added
+
+
+def _unmerge_tags_from_keep(conn: sqlite3.Connection, keep: str,
+                            from_shas: list[str]) -> list[str]:
+    """撤销这些来源内容曾并入 keep 的标签（取消处置 / 恢复时调用）。
+
+    只回收「因合并而新增、且没有其他仍在隐藏的来源 / 保留项原本就有」的标签，
+    用户处置后自己手动加的标签不受影响。
+    """
+    uniq = [s for s in dict.fromkeys(from_shas) if s]
+    if not keep or not uniq or not _has_table(conn, "dup_tag_merges"):
+        return []
+    marks = ",".join("?" * len(uniq))
+    rows = conn.execute(
+        f"SELECT from_sha, tags FROM dup_tag_merges "
+        f"WHERE keep_sha=? AND from_sha IN ({marks})",
+        [keep, *uniq]).fetchall()
+    if not rows:
+        return []
+    undo: set[str] = set()
+    for _, tags in rows:
+        try:
+            undo.update(json.loads(tags or "[]"))
+        except (ValueError, TypeError):
+            pass
+    others = conn.execute(
+        f"SELECT tags FROM dup_tag_merges "
+        f"WHERE keep_sha=? AND from_sha NOT IN ({marks})",
+        [keep, *uniq]).fetchall()
+    still: set[str] = set()
+    for (tags,) in others:
+        try:
+            still.update(json.loads(tags or "[]"))
+        except (ValueError, TypeError):
+            pass
+    removed: list[str] = []
+    if undo:
+        current = _tags_of(conn, keep)
+        final = [t for t in current if not (t in undo and t not in still)]
+        removed = [t for t in current if t not in final]
+        if removed:
+            _write_tags(conn, keep, final)
+            _ensure_tag_versions(conn)
+            _record_version(conn, "dedupe_undo", [], removed,
+                            {keep: {"before": current, "after": final}})
+    conn.execute(
+        f"DELETE FROM dup_tag_merges WHERE keep_sha=? AND from_sha IN ({marks})",
+        [keep, *uniq])
+    return removed
+
+
+def _unmerge_tags_by_decisions(conn: sqlite3.Connection, shas: list[str]) -> int:
+    """按将被清除的决定行，把它们曾并入保留项的标签回滚。返回撤销的标签数。"""
+    if not shas or not _has_table(conn, "dup_decisions"):
+        return 0
+    marks = ",".join("?" * len(shas))
+    rows = conn.execute(
+        f"SELECT sha256, keep_sha256 FROM dup_decisions "
+        f"WHERE sha256 IN ({marks})", shas).fetchall()
+    grouped: dict[str, list[str]] = {}
+    for sha, keep in rows:
+        if keep:
+            grouped.setdefault(keep, []).append(sha)
+    total = 0
+    for keep, from_shas in grouped.items():
+        total += len(_unmerge_tags_from_keep(conn, keep, from_shas))
+    return total
 
 
 def visual_apply(library: str | None, groups: list[dict]) -> dict:
@@ -2496,6 +2612,7 @@ def visual_restore(library: str | None, shas: list[str] | None = None,
     """恢复展示：删除决定行（hidden / trashed 都删，trashed 需用户自行从回收站还原文件）。
 
     restore_all=True 时恢复该库全部决定行（分组页「恢复全部」用，避免前端拉全量 sha）。
+    处置时并入保留项的标签在此一并回滚，避免保留项残留重复内容的标签。
     """
     lib = ml.get_library(library) if library else None
     lib = lib or ml.active_library()
@@ -2503,19 +2620,24 @@ def visual_restore(library: str | None, shas: list[str] | None = None,
     conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
     try:
         restored = 0
+        unmerged = 0
         if restore_all:
+            todo = [r[0] for r in conn.execute(
+                "SELECT sha256 FROM dup_decisions").fetchall()]
+            unmerged += _unmerge_tags_by_decisions(conn, todo)
             cur = conn.execute("DELETE FROM dup_decisions")
             restored = cur.rowcount or 0
         for sha in shas or []:
             sha = (sha or "").strip().lower()
             if not sha:
                 continue
+            unmerged += _unmerge_tags_by_decisions(conn, [sha])
             cur = conn.execute("DELETE FROM dup_decisions WHERE sha256=?", (sha,))
             restored += cur.rowcount or 0
         conn.commit()
     finally:
         conn.close()
-    return {"restored": restored}
+    return {"restored": restored, "tags_unmerged": unmerged}
 
 
 def visual_recover(library: str | None, shas: list[str] | None = None) -> dict:
@@ -2523,13 +2645,15 @@ def visual_recover(library: str | None, shas: list[str] | None = None) -> dict:
 
     若内容已被「清理」（决定 action='trashed'、本地文件缺失），先从回收站按原路径
     拉回文件再取消处置；还原失败的内容保留 trashed 决定，方便重试。
+    处置时并入保留项的标签同时回滚，恢复被隐藏内容自己的标签体系现状。
     """
     lib = ml.get_library(library) if library else None
     lib = lib or ml.active_library()
     lib_root = Path(ml.library_out_dir(lib))
     uniq = [s for s in dict.fromkeys((x or "").strip().lower()
                                      for x in (shas or [])) if s]
-    result = {"cleared": 0, "restored_files": 0, "paths": 0, "failed": []}
+    result = {"cleared": 0, "restored_files": 0, "paths": 0, "failed": [],
+              "tags_unmerged": 0}
     if not uniq:
         return result
     conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
@@ -2560,16 +2684,19 @@ def visual_recover(library: str | None, shas: list[str] | None = None) -> dict:
         blocked = {sha for sha, paths in missing.items()
                    if not set(paths) <= ok_paths}
         cleared = 0
+        unmerged = 0
         for sha in uniq:
             if sha in blocked:
                 continue
+            unmerged += _unmerge_tags_by_decisions(conn, [sha])
             cur = conn.execute("DELETE FROM dup_decisions WHERE sha256=?", (sha,))
             cleared += cur.rowcount or 0
         conn.commit()
     finally:
         conn.close()
     return {"cleared": cleared, "restored_files": len(ok_paths),
-            "paths": sum(len(v) for v in missing.values()), "failed": failed}
+            "paths": sum(len(v) for v in missing.values()), "failed": failed,
+            "tags_unmerged": unmerged}
 
 
 def _send2trash(paths: list[str]) -> tuple[list[str], list[dict]]:

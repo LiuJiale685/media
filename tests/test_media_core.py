@@ -1965,6 +1965,104 @@ class VisualDedupTest(unittest.TestCase):
             "SELECT tags FROM files WHERE sha256=?", ("a" * 64,)).fetchone()[0]
         self.assertEqual(sorted(shown.split(",")), ["m", "p", "q"])
 
+    def test_visual_recover_rolls_back_merged_tags(self):
+        # 应用筛选时合并进来的标签，取消处置后要撤掉；用户后加的标签保留
+        for sha in ("a" * 64, "b" * 64):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000)
+        for sha, tags in (("a" * 64, ("m",)), ("b" * 64, ("p",))):
+            for tg in tags:
+                self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,?)",
+                                  (sha, tg))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.visual_apply("tmp", [{"keep": "a" * 64, "hide": ["b" * 64]}])
+            merged = [x[0] for x in self.conn.execute(
+                "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("a" * 64,))]
+            self.assertEqual(sorted(merged), ["m", "p"])
+            # 处置后用户手动再给保留项加一个标签
+            self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'手动')",
+                              ("a" * 64,))
+            self.conn.commit()
+            r = srv.visual_recover("tmp", ["b" * 64])
+        self.assertEqual(r["cleared"], 1)
+        self.assertEqual(r["tags_unmerged"], 1)
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("a" * 64,))]
+        self.assertEqual(sorted(tags), ["m", "手动"], "合并来的 p 撤掉，其余保留")
+        b_tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("b" * 64,))]
+        self.assertEqual(b_tags, ["p"], "被隐藏内容自己的标签不受影响")
+        n = self.conn.execute("SELECT COUNT(*) FROM dup_tag_merges").fetchone()[0]
+        self.assertEqual(n, 0, "回滚后台账应清空")
+
+    def test_visual_restore_all_rolls_back_merged_tags(self):
+        # 「恢复全部」同样回滚合并标签
+        for sha in ("a" * 64, "b" * 64):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000)
+        self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'p')", ("b" * 64,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.visual_apply("tmp", [{"keep": "a" * 64, "hide": ["b" * 64]}])
+            r = srv.visual_restore("tmp", restore_all=True)
+        self.assertEqual(r["restored"], 1)
+        self.assertEqual(r["tags_unmerged"], 1)
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("a" * 64,))]
+        self.assertEqual(tags, [])
+
+    def test_visual_recover_keeps_tag_shared_by_other_hidden(self):
+        # 同组两个隐藏项都带 p：取消其中一个处置时 p 仍被另一个占用，不得撤回
+        for sha in ("a" * 64, "b" * 64, "c" * 64):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000)
+        for sha in ("b" * 64, "c" * 64):
+            self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'p')", (sha,))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.visual_apply("tmp", [{"keep": "a" * 64,
+                                      "hide": ["b" * 64, "c" * 64]}])
+            srv.visual_recover("tmp", ["b" * 64])
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("a" * 64,))]
+        self.assertEqual(tags, ["p"], "另一个隐藏项仍贡献 p，保留项不该丢标签")
+
+    def test_visual_trash_done_groups_merges_then_recover_rolls_back(self):
+        # 「清理已处置」也会并标签，恢复后同样撤掉
+        self._add("a" * 64, "media/a.jpg", "photo", size=1000)
+        self._add("b" * 64, "media/b.jpg", "photo", size=1200)
+        for sha, gid in (("a" * 64, 1), ("b" * 64, 1)):
+            self.conn.execute(
+                "INSERT INTO dup_groups(scan_id,group_id,sha256,hamming,created_at) "
+                "VALUES('s1',?,?,0,'now')", (gid, sha))
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256) "
+            "VALUES(?,'hidden','manual','now',?)", ("b" * 64, "a" * 64))
+        self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'p')", ("b" * 64,))
+        self.conn.commit()
+        (self.tmp / "media").mkdir(exist_ok=True)
+        (self.tmp / "media" / "b.jpg").write_bytes(b"payload")
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib), \
+                mock.patch.object(srv, "_send2trash", lambda paths: (paths, [])):
+            res = srv.visual_trash("tmp", status="done")
+        self.assertEqual(res["tags_merged"], 1)
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("a" * 64,))]
+        self.assertEqual(tags, ["p"])
+        with mock.patch.object(mlib, "get_library", return_value=lib), \
+                mock.patch.object(mlib, "restore_from_trash",
+                                  lambda paths: (list(paths), [])):
+            srv.visual_recover("tmp", ["b" * 64])
+        tags = [x[0] for x in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("a" * 64,))]
+        self.assertEqual(tags, [], "清理时合并的标签在取消处置后应撤掉")
+
     def test_visual_apply_keeps_hierarchy_when_merging(self):
         # 层级标签并入也展开祖先：A/B 并入后补上 A
         for sha in ("a" * 64, "b" * 64):

@@ -279,6 +279,19 @@ CREATE TABLE IF NOT EXISTS dup_excluded_members (
 );
 """
 
+# 判重「标签合并」台账：处置时把被隐藏成员的标签并进保留项，这里逐条记下
+# 来源 sha 与贡献的标签，取消处置时据此精确撤销（只撤合并带来的，保留用户后加的）。
+# 仅存在于 B 库，A 库零改动。
+DUP_TAG_MERGES_DDL = """
+CREATE TABLE IF NOT EXISTS dup_tag_merges (
+    keep_sha   TEXT NOT NULL,
+    from_sha   TEXT NOT NULL,
+    tags       TEXT,
+    created_at TEXT,
+    PRIMARY KEY (keep_sha, from_sha)
+);
+"""
+
 # B 库（media.sqlite）：媒体业务全量——身份列 + state/archive_id/tags/缩略图 +
 # 打标历史/归档账本/file_tags/收藏夹/deleted_messages + 视觉判重三表。媒体端独占维护。
 B_SCHEMA = _FILES_TABLE_DDL + _FILES_INDEX_DDL + ARCHIVES_DDL + """
@@ -290,7 +303,7 @@ CREATE TABLE IF NOT EXISTS file_tags (
 CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag);
 """ + COLLECTIONS_DDL + _DELETED_MESSAGES_DDL + TAG_VERSIONS_DDL + TAG_ALIASES_DDL \
     + VISUAL_SIGS_DDL + DUP_GROUPS_DDL + DUP_DECISIONS_DDL + DUP_IGNORED_DDL \
-    + DUP_EXCLUDED_DDL
+    + DUP_EXCLUDED_DDL + DUP_TAG_MERGES_DDL
 
 
 # 兼容别名：老调用方/单测仍用 SCHEMA（= B 全量）。新代码请用 A_SCHEMA / B_SCHEMA。
