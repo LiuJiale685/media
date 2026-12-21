@@ -106,14 +106,26 @@ function startPolling(cb, interval=1500){
   return ()=>clearInterval(id);
 }
 
-/* 媒体端侧边栏：归档/还原/导入任务状态 + 在线库数（无下载字段）。 */
+/* 媒体端侧边栏：归档/还原/视觉判重/导入等后台任务状态 + 在线库数（无下载字段）。 */
 function renderSidebarLive(st){
   st = st || {};
   const a = st.archive || {}, r = st.restore || {}, im = st.import || {};
-  const dt = st.dark_thumbs || {};
+  const dt = st.dark_thumbs || {}, vj = st.visual || {};
   let label = "空闲", busy = false;
   if(a.status === "running"){ label = "归档中"; busy = true; }
   else if(r.status === "running"){ label = "还原中"; busy = true; }
+  else if(vj.status === "running"){
+    // 视觉判重扫描：指纹阶段有 done/total，聚类阶段只显示消息
+    const p = vj.progress || {};
+    label = p.total ? `疑似重复扫描 ${p.done||0}/${p.total}` : (vj.message || "疑似重复扫描中");
+    busy = true;
+  }
+  else if((st.telegram || {}).status === "running"){
+    const p = st.telegram.progress || {};
+    label = p.total ? `导入下载 ${p.done||0}/${p.total}` : (st.telegram.message || "导入下载中");
+    busy = true;
+  }
+  else if((st.migrate || {}).status === "running"){ label = "迁移中"; busy = true; }
   else if(dt.status === "running"){
     const p = dt.progress || {};
     label = p.total ? `体检缩略图 ${p.done||0}/${p.total}` : "体检缩略图";

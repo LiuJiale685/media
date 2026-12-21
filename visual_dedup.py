@@ -253,7 +253,10 @@ def scan_library(lib_root: Path, conn: sqlite3.Connection, cfg: dict | None = No
                  emit=None) -> dict:
     """扫描一个库：算指纹 → 找候选 → 双闸 → 聚类 → 写 dup_groups。
 
-    emit(event, payload)：progress{done,total} / done{summary} 两类事件。
+    emit(event, payload)：
+      progress{done,total}  逐条算指纹的细粒度进度
+      stage{message,done,total}  阶段进度（粗筛 / 比对 / 聚类 / 写库）
+      done{summary}         结束
     """
     lib_root = Path(lib_root)
     emit = emit or (lambda *a, **k: None)
@@ -312,6 +315,9 @@ def scan_library(lib_root: Path, conn: sqlite3.Connection, cfg: dict | None = No
                      "sig": sig, "status": status}
         pending.append(_sig_row(row, sig, status, error, now))
         done += 1
+        # 进度按条上报（不按批次），小库也能立刻看到动起来
+        if done % 20 == 0:
+            emit("progress", {"done": done, "total": total})
         if len(pending) >= ml.VISUAL_SCAN_BATCH:
             conn.executemany(_UPSERT_SQL, pending)
             conn.commit()
@@ -330,14 +336,19 @@ def scan_library(lib_root: Path, conn: sqlite3.Connection, cfg: dict | None = No
         return summary
 
     pairs = generate_candidates(conn)
+    emit("stage", {"message": "比对缩略图相似度",
+                   "done": 0, "total": len(pairs)})
     links: list[tuple[str, str]] = []
-    for a, b in pairs:
+    for idx, (a, b) in enumerate(pairs, start=1):
         sa, sb = sigs.get(a["sha256"]), sigs.get(b["sha256"])
-        if not sa or not sb or sa["status"] != "ok" or sb["status"] != "ok":
-            continue
-        if compare(sa, sb):
+        if sa and sb and sa["status"] == "ok" and sb["status"] == "ok" \
+                and compare(sa, sb):
             links.append((a["sha256"], b["sha256"]))
+        if idx % 200 == 0:
+            emit("stage", {"message": "比对缩略图相似度",
+                           "done": idx, "total": len(pairs)})
 
+    emit("stage", {"message": "整理重复分组", "done": 0, "total": 0})
     groups = cluster(links)
     scan_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
     conn.execute("DELETE FROM dup_groups")  # 重扫整体替换（dup_decisions 不动）

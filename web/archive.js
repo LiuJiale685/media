@@ -433,5 +433,5 @@ fillLibrarySelect($("libSelect"), {
   arc.libId = $("libSelect").value || active;
   loadStatus();
   applyArchiveMode();
-  startPolling(loadStatus, 1500);
+  startPolling(st => { renderSidebarLive(st); loadStatus(); }, 1500);
 });

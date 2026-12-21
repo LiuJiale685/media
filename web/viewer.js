@@ -1900,9 +1900,10 @@ async function pollVisualStatus(){
     const d = await (await fetch("/api/visual/status")).json();
     const job = d.visual||{};
     if(job.status==="running"){
-      const pr = job.progress||{};
-      $("visualStatus").textContent = `${job.message||"扫描中…"}${pr.total?`（${pr.done||0}/${pr.total}）`:""}`;
+      $("visualStatus").textContent = job.message || "扫描中…";
       $("visualScan").disabled = true;
+      // 重开弹窗时任务还在跑：补上轮询，别让进度停在打开那一刻
+      if(!vstate.poll) vstate.poll = setInterval(pollVisualStatus, 900);
       return;
     }
     $("visualScan").disabled = false;

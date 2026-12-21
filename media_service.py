@@ -1580,6 +1580,13 @@ class VisualJob(ArchiveJob):
                 done = payload.get("done", 0)
                 self.progress = dict(payload)
                 self.message = f"计算缩略图指纹 {done}/{total}"
+            elif name == "stage":
+                # 粗筛后的比对/聚类阶段没有逐条进度，也要给出阶段状态
+                total = payload.get("total", 0) or 0
+                done = payload.get("done", 0)
+                self.progress = {"done": done, "total": total} if total else {}
+                msg = payload.get("message") or "扫描中"
+                self.message = f"{msg} {done}/{total}" if total else msg
             elif name == "done":
                 self.progress = {}
                 self.summary = payload
@@ -1753,6 +1760,11 @@ class DeleteJob(ArchiveJob):
 
 
 DELETE_JOB = DeleteJob()
+
+
+def _brief_job(snap: dict) -> dict:
+    """精简任务快照：/api/status 每 1.5 秒轮询一次，日志类字段不能带上去。"""
+    return {k: v for k, v in snap.items() if k not in ("logs", "results")}
 
 
 def _library_arg(lib_id) -> dict | None:
@@ -2916,6 +2928,8 @@ class Handler(BaseHTTPRequestHandler):
                 "thumb_repair": THUMB_REPAIR_JOB.snapshot(),
                 "export": EXPORT_JOB.snapshot(),
                 "delete": DELETE_JOB.snapshot(),
+                "telegram": _brief_job(TELEGRAM_INGEST_JOB.snapshot()),
+                "migrate": _brief_job(MIGRATE.snapshot()),
                 "libraries_online": [
                     {"id": l["id"], "name": l["name"]} for l in online_libraries()],
             })
