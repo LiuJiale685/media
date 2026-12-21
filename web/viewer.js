@@ -1643,6 +1643,9 @@ function vCardHtml(it, keep, gidx){
     : done==="hidden" ? `<span class="pill warn">已隐藏</span>` : "";
   const sha = String(it.sha256||"");
   const shaLine = sha ? `<div class="muted" style="font-size:11px;margin-top:4px;font-family:ui-monospace,Consolas,monospace;word-break:break-all" title="${escapeHtml(sha)}">sha ${escapeHtml(sha.slice(0,16))}…</div>` : "";
+  // 「保留 / 隐藏」是同一成员内互斥的单选；已处置成员或非待处置页签只展示当前决定，不可再改
+  const hideChecked = done ? (done === "hidden" || done === "trashed") : !isKeep;
+  const ctlDisabled = (done || vstate.status !== "pending") ? " disabled" : "";
   // 右上角叉：这条和组内其余内容无关，单独移出本组（不隐藏、不动文件）
   const excludeBtn = `<button class="vexclude" data-exclude="${escapeHtml(it.sha256)}" data-g="${gidx}"
     title="与组内其余内容无关，移出本组">×</button>`;
@@ -1654,8 +1657,8 @@ function vCardHtml(it, keep, gidx){
       <div class="muted" style="font-size:11px;margin-top:4px">硬链接路径 ${it.copies_paths} 条</div>
       ${shaLine}
       <div class="vctl">
-        <label class="chk-inline"><input type="radio" name="keep-${gidx}" value="${escapeHtml(it.sha256)}" ${isKeep?"checked":""}> 保留</label>
-        <label class="chk-inline"><input type="checkbox" name="hide-${gidx}" value="${escapeHtml(it.sha256)}" ${(!isKeep && !done)?"checked":""}> 隐藏</label>
+        <label class="chk-inline"><input type="radio" name="act-${gidx}-${sha}" value="keep" ${isKeep?"checked":""}${ctlDisabled}> 保留</label>
+        <label class="chk-inline"><input type="radio" name="act-${gidx}-${sha}" value="hide" ${hideChecked?"checked":""}${ctlDisabled}> 隐藏</label>
       </div>
     </div></div>`;
 }
@@ -1729,27 +1732,54 @@ function snapshotVisualPicks(){
   vstate.groups.forEach((g,gidx)=>{
     const key = visualPickKey(g);
     if(!key) return;
-    const keepEl = document.querySelector(`input[name="keep-${gidx}"]:checked`);
-    vstate.picks.set(key, {
-      keep: keepEl ? keepEl.value : null,
-      hide: [...document.querySelectorAll(`input[name="hide-${gidx}"]:checked`)]
-        .map(el=>el.value)});
+    vstate.picks.set(key, {keep: currentVisualKeep(gidx)});
   });
 }
 function restoreVisualPicks(){
+  if(vstate.status !== "pending") return;   // 已处置/非重复页签的单选只做状态展示，不还原手动勾选
   vstate.groups.forEach((g,gidx)=>{
     const p = vstate.picks.get(visualPickKey(g));
-    if(!p) return;
-    if(p.keep){
-      const el = document.querySelector(`input[name="keep-${gidx}"][value="${p.keep}"]`);
-      if(el) el.checked = true;
-    }
-    // 精确还原隐藏勾选（含取消勾选），没有快照才沿用默认的「除保留项外全勾隐藏」
+    if(!p || !p.keep) return;    // 没有快照就沿用服务端默认（推荐保留项留 1、其余隐藏）
+    if(!g.items.some(it=>it.sha256 === p.keep && !it.decision)) return;
+    // 精确还原每条内容的「保留 / 隐藏」单选
     g.items.forEach(it=>{
-      const el = document.querySelector(`input[name="hide-${gidx}"][value="${it.sha256}"]`);
-      if(el) el.checked = p.hide.includes(it.sha256);
+      if(it.decision) return;      // 已处置成员的单选是禁用的状态展示，不参与还原
+      setVisualAct(gidx, it.sha256, it.sha256 === p.keep ? "keep" : "hide");
     });
   });
+}
+/* 组内单选：每条内容「保留 / 隐藏」二选一且必须选一个，
+   同时整组只允许一个「保留」；改选保留会把其余成员自动切到隐藏。 */
+function visualActEl(gidx, sha, act){
+  return document.querySelector(`input[name="act-${gidx}-${sha}"][value="${act}"]`);
+}
+function setVisualAct(gidx, sha, act){
+  const keep = visualActEl(gidx, sha, "keep");
+  const hide = visualActEl(gidx, sha, "hide");
+  if(keep) keep.checked = act === "keep" && !keep.disabled;
+  if(hide) hide.checked = act === "hide" && !hide.disabled;
+}
+function syncVisualKeep(gidx, keepSha){
+  const g = vstate.groups[Number(gidx)];
+  if(!g) return;
+  g.items.forEach(it=>{
+    if(it.sha256 === keepSha || it.decision) return;
+    setVisualAct(gidx, it.sha256, "hide");
+  });
+}
+/* 当前保留项被改选为隐藏时，自动把组内另一条未处置项提为保留，保证组内必有 1 个保留 */
+function promoteVisualKeep(gidx, exceptSha){
+  const g = vstate.groups[Number(gidx)];
+  if(!g) return false;
+  const next = g.items.find(it=>it.sha256 !== exceptSha && !it.decision);
+  if(!next) return false;
+  setVisualAct(gidx, next.sha256, "keep");
+  return true;
+}
+function currentVisualKeep(gidx){
+  const el = [...document.querySelectorAll(`input[name^="act-${gidx}-"]`)]
+    .find(x=>x.value==="keep" && x.checked);
+  return el ? el.name.slice(`act-${gidx}-`.length) : null;
 }
 /* 分页：首屏只取一页组，余下的按「加载更多」追加，避免一次拉全量把页面卡死 */
 function renderVisualMore(){
@@ -1931,10 +1961,14 @@ function collectVisualDecisions(){
   const out = [];
   vstate.groups.forEach((g,gidx)=>{
     if(g.ignored) return;   // 已忽略的组不参与隐藏/清理
-    const keepEl = document.querySelector(`input[name="keep-${gidx}"]:checked`);
-    const keep = keepEl ? keepEl.value : g.keep;
-    const hide = [...document.querySelectorAll(`input[name="hide-${gidx}"]:checked`)]
-      .map(el=>el.value).filter(sha=>sha!==keep);
+    const keep = currentVisualKeep(gidx) || g.keep;
+    const hide = g.items
+      .filter(it=>!it.decision && it.sha256 !== keep)
+      .filter(it=>{
+        const el = visualActEl(gidx, it.sha256, "hide");
+        return el && el.checked;
+      })
+      .map(it=>it.sha256);
     out.push({keep, hide});
   });
   return out;
@@ -1942,7 +1976,7 @@ function collectVisualDecisions(){
 async function applyVisual(){
   const groups = collectVisualDecisions();
   const totalHide = groups.reduce((n,g)=>n+g.hide.length,0);
-  if(!totalHide){ toast("没有勾选要隐藏的内容"); return; }
+  if(!totalHide){ toast("没有选中要隐藏的内容"); return; }
   try{
     const r = await fetch("/api/visual/apply",{method:"POST",
       headers:{"Content-Type":"application/json"},
@@ -2148,18 +2182,18 @@ $("visualPlayerClose").onclick=closeVisualPlayer;
 $("visualPlayer").addEventListener("click",e=>{
   if(e.target === $("visualPlayer")) closeVisualPlayer();
 });
-/* 改「保留」项后，同组其余项同步为勾选隐藏（已处置项除外），保持 N 选 1 */
+/* 组内互斥：每条内容「保留 / 隐藏」必选其一，且整组只保留 1 个保留项 */
 $("visualList").addEventListener("change",e=>{
   const t = e.target;
-  if(!(t instanceof HTMLInputElement) || t.type!=="radio" || !t.name.startsWith("keep-")) return;
-  const gidx = t.name.slice(5);
-  const g = vstate.groups[Number(gidx)];
-  if(!g) return;
-  g.items.forEach(it=>{
-    const el = document.querySelector(`input[name="hide-${gidx}"][value="${it.sha256}"]`);
-    if(!el) return;
-    el.checked = !it.decision && it.sha256 !== t.value;
-  });
+  if(t instanceof HTMLInputElement && t.type==="radio" && t.name.startsWith("act-")){
+    const m = /^act-(\d+)-(.+)$/.exec(t.name);
+    if(!m) return;
+    const gidx = m[1], sha = m[2];
+    if(t.value === "keep"){ syncVisualKeep(gidx, sha); return; }
+    // 把原保留项改成隐藏时，自动把组内另一条提为保留，避免整组没有保留项
+    if(currentVisualKeep(gidx)) return;
+    if(!promoteVisualKeep(gidx, sha)) setVisualAct(gidx, sha, "keep");  // 无可选项则回退本次改选
+  }
 });
 $("visualApply").onclick=applyVisual;
 $("visualAuto").onclick=previewVisualAuto;
