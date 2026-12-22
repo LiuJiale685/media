@@ -14,7 +14,7 @@ const DOUBLE_TAP_MS = 340;           // 两连点判定窗口
 const DOUBLE_TAP_DIST = 34;          // 两连点允许的位移
 
 const S = {
-  library: "", kind: "", tag: "", order: "seq", q: "",
+  library: "", kind: "", tag: "", order: "rand", q: "",
   items: [], page: 0, pages: 0, total: 0, hasMore: false, loading: false,
   groups: [], idx: -1, zoom: 1, tx: 0, ty: 0,
   seed: 0, muted: true,
@@ -776,13 +776,16 @@ async function startRestore(msgId, btn){
 
 /* ---------------- 启动 ---------------- */
 
+const tagCollator = new Intl.Collator("zh-Hans-CN", {numeric: true, sensitivity: "base"});
+
 async function loadTags(){
   const r = await fetch("/api/tags?library=" + encodeURIComponent(S.library));
   const d = await r.json();
   const sel = $("tagSelect");
   const prev = S.tag;
+  const tags = (d.tags || []).slice().sort((a, b)=>tagCollator.compare(a.tag, b.tag));
   sel.innerHTML = '<option value="">全部标签</option>' +
-    (d.tags || []).map(t=>`<option value="${escapeHtml(t.tag)}">${escapeHtml(t.tag)} (${t.count})</option>`).join("");
+    tags.map(t=>`<option value="${escapeHtml(t.tag)}">${escapeHtml(t.tag)} (${t.count})</option>`).join("");
   sel.value = prev;
 }
 
@@ -803,7 +806,7 @@ async function init(){
   const qp = new URLSearchParams(location.search);
   S.kind = qp.get("kind") || "";
   S.tag = qp.get("tag") || "";
-  S.order = qp.get("order") === "rand" ? "rand" : "seq";
+  S.order = qp.get("order") === "seq" ? "seq" : "rand";   // 默认随机顺序
   S.q = qp.get("q") || "";
   const qpSeed = parseInt(qp.get("seed") || "", 10);
   S.seed = S.order === "rand" ? (Number.isFinite(qpSeed) && qpSeed > 0 ? qpSeed : newSeed()) : 0;
