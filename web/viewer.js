@@ -1237,6 +1237,7 @@ function renderImportResult(res){
     <div style="font-size:13px;line-height:1.9">
       扫描到 <b>${res.scanned||0}</b> 个文件 ·
       已导入 <b>${res.imported||0}</b> 个（图片 ${cnt.photo||0} / 视频 ${cnt.video||0}） ·
+      有效新增 <b>${res.new||0}</b> · 哈希判重 <b>${res.deduped||0}</b> ·
       跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
   if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;
   html += `</div>`;
@@ -1272,11 +1273,14 @@ function mergeImportSummaries(list){
   if(!list || !list.length) return null;
   if(list.length === 1) return list[0];
   const merged = {library: list[0].library, scanned: 0, imported: 0,
+    deduped: 0, new: 0,
     counts: {photo:0, video:0}, skipped: [], failed: [], source_failed: [],
     groups: [], warnings: [], dirs: list.length};
   list.forEach(r=>{
     merged.scanned += r.scanned||0;
     merged.imported += r.imported||0;
+    merged.deduped += r.deduped||0;
+    merged.new += r.new||0;
     merged.counts.photo += (r.counts&&r.counts.photo)||0;
     merged.counts.video += (r.counts&&r.counts.video)||0;
     (r.skipped||[]).forEach(x=>merged.skipped.push(x));
@@ -1308,6 +1312,7 @@ function renderImportBanner(res, errorText){
     · 库：${escapeHtml(res.library || "")}
     · 扫描 <b>${res.scanned||0}</b> · 已导入 <b>${res.imported||0}</b>
     （图片 ${cnt.photo||0} / 视频 ${cnt.video||0}）
+    · 有效新增 <b>${res.new||0}</b> · 哈希判重 <b>${res.deduped||0}</b>
     · 跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
   if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;
   html += `</div>`;

@@ -983,11 +983,12 @@ def _files_has(conn: sqlite3.Connection, col: str) -> bool:
 
 async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel: str,
                      item: dict, lock: asyncio.Lock | None = None,
-                     sha_hint: str | None = None) -> str | None:
+                     sha_hint: str | None = None) -> tuple[str, bool] | None:
     """按内容哈希入库，并在库内用硬链接复用相同内容。
 
-    返回内容 sha256（入库成功）或 None（文件读不到/写入失败），
-    调用方可用它生成按内容去重的缩略图文件名。
+    返回 (内容 sha256, 是否判重命中) 或 None（文件读不到/写入失败）；
+    调用方可用 sha 生成按内容去重的缩略图文件名，用判重标记统计“重复 vs 有效新增”。
+    判重按“库内已有同 sha 的其它 path”计，硬链接建链失败（跨盘/网络盘）也算命中。
 
     sha_hint：已知内容 sha（判重克隆分支），传了就不必全文件重读哈希。
 
@@ -1018,6 +1019,16 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
         sha = await asyncio.to_thread(sha256_file, target)
     # 重新入库意味着本地已有完整文件，状态回归 local；归档包归属保留以便追溯
     archive_id = row[1] if (full and row and len(row) > 1) else None
+
+    # 判重口径：库内已有同 sha 的其它 path，或本 path 已以同 sha 入库过（幂等重导）
+    dup = False
+    if sha:
+        if row is not None and row[0] == sha:
+            dup = True
+        else:
+            dup = conn.execute(
+                "SELECT 1 FROM files WHERE sha256=? AND path<>? LIMIT 1", (sha, rel)
+            ).fetchone() is not None
 
     async def write() -> bool:
         _link_duplicate(conn, out_dir, target, rel, sha)
@@ -1078,7 +1089,7 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
     else:
         async with lock:
             ok = await write()
-    return sha if ok else None
+    return (sha, dup) if ok else None
 
 
 def index_text(conn: sqlite3.Connection, item: dict) -> None:

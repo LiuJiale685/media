@@ -483,9 +483,10 @@ async def _import_one(conn, out_dir: Path, src: Path, *, source_action: str,
         "height": meta.get("height"),
         "source": ml.SOURCE_IMPORT,
     }
-    indexed_sha = await ml.index_file(conn, out_dir, target, rel, item, sha_hint=sha)
-    if indexed_sha is None:
+    indexed = await ml.index_file(conn, out_dir, target, rel, item, sha_hint=sha)
+    if indexed is None:
         return None
+    indexed_sha, deduped = indexed
 
     # L2 抽帧补缩略图（导入端没有 L1 Telegram 缩略图，与媒体端归档门禁口径一致）
     if kind in thumbs.EXTRACT_KINDS and not ml.has_thumb(out_dir, indexed_sha):
@@ -505,7 +506,8 @@ async def _import_one(conn, out_dir: Path, src: Path, *, source_action: str,
         src_action, src_error = _place_source(src, target, source_action)
 
     return {"path": rel, "sha256": indexed_sha, "kind": kind, "name": name,
-            "src": str(src), "source_action": src_action, "source_error": src_error}
+            "src": str(src), "source_action": src_action, "source_error": src_error,
+            "deduped": deduped}
 
 
 # --------------------------------------------------------------------------- #
@@ -554,6 +556,8 @@ def import_files(root: Path | list, library: dict, *, manual_tags: list[str] | N
     failed: list[dict] = []
     source_failed: list[dict] = []
     counts = {"photo": 0, "video": 0}
+    deduped = 0        # 入库时命中库内已有同 sha 内容（含幂等重导）
+    new = 0            # 库内首次出现的内容
     total = len(files)
     try:
         for idx, f in enumerate(files):
@@ -573,6 +577,10 @@ def import_files(root: Path | list, library: dict, *, manual_tags: list[str] | N
                 continue
             imported.append(res)
             counts[res["kind"]] = counts.get(res["kind"], 0) + 1
+            if res.get("deduped"):
+                deduped += 1
+            else:
+                new += 1
             if res.get("source_action") == "fail":
                 source_failed.append({"path": res["src"], "error": res.get("source_error", "")})
             if (idx + 1) % 20 == 0:
@@ -586,6 +594,8 @@ def import_files(root: Path | list, library: dict, *, manual_tags: list[str] | N
         "root": str(root),
         "scanned": plan["scanned"],
         "imported": len(imported),
+        "deduped": deduped,
+        "new": new,
         "counts": counts,
         "skipped": skipped,
         "failed": failed,
@@ -630,6 +640,8 @@ def main() -> None:
             print(f"库：{payload['library']}", flush=True)
             print(f"已导入：{payload['imported']}  跳过：{len(payload['skipped'])}  "
                   f"失败：{len(payload['failed'])}", flush=True)
+            print(f"内容新增：{payload.get('new', 0)}  哈希判重：{payload.get('deduped', 0)}",
+                  flush=True)
             for g in payload["groups"]:
                 print(f"  {g['dir']}  {g['count']} 个 · 标签 {','.join(g['tags'])}",
                       flush=True)
