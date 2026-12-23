@@ -2692,6 +2692,133 @@ def _unmerge_tags_by_decisions(conn: sqlite3.Connection, shas: list[str]) -> int
     return total
 
 
+def backfill_visual_dedup_tags(library: str | None = None,
+                               dry_run: bool = True) -> dict:
+    """回填历史已处置视觉判重组的「组内标签统一」（保留项 + 隐藏/清理项全取并集）。
+
+    老库存在两类历史遗留：
+      1. 处置时完全不动标签（dup_tag_merges 为空、tag_versions 无 dedupe 记录）；
+      2. 只把并集写进保留项，隐藏成员未动（tag_versions 有 dedupe 记录）。
+
+    按 dup_decisions.keep_sha256 归组，把组内所有成员当前标签的并集补写到每个成员
+    （只增不减，不动用户后加的标签），并重建 dup_tag_merges 的 tags / prev_tags /
+    merged_tags 三列台账，使之后「取消处置 / 恢复全部」能按成员各自的快照精确还原。
+    已有台账的快照不覆盖；重复执行幂等。
+    """
+    lib = ml.get_library(library) if library else None
+    lib = lib or ml.active_library()
+    db_path = ml.library_db_path(lib)
+    result = {"dry_run": bool(dry_run), "groups": 0, "members": 0,
+              "members_updated": 0, "tags_added": 0, "ledger_rows": 0}
+    if not db_path.exists():
+        return result
+    conn = _connect(db_path)
+    try:
+        if not _has_table(conn, "dup_decisions") or not _has_table(conn, "file_tags"):
+            return result
+        by_keep: dict[str, list[str]] = {}
+        for sha, keep in conn.execute(
+                "SELECT sha256, keep_sha256 FROM dup_decisions "
+                "WHERE keep_sha256 IS NOT NULL AND keep_sha256 != ''"):
+            if sha and sha != keep:
+                hides = by_keep.setdefault(keep, [])
+                if sha not in hides:
+                    hides.append(sha)
+        if not by_keep:
+            return result
+        all_shas = set(by_keep) | {s for hs in by_keep.values() for s in hs}
+        marks = ",".join("?" * len(all_shas))
+        raw_tags: dict[str, list[str]] = {s: [] for s in all_shas}
+        for sha, tag in conn.execute(
+                f"SELECT sha256, tag FROM file_tags WHERE sha256 IN ({marks})",
+                list(all_shas)):
+            raw_tags.setdefault(sha, []).append(tag)
+        cur = {s: ml.expand_tags(raw_tags.get(s, [])) for s in all_shas}
+
+        # 老库「只并保留项」的历史增量（tag_versions.action='dedupe'）：
+        # 撤销时这些标签也应从保留项回收，避免历史合并残留
+        hist_added: dict[str, set[str]] = {}
+        if _has_table(conn, "tag_versions"):
+            for (changes,) in conn.execute(
+                    "SELECT changes FROM tag_versions WHERE action='dedupe' "
+                    "ORDER BY id ASC"):
+                try:
+                    ch = json.loads(changes or "{}")
+                except (ValueError, TypeError):
+                    continue
+                for sha, pair in ch.items():
+                    if sha not in all_shas or not isinstance(pair, dict):
+                        continue
+                    before = set(pair.get("before") or [])
+                    after = set(pair.get("after") or [])
+                    hist_added.setdefault(sha, set()).update(after - before)
+
+        # 先按「当前标签快照」算各组并集，再汇总到每个成员；
+        # 少数 sha 同时是 A 组保留项与 B 组隐藏项，做不动点迭代保证一次跑完即收敛
+        final_of: dict[str, list[str]] = {s: list(cur[s]) for s in all_shas}
+        group_finals: dict[str, list[str]] = {}
+        for _ in range(10):
+            changed = False
+            for keep, hides in by_keep.items():
+                joined: list[str] = []
+                for s in (keep, *hides):
+                    joined.extend(final_of[s])
+                final = ml.expand_tags(joined)
+                if final != group_finals.get(keep):
+                    group_finals[keep] = final
+                    changed = True
+                for s in (keep, *hides):
+                    if final != final_of[s]:
+                        nxt = ml.expand_tags(final_of[s] + final)
+                        if nxt != final_of[s]:
+                            final_of[s] = nxt
+                            changed = True
+            if not changed:
+                break
+
+        write_plan = {s: v for s, v in final_of.items() if cur[s] != v}
+        has_ledger = _has_table(conn, "dup_tag_merges")
+        ledger: list[tuple[str, str, list[str], list[str], list[str]]] = []
+        for keep, hides in by_keep.items():
+            # 保留项应可回收的标签 = 历史并入 + 本次新增，按来源归属给隐藏成员
+            keep_gain = ml.expand_tags(
+                list(hist_added.get(keep, ()))
+                + [t for t in final_of[keep] if t not in cur[keep]])
+            own = {h: set(cur[h]) for h in hides}
+            contrib: dict[str, list[str]] = {h: [] for h in hides}
+            for tg in keep_gain:
+                owners = [h for h in hides if tg in own[h]] or [hides[0]]
+                for h in owners:
+                    contrib[h].append(tg)
+            for h in hides:
+                ledger.append((keep, h, contrib[h], cur[h], final_of[h]))
+
+        result["groups"] = len(by_keep)
+        result["members"] = len(all_shas)
+        result["members_updated"] = len(write_plan)
+        result["tags_added"] = sum(len(set(v) - set(cur[s]))
+                                   for s, v in write_plan.items())
+        result["ledger_rows"] = len(ledger) if has_ledger else 0
+        if dry_run or (not write_plan and not ledger):
+            return result
+        for sha, final in write_plan.items():
+            _write_tags(conn, sha, final)
+        if has_ledger:
+            for keep, h, contrib, prev, merged in ledger:
+                _save_tag_merge(conn, keep, h, contrib, prev, merged)
+        _ensure_tag_versions(conn)
+        changes = {s: {"before": cur[s], "after": v}
+                   for s, v in write_plan.items()}
+        added_all = {t for s, v in write_plan.items()
+                     for t in set(v) - set(cur[s])}
+        _record_version(conn, "dedupe_backfill", sorted(added_all), [],
+                        changes)
+        conn.commit()
+    finally:
+        conn.close()
+    return result
+
+
 def visual_apply(library: str | None, groups: list[dict]) -> dict:
     """写人工决定（隐藏）：被隐藏的 sha 写 dup_decisions action='hidden'。"""
     lib = ml.get_library(library) if library else None
@@ -4575,6 +4702,16 @@ def rebuild_cli(out_dir: Path, zip_path: Path) -> None:
           f"新增 {result['files_added']} 条 files 记录（state=cold，缩略图可后续补生成）。")
 
 
+def backfill_cli(library: str | None = None, apply: bool = False) -> None:
+    """CLI：回填历史已处置视觉判重组的组内统一标签（--backfill-dedup-tags [--apply]）。"""
+    out_dir, lib_id = _cli_library_dir(library)
+    res = backfill_visual_dedup_tags(library=lib_id, dry_run=not apply)
+    mode = "已回填" if apply else "预览（未写库，加 --apply 执行）"
+    print(f"{mode}：库 {out_dir}，已处置组 {res['groups']}，涉及成员 {res['members']}，"
+          f"需补标签成员 {res['members_updated']}，新增标签项 {res['tags_added']}，"
+          f"台账行 {res['ledger_rows']}")
+
+
 def _prompt_secret(prompt: str) -> str:
     """交互环境走 getpass（不回显）；管道/重定向场景回退普通 input（仅供脚本测试）。"""
     import getpass
@@ -4631,6 +4768,10 @@ def run_cli(args) -> bool:
         out_dir, _ = _cli_library_dir(getattr(args, "library", None))
         rebuild_cli(out_dir, Path(args.rebuild_zip).expanduser().resolve())
         return True
+    if getattr(args, "backfill_dedup_tags", False):
+        backfill_cli(getattr(args, "library", None),
+                     apply=getattr(args, "apply", False))
+        return True
     return False
 
 
@@ -4673,6 +4814,10 @@ def main() -> None:
                         help="账本丢失兜底：从归档包内 manifest 重建索引记录")
     parser.add_argument("--export-ledger", action="store_true",
                         help="导出账本备份 ledger_<库ID>_<日期>.zip 到 archives/")
+    parser.add_argument("--backfill-dedup-tags", action="store_true",
+                        help="回填历史已处置视觉判重组的组内统一标签（默认仅预览，配 --apply 才写库）")
+    parser.add_argument("--apply", action="store_true",
+                        help="配合 --backfill-dedup-tags 实际写入数据库")
     args = parser.parse_args()
 
     if run_cli(args):

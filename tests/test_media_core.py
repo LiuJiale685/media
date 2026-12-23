@@ -1,4 +1,4 @@
-﻿﻿"""媒体端单测（media_service / archive / thumbs / 导入 / 视觉去重）。"""
+﻿"""媒体端单测（media_service / archive / thumbs / 导入 / 视觉去重）。"""
 
 
 import asyncio
@@ -2439,6 +2439,127 @@ class VisualDedupTest(unittest.TestCase):
             off = srv.visual_groups("tmp", include_done=False)
         self.assertEqual(off["pending_groups"], 1)
         self.assertEqual([g["group_id"] for g in off["groups"]], [3])
+
+    def test_backfill_visual_dedup_tags_unifies_old_groups_and_undo(self):
+        # 老库处置时完全不动标签：回填后保留项 + 隐藏/清理项全取并集，撤销按各自快照还原
+        for sha in ("a" * 64, "b" * 64, "c" * 64):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000)
+        for sha, tags in (("a" * 64, ("m", "q")), ("b" * 64, ("p", "q")),
+                          ("c" * 64, ("r",))):
+            for tg in tags:
+                self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,?)",
+                                  (sha, tg))
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256) "
+            "VALUES(?,'hidden','manual','now',?)", ("b" * 64, "a" * 64))
+        self.conn.execute(
+            "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256) "
+            "VALUES(?,'trashed','auto_trash','now',?)", ("c" * 64, "a" * 64))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            dry = srv.backfill_visual_dedup_tags("tmp", dry_run=True)
+            self.assertEqual(dry["groups"], 1)
+            self.assertEqual(dry["members_updated"], 3)
+            self.assertEqual(dry["ledger_rows"], 2)
+            self.assertEqual(self.conn.execute(
+                "SELECT COUNT(*) FROM file_tags WHERE sha256=?", ("b" * 64,)
+            ).fetchone()[0], 2, "dry_run 不得写库")
+            res = srv.backfill_visual_dedup_tags("tmp", dry_run=False)
+            self.assertEqual(res["members_updated"], 3)
+            self.assertEqual(res["ledger_rows"], 2)
+            again = srv.backfill_visual_dedup_tags("tmp", dry_run=False)
+            self.assertEqual(again["members_updated"], 0, "重复回填幂等")
+            for sha in ("a" * 64, "b" * 64, "c" * 64):
+                tags = sorted(r[0] for r in self.conn.execute(
+                    "SELECT tag FROM file_tags WHERE sha256=?", (sha,)))
+                self.assertEqual(tags, ["m", "p", "q", "r"])
+                shown = self.conn.execute(
+                    "SELECT tags FROM files WHERE sha256=?", (sha,)).fetchone()[0]
+                self.assertEqual(sorted(shown.split(",")), ["m", "p", "q", "r"])
+            # 用户回填后手动加的标签，撤销时不得误删
+            self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'手动')",
+                              ("a" * 64,))
+            self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,'手动')",
+                              ("b" * 64,))
+            self.conn.commit()
+            with mock.patch.object(mlib, "restore_from_trash",
+                                   lambda paths: (list(paths), [])):
+                r = srv.visual_recover("tmp", ["b" * 64, "c" * 64])
+        self.assertEqual(r["cleared"], 2)
+        self.assertEqual(sorted(r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("a" * 64,))),
+            ["m", "q", "手动"])
+        self.assertEqual(sorted(r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("b" * 64,))),
+            ["p", "q", "手动"])
+        self.assertEqual(sorted(r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("c" * 64,))), ["r"])
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM dup_tag_merges").fetchone()[0], 0)
+
+    def test_backfill_visual_dedup_tags_restores_keep_only_history(self):
+        # 历史上只把并集写进保留项（tag_versions.dedupe 有记录）：回填 + 撤销后精确还原
+        for sha in ("a" * 64, "b" * 64, "c" * 64):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000)
+        for sha, tags in (("a" * 64, ("m", "p")), ("b" * 64, ("p",)),
+                          ("c" * 64, ("r",))):
+            for tg in tags:
+                self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,?)",
+                                  (sha, tg))
+        for keep in ("b" * 64, "c" * 64):
+            self.conn.execute(
+                "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256) "
+                "VALUES(?,'hidden','manual','now',?)", (keep, "a" * 64))
+        self.conn.execute(
+            "INSERT INTO tag_versions(created_at,action,added,removed,changes,affected) "
+            "VALUES('2026-12-20T23:20:08','dedupe','[\"p\"]','[]',?,1)",
+            (json.dumps({"a" * 64: {"before": ["m"], "after": ["m", "p"]}}),))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.backfill_visual_dedup_tags("tmp", dry_run=False)
+            for sha in ("a" * 64, "b" * 64, "c" * 64):
+                self.assertEqual(sorted(r[0] for r in self.conn.execute(
+                    "SELECT tag FROM file_tags WHERE sha256=?", (sha,))),
+                    ["m", "p", "r"])
+            srv.visual_recover("tmp", ["b" * 64, "c" * 64])
+        self.assertEqual([r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("a" * 64,))], ["m"])
+        self.assertEqual([r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("b" * 64,))], ["p"])
+        self.assertEqual([r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("c" * 64,))], ["r"])
+
+    def test_backfill_visual_dedup_tags_partial_undo_keeps_shared_tag(self):
+        # 只取消处置一个隐藏成员时，仍被其他隐藏成员贡献的标签不得从保留项撤回
+        for sha in ("a" * 64, "b" * 64, "c" * 64):
+            self._add(sha, f"media/{sha[:1]}.jpg", size=1000)
+        for sha, tags in (("a" * 64, ("m",)), ("b" * 64, ("p",)),
+                          ("c" * 64, ("p", "q"))):
+            for tg in tags:
+                self.conn.execute("INSERT INTO file_tags(sha256,tag) VALUES(?,?)",
+                                  (sha, tg))
+        for keep in ("b" * 64, "c" * 64):
+            self.conn.execute(
+                "INSERT INTO dup_decisions(sha256,action,reason,decided_at,keep_sha256) "
+                "VALUES(?,'hidden','manual','now',?)", (keep, "a" * 64))
+        self.conn.commit()
+        import media_service as srv
+        lib = {"id": "tmp", "name": "临时", "path": str(self.tmp)}
+        with mock.patch.object(mlib, "get_library", return_value=lib):
+            srv.backfill_visual_dedup_tags("tmp", dry_run=False)
+            srv.visual_recover("tmp", ["b" * 64])
+        self.assertEqual(sorted(r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("a" * 64,))),
+            ["m", "p", "q"])
+        self.assertEqual([r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("b" * 64,))], ["p"])
+        self.assertEqual(sorted(r[0] for r in self.conn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", ("c" * 64,))),
+            ["m", "p", "q"])
 
 class ContractGoldenTest(unittest.TestCase):
     """冻结规则黄金样本（媒体端副本，方案 §10.3 阶段 0 第 5 步）。
