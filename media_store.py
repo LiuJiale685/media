@@ -279,15 +279,17 @@ CREATE TABLE IF NOT EXISTS dup_excluded_members (
 );
 """
 
-# 判重「标签合并」台账：处置时把被隐藏成员的标签并进保留项，这里逐条记下
-# 来源 sha 与贡献的标签，取消处置时据此精确撤销（只撤合并带来的，保留用户后加的）。
-# 仅存在于 B 库，A 库零改动。
+# 判重「标签合并」台账：处置时把组内成员的标签统一成并集，这里逐条记下
+# 来源 sha、贡献给保留项的标签，以及该成员处置前的标签快照，取消处置时据此精确撤销
+# （只撤合并带来的，保留用户后加的）。仅存在于 B 库，A 库零改动。
 DUP_TAG_MERGES_DDL = """
 CREATE TABLE IF NOT EXISTS dup_tag_merges (
-    keep_sha   TEXT NOT NULL,
-    from_sha   TEXT NOT NULL,
-    tags       TEXT,
-    created_at TEXT,
+    keep_sha    TEXT NOT NULL,
+    from_sha    TEXT NOT NULL,
+    tags        TEXT,              -- 该来源给保留项贡献的标签
+    prev_tags   TEXT,              -- 该来源处置前的标签快照
+    merged_tags TEXT,              -- 统一后实际写入该来源的并集
+    created_at  TEXT,
     PRIMARY KEY (keep_sha, from_sha)
 );
 """
@@ -867,6 +869,20 @@ def _migrate_files_table(conn: sqlite3.Connection, full: bool = True) -> None:
 
 
 
+def _migrate_dup_tag_merges(conn: sqlite3.Connection) -> None:
+    """老库补 dup_tag_merges 的 prev_tags / merged_tags 列（双向标签合并撤销用）。
+
+    表由 B_SCHEMA 的 CREATE TABLE IF NOT EXISTS 建好，老表缺列时 ALTER 补齐。
+    只加列不改已有行，无需升 SCHEMA_VERSION（A 库零改动，语义向后兼容）。
+    """
+    if not _has_table(conn, "dup_tag_merges"):
+        return
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(dup_tag_merges)")}
+    for col in ("prev_tags", "merged_tags"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE dup_tag_merges ADD COLUMN {col} TEXT")
+
+
 def open_a_db(path: Path) -> sqlite3.Connection:
     """打开 A 库（index.sqlite）：下载流水——仅身份列 files + 判重索引 + deleted_messages。
 
@@ -914,6 +930,7 @@ def open_b_db(path: Path) -> sqlite3.Connection:
         _check_schema_version(conn, "media.sqlite(B)")
         conn.executescript(B_SCHEMA)
         _migrate_files_table(conn, full=True)
+        _migrate_dup_tag_merges(conn)
         conn.executescript(_FILES_DEDUP_INDEX_DDL)  # 补列后再建判重索引
         _stamp_schema_version(conn)
         conn.commit()

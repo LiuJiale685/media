@@ -1936,7 +1936,7 @@ class VisualDedupTest(unittest.TestCase):
         self.assertEqual(keeps[2], "c" * 64)
 
     def test_visual_apply_merges_hidden_tags_into_keep(self):
-        # 隐藏 B 时把 B 的标签并入推荐保留项 A：A(m,q) + B(p,q) → A(m,q,p)
+        # 隐藏 B 时组内标签统一为并集：A(m,q) + B(p,q) → A、B 都是 (m,q,p)
         for sha, path in (("a" * 64, "media/a.jpg"), ("b" * 64, "media/b.jpg")):
             self._add(sha, path, size=1000)
             self.conn.execute(
@@ -1956,14 +1956,15 @@ class VisualDedupTest(unittest.TestCase):
         tags = [x[0] for x in self.conn.execute(
             "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("a" * 64,))]
         self.assertEqual(sorted(tags), ["m", "p", "q"])
-        # 隐藏项标签原样保留，便于「恢复」后不丢标签
+        # 隐藏项同样写并集：勾任一标签都能命中整组，按标签导出/迁移不劈开组
         b_tags = [x[0] for x in self.conn.execute(
             "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", ("b" * 64,))]
-        self.assertEqual(sorted(b_tags), ["p", "q"])
+        self.assertEqual(sorted(b_tags), ["m", "p", "q"])
         # files.tags 展示列同步
-        shown = self.conn.execute(
-            "SELECT tags FROM files WHERE sha256=?", ("a" * 64,)).fetchone()[0]
-        self.assertEqual(sorted(shown.split(",")), ["m", "p", "q"])
+        for sha in ("a" * 64, "b" * 64):
+            shown = self.conn.execute(
+                "SELECT tags FROM files WHERE sha256=?", (sha,)).fetchone()[0]
+            self.assertEqual(sorted(shown.split(",")), ["m", "p", "q"])
 
     def test_visual_recover_rolls_back_merged_tags(self):
         # 应用筛选时合并进来的标签，取消处置后要撤掉；用户后加的标签保留

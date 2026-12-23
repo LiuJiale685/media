@@ -2507,8 +2507,13 @@ def _now_iso() -> str:
 
 
 def _save_tag_merge(conn: sqlite3.Connection, keep: str, from_sha: str,
-                    tags: list[str]) -> None:
-    """登记「from_sha 的标签被并入 keep」，供取消处置时精确撤销。"""
+                    tags: list[str], prev_tags: list[str] | None = None,
+                    merged_tags: list[str] | None = None) -> None:
+    """登记「from_sha 的标签被并入 keep / 与 keep 统一」，供取消处置时精确撤销。
+
+    prev_tags / merged_tags 只在首次登记时落库（该成员处置前的原标签、统一后写入的
+    并集），后续重复处置同一组时只累加 tags，不覆盖首次快照，撤销才能还原最初状态。
+    """
     if not _has_table(conn, "dup_tag_merges"):
         return
     row = conn.execute(
@@ -2521,72 +2526,113 @@ def _save_tag_merge(conn: sqlite3.Connection, keep: str, from_sha: str,
         except (ValueError, TypeError):
             pass
         conn.execute(
-            "UPDATE dup_tag_merges SET tags=? WHERE keep_sha=? AND from_sha=?",
-            (json.dumps(merged, ensure_ascii=False), keep, from_sha))
+            "UPDATE dup_tag_merges SET tags=?, prev_tags=COALESCE(prev_tags,?), "
+            "merged_tags=COALESCE(merged_tags,?) WHERE keep_sha=? AND from_sha=?",
+            (json.dumps(merged, ensure_ascii=False),
+             None if prev_tags is None else json.dumps(prev_tags, ensure_ascii=False),
+             None if merged_tags is None else json.dumps(merged_tags, ensure_ascii=False),
+             keep, from_sha))
     else:
         conn.execute(
-            "INSERT INTO dup_tag_merges(keep_sha,from_sha,tags,created_at) "
-            "VALUES(?,?,?,?)",
-            (keep, from_sha, json.dumps(merged, ensure_ascii=False), _now_iso()))
+            "INSERT INTO dup_tag_merges"
+            "(keep_sha,from_sha,tags,prev_tags,merged_tags,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (keep, from_sha, json.dumps(merged, ensure_ascii=False),
+             None if prev_tags is None else json.dumps(prev_tags, ensure_ascii=False),
+             None if merged_tags is None else json.dumps(merged_tags, ensure_ascii=False),
+             _now_iso()))
 
 
 def _merge_tags_to_keep(conn: sqlite3.Connection, keep: str,
                         hides: list[str]) -> list[str]:
-    """把被隐藏内容的标签并入保留项（按内容 sha 生效）。
+    """把组内标签统一成并集：保留项与被隐藏内容共享同一套标签（按内容 sha 生效）。
 
-    例：A 标签 m,q、B 标签 p,q，推荐保留 A → A 变为 m,q,p。
-    保留项原有标签全部留下，只做并集；顺带展开祖先并记一条标签历史。
-    每个来源贡献的标签记入 dup_tag_merges，取消处置时按来源精确撤销。
+    例：A 标签 m,q、B 标签 p,q → A、B 都变为 m,q,p。
+    单向写入只让保留项拿到并集，勾任一标签只能命中保留项，按标签迁移/导出会劈开组；
+    统一之后「勾任一标签命中整组」，与按组的处置结果自洽。
+    每个来源贡献的标签记入 dup_tag_merges，撤销时按来源精确撤销：
+    保留项只回收合并来的标签，被隐藏成员按 prev_tags 快照还原。
     """
     if not keep or not hides or not _has_table(conn, "file_tags"):
         return []
     before = _tags_of(conn, keep)
     own: dict[str, set[str]] = {}
+    prev: dict[str, list[str]] = {}
     incoming: list[str] = []
     for sha in hides:
-        tags = ml.expand_tags(_tags_of(conn, sha))
+        cur = _tags_of(conn, sha)
+        prev[sha] = cur
+        tags = ml.expand_tags(cur)
         own[sha] = set(tags)
         for tg in tags:
             if tg not in incoming:
                 incoming.append(tg)
     final = ml.expand_tags(before + incoming)
     added = [t for t in final if t not in before]
-    if not added:
-        return []
-    _write_tags(conn, keep, final)
-    # 祖先标签可能没有任何来源直接持有，归属到第一个来源，保证撤销时一并回收
+    # 保留项：只写并集（并集相对保留项变化时才写）
+    if added:
+        _write_tags(conn, keep, final)
+    # 隐藏项：也统一成同一套并集，勾任一标签都能命中整组
+    for sha in hides:
+        if ml.expand_tags(prev[sha]) != final:
+            _write_tags(conn, sha, final)
+    # 只登记「本次真正新增到保留项的标签」，撤销时据此从保留项精确回收；
+    # 祖先标签可能没有任何来源直接持有，归属到第一个来源，保证一并回收
     for tg in added:
         owners = [sha for sha in hides if tg in own.get(sha, ())] or [hides[0]]
         for sha in owners:
-            _save_tag_merge(conn, keep, sha, [tg])
+            _save_tag_merge(conn, keep, sha, [tg], prev[sha], final)
+    # 即使无新增标签也要登记 prev_tags / merged_tags，撤销才能还原各成员原标签
+    for sha in hides:
+        _save_tag_merge(conn, keep, sha, [], prev[sha], final)
     _ensure_tag_versions(conn)
-    _record_version(conn, "dedupe", added, [], {keep: {"before": before, "after": final}})
+    changes = {keep: {"before": before, "after": final}}
+    for sha in hides:
+        if ml.expand_tags(prev[sha]) != final:
+            changes[sha] = {"before": prev[sha], "after": final}
+    _record_version(conn, "dedupe", added, [], changes)
     return added
 
 
 def _unmerge_tags_from_keep(conn: sqlite3.Connection, keep: str,
-                            from_shas: list[str]) -> list[str]:
+                            from_shas: list[str],
+                            unify: bool = True) -> list[str]:
     """撤销这些来源内容曾并入 keep 的标签（取消处置 / 恢复时调用）。
 
     只回收「因合并而新增、且没有其他仍在隐藏的来源 / 保留项原本就有」的标签，
     用户处置后自己手动加的标签不受影响。
+    unify=True 时一并把被取消处置的成员还原成它处置前的标签快照（prev_tags），
+    与 _merge_tags_to_keep 的双向统一对称。
     """
     uniq = [s for s in dict.fromkeys(from_shas) if s]
     if not keep or not uniq or not _has_table(conn, "dup_tag_merges"):
         return []
     marks = ",".join("?" * len(uniq))
     rows = conn.execute(
-        f"SELECT from_sha, tags FROM dup_tag_merges "
+        f"SELECT from_sha, tags, prev_tags, merged_tags FROM dup_tag_merges "
         f"WHERE keep_sha=? AND from_sha IN ({marks})",
         [keep, *uniq]).fetchall()
     if not rows:
         return []
     undo: set[str] = set()
-    for _, tags in rows:
+    prev_map: dict[str, list[str]] = {}
+    gain_map: dict[str, set[str]] = {}
+    for from_sha, tags, prev_tags, merged_tags in rows:
         try:
             undo.update(json.loads(tags or "[]"))
         except (ValueError, TypeError):
             pass
+        if prev_tags is not None:
+            try:
+                prev_map[from_sha] = list(json.loads(prev_tags))
+            except (ValueError, TypeError):
+                pass
+        if merged_tags is not None:
+            try:
+                merged = set(json.loads(merged_tags))
+            except (ValueError, TypeError):
+                merged = set()
+            gain_map[from_sha] = merged - set(prev_map.get(from_sha, ()))
     others = conn.execute(
         f"SELECT tags FROM dup_tag_merges "
         f"WHERE keep_sha=? AND from_sha NOT IN ({marks})",
@@ -2607,6 +2653,21 @@ def _unmerge_tags_from_keep(conn: sqlite3.Connection, keep: str,
             _ensure_tag_versions(conn)
             _record_version(conn, "dedupe_undo", [], removed,
                             {keep: {"before": current, "after": final}})
+    if unify:
+        # 被取消处置的成员：只回收合并带给它的标签（merged_tags - prev_tags），
+        # 用户处置后自己加的标签保留；老台账没有这两列则不动（当时也没做双向同步）
+        changes: dict[str, dict] = {}
+        for from_sha, gain in gain_map.items():
+            if not gain:
+                continue
+            current = _tags_of(conn, from_sha)
+            final = [t for t in current if t not in gain]
+            if current != final:
+                _write_tags(conn, from_sha, final)
+                changes[from_sha] = {"before": current, "after": final}
+        if changes:
+            _ensure_tag_versions(conn)
+            _record_version(conn, "dedupe_undo", [], [], changes)
     conn.execute(
         f"DELETE FROM dup_tag_merges WHERE keep_sha=? AND from_sha IN ({marks})",
         [keep, *uniq])

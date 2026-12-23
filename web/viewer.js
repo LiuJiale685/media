@@ -2007,7 +2007,7 @@ async function applyVisual(){
     if(!d.ok){ toast(d.error||"应用失败"); return; }
     await loadVisualGroups();
     // 已处置的组默认退出列表，这里直接换出下一批待处置组
-    toast(`已隐藏 ${d.updated||0} 个内容，合并 ${d.tags_merged||0} 个标签到保留项，剩余待处置 ${vstate.pending} 组`);
+    toast(`已隐藏 ${d.updated||0} 个内容，组内标签统一（新增 ${d.tags_merged||0} 个标签），剩余待处置 ${vstate.pending} 组`);
     loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); }
 }
@@ -2075,7 +2075,7 @@ async function doVisualAuto(){
     if(!d.ok){ toast(d.error||"处理失败"); if(btn) btn.disabled = false; return; }
     hideVisualAutoBox();
     await loadVisualGroups();
-    toast(`已自动处理 ${d.groups||0} 组，隐藏 ${d.updated||0} 个内容，合并 ${d.tags_merged||0} 个标签到保留项，剩余待处置 ${vstate.pending} 组`);
+    toast(`已自动处理 ${d.groups||0} 组，隐藏 ${d.updated||0} 个内容，组内标签统一（新增 ${d.tags_merged||0} 个标签），剩余待处置 ${vstate.pending} 组`);
     loadStats(); loadTags(); load();
   }catch(e){ toast("请求失败："+e.message); if(btn) btn.disabled = false; }
 }
