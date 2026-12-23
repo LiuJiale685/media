@@ -1,4 +1,4 @@
-﻿"""媒体端单测（media_service / archive / thumbs / 导入 / 视觉去重）。"""
+﻿﻿"""媒体端单测（media_service / archive / thumbs / 导入 / 视觉去重）。"""
 
 
 import asyncio
@@ -3154,6 +3154,168 @@ class RunExportTest(_LibFixture):
         with self.assertRaises(xm.Cancelled):
             xm.run_export(plan, mode="cp", emit=lambda name, p: False)
         self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+
+
+import transfer_media as tm
+
+
+class TransferPlanTest(_LibFixture):
+    def setUp(self):
+        super().setUp()
+        self.dst = self.tmp / "dst"
+        (self.dst / mlib.MEDIA_DIR_NAME).mkdir(parents=True)
+        self.dconn = mlib.open_b_db(self.dst / mlib.MEDIA_DB_NAME)
+        self.dconn.row_factory = sqlite3.Row
+        self.addCleanup(self.dconn.close)
+
+    def _plan(self, tags=("A",)):
+        return tm.build_transfer_plan(self.conn, self.root, list(tags),
+                                      self.dconn, self.dst)
+
+    def test_plan_collects_tagged_local_contents(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], data=b"aaa", tags=["A/B"])
+        plan = self._plan(["A"])
+        self.assertEqual(plan["totals"]["contents"], 1)
+        self.assertEqual(plan["entries"][0]["dst_rel"], "media/2026/01/a.jpg")
+        self.assertFalse(plan["entries"][0]["merge"])
+
+    def test_skips_cold_text_and_missing(self):
+        self.add_content("b" * 64, ["media/2026/01/cold.jpg"], tags=["A"], state="cold")
+        self.add_content("c" * 64, ["@text/1"], tags=["A"], kind="text")
+        self.add_content("d" * 64, ["media/2026/01/gone.jpg"], tags=["A"])
+        (self.root / "media/2026/01/gone.jpg").unlink()
+        plan = self._plan()
+        self.assertEqual(plan["totals"]["contents"], 0)
+        self.assertEqual(plan["skipped"], {"cold": 1, "missing": 1, "text": 1})
+
+    def test_no_tag_rejected(self):
+        with self.assertRaises(tm.TransferError):
+            tm.build_transfer_plan(self.conn, self.root, [], self.dconn, self.dst)
+
+    def test_dst_same_sha_marked_merge(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"aaa", tags=["A"])
+        (self.dst / "media/old").mkdir(parents=True)
+        (self.dst / "media/old/a.jpg").write_bytes(b"aaa")
+        self.dconn.execute(
+            "INSERT INTO files(path,sha256,name,size,kind,date) "
+            "VALUES('media/old/a.jpg',?,'a.jpg',3,'photo','2026-01-01')", (sha,))
+        self.dconn.commit()
+        plan = self._plan()
+        self.assertTrue(plan["entries"][0]["merge"])
+        self.assertEqual(plan["totals"]["files"], 0)
+
+
+class RunTransferTest(_LibFixture):
+    def setUp(self):
+        super().setUp()
+        self.dst = self.tmp / "dst"
+        (self.dst / mlib.MEDIA_DIR_NAME).mkdir(parents=True)
+        self.dconn = mlib.open_b_db(self.dst / mlib.MEDIA_DB_NAME)
+        self.addCleanup(self.dconn.close)
+
+    def _plan(self, tags=("A",)):
+        return tm.build_transfer_plan(self.conn, self.root, list(tags),
+                                      self.dconn, self.dst)
+
+    def test_default_cp_keeps_source(self):
+        sha = hashlib.sha256(b"hello").hexdigest()
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"hello",
+                         tags=["A/B"], thumb=True)
+        res = tm.run_transfer(self._plan(), mode="cp")
+        self.assertEqual(res["copied"], 1)
+        self.assertEqual(res["failed"], [])
+        self.assertEqual((self.dst / "media/2026/01/a.jpg").read_bytes(), b"hello")
+        self.assertTrue(mlib.thumb_path(self.dst, sha).is_file())
+        self.assertTrue((self.root / "media/2026/01/a.jpg").is_file())
+        tags = {r[0] for r in self.dconn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", (sha,))}
+        self.assertEqual(tags, {"A", "A/B"})
+        # 源库索引未被改动
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
+    def test_mv_moves_file_thumb_and_purges_source(self):
+        sha = hashlib.sha256(b"hello").hexdigest()
+        self.add_content(sha, ["media/2026/01/a.jpg", "media/2026/01/a_link.jpg"],
+                         data=b"hello", tags=["A/B"], thumb=True)
+        self.conn.execute(
+            "INSERT INTO visual_sigs(sha256,status) VALUES(?,'ok')", (sha,))
+        self.conn.commit()
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            res = tm.run_transfer(self._plan(), mode="mv")
+        self.assertEqual(res["mode"], "mv")
+        self.assertEqual(res["copied"], 1)
+        self.assertEqual(res["failed"], [])
+        # 实体与缩略图搬到目标库，源侧全部消失
+        self.assertEqual((self.dst / "media/2026/01/a.jpg").read_bytes(), b"hello")
+        self.assertTrue(mlib.thumb_path(self.dst, sha).is_file())
+        self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
+        self.assertFalse((self.root / "media/2026/01/a_link.jpg").exists())
+        self.assertFalse(mlib.thumb_path(self.root, sha).exists())
+        # 源库 B 行与业务行清空
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files WHERE sha256=?", (sha,)).fetchone()[0], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM file_tags WHERE sha256=?", (sha,)).fetchone()[0], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM visual_sigs WHERE sha256=?", (sha,)).fetchone()[0], 0)
+        # 目标库记录与标签齐全
+        row = self.dconn.execute("SELECT state FROM files WHERE sha256=?",
+                                 (sha,)).fetchone()
+        self.assertEqual(row[0], "local")
+        tags = {r[0] for r in self.dconn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", (sha,))}
+        self.assertEqual(tags, {"A", "A/B"})
+
+    def test_mv_merge_purges_source_side(self):
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"aaa", tags=["A"])
+        (self.dst / "media/old").mkdir(parents=True)
+        (self.dst / "media/old/x.jpg").write_bytes(b"aaa")
+        self.dconn.execute(
+            "INSERT INTO files(path,sha256,name,size,kind,date,tags) "
+            "VALUES('media/old/x.jpg',?,'x.jpg',3,'photo','2026-01-01','B')", (sha,))
+        self.dconn.commit()
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            res = tm.run_transfer(self._plan(), mode="mv")
+        self.assertEqual(res["copied"], 0)
+        self.assertEqual(res["merged"], 1)
+        # 目标库已有 → 源库这份也要清掉（mv 语义）
+        self.assertFalse((self.root / "media/2026/01/a.jpg").exists())
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM files WHERE sha256=?", (sha,)).fetchone()[0], 0)
+        tags = {r[0] for r in self.dconn.execute(
+            "SELECT tag FROM file_tags WHERE sha256=?", (sha,))}
+        self.assertEqual(tags, {"A", "B"})
+
+    def test_dst_row_without_disk_file_is_not_merge(self):
+        """目标库留着脏记录但文件已不在盘上 → 不能判 merge，否则两边都丢。"""
+        sha = "a" * 64
+        self.add_content(sha, ["media/2026/01/a.jpg"], data=b"aaa", tags=["A"])
+        self.dconn.execute(
+            "INSERT INTO files(path,sha256,name,size,kind,date) "
+            "VALUES('media/old/gone.jpg',?,'gone.jpg',3,'photo','2026-01-01')", (sha,))
+        self.dconn.commit()
+        plan = self._plan()
+        self.assertFalse(plan["entries"][0]["merge"])
+        with mock.patch.object(mlib, "send_to_trash", _fake_trash):
+            tm.run_transfer(plan, mode="mv")
+        self.assertTrue((self.dst / "media/2026/01/a.jpg").is_file())
+
+    def test_path_conflict_renamed(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], data=b"aaa", tags=["A"])
+        (self.dst / "media/2026/01").mkdir(parents=True)
+        (self.dst / "media/2026/01/a.jpg").write_bytes(b"other")
+        plan = self._plan()
+        self.assertNotEqual(plan["entries"][0]["dst_rel"], "media/2026/01/a.jpg")
+        tm.run_transfer(plan, mode="cp")
+        self.assertEqual((self.dst / "media/2026/01/a.jpg").read_bytes(), b"other")
+
+    def test_bad_mode_rejected(self):
+        self.add_content("a" * 64, ["media/2026/01/a.jpg"], data=b"aaa", tags=["A"])
+        with self.assertRaises(tm.TransferError):
+            tm.run_transfer(self._plan(), mode="xx")
 
 
 class PurgeContentsTest(_LibFixture):

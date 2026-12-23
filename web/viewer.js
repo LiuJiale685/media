@@ -89,8 +89,10 @@ function syncSelUI(){
   const canAct = n>0 || activeTag;
   $("btnExport").disabled = !canAct || noLib;
   $("btnDelete").disabled = !canAct || noLib;
+  $("btnTransfer").disabled = !canAct || noLib;
   $("btnExport").title = noLib ? "请先选择单个媒体库" : "";
   $("btnDelete").title = noLib ? "请先选择单个媒体库" : "";
+  $("btnTransfer").title = noLib ? "请先选择单个媒体库" : "";
   $("btnPick").textContent=viewer.pick?"退出批量选择":"批量选择";
   $("btnPick").className=viewer.pick?"primary":"ghost";
 }
@@ -110,6 +112,20 @@ async function loadStats(){
   const cold=stats.cold_files ? [["冷存储",`${stats.cold_files} 个 · ${fmtSize(stats.cold_size)}`]] : [];
   $("statsRow").innerHTML=[["文件",stats.files],["容量",fmtSize(stats.size)],["图片",stats.photos],
     ["视频",stats.videos],["标签",stats.tags],...cold].map(([k,v])=>`<span>${k} <b>${v}</b></span>`).join("");
+  loadTagStats();
+}
+
+/* 当前选中标签（含子标签）范围内的统计：文件数 / 容量 / 图片 / 视频 */
+async function loadTagStats(){
+  const box=$("tagStats"); if(!box) return;
+  const tag=viewer.state.tag||"";
+  if(!tag){ box.style.display="none"; box.innerHTML=""; return; }
+  const q=new URLSearchParams({library:viewer.state.library||"", tag});
+  const {stats}=await (await fetch("/api/stats?"+q)).json();
+  const name=tag==="__untagged__"?"无标签":tag;
+  box.style.display="";
+  box.innerHTML=[["标签",escapeHtml(name)],["文件",stats.files],["容量",fmtSize(stats.size)],
+    ["图片",stats.photos],["视频",stats.videos]].map(([k,v])=>`<span>${k} <b>${v}</b></span>`).join("");
 }
 
 /* 标签面板：一级标签横向顺序排列、超宽自动换行；
@@ -134,7 +150,7 @@ async function loadTags(){
   tags.forEach(t=>{ ensure(t.tag).count=t.count; });
   const roots=[...nodes.keys()].filter(f=>!f.includes("/")).sort();
 
-  const pick=(tag)=>{ viewer.state.tag=tag; viewer.state.page=1; loadTags(); load(); syncSelUI(); };
+  const pick=(tag)=>{ viewer.state.tag=tag; viewer.state.page=1; loadTags(); loadTagStats(); load(); syncSelUI(); };
   const mkChip=(parent,label,tag,on,count,title)=>{
     const el=document.createElement("span");
     el.className="chip"+(on?" on":"");
@@ -205,6 +221,7 @@ async function loadTags(){
       actRow.appendChild(b);
     };
     mkAct("导出此标签",()=>openExportModal([sel]));
+    mkAct("转移到库",()=>openTransferModal([sel]));
     mkAct("删除此标签内容",()=>openDeleteModal(null,[sel]));
     box.appendChild(actRow);
   }
@@ -984,7 +1001,7 @@ async function deleteTag(tag,count){
   const extra=d.children?`，${d.children} 个子标签已升为根级`:"";
   toast(`已删除标签「${tag}」，${d.removed} 项内容已移除该标签${extra}`);
   if(viewer.state.tag===tag){ viewer.state.tag=""; viewer.state.page=1; }
-  loadTags(); load(); renderTagManager();
+  loadTags(); loadStats(); load(); renderTagManager();
 }
 
 /* ===================== 收藏夹管理 ===================== */
@@ -1062,7 +1079,7 @@ $("showHidden").addEventListener("change",e=>{viewer.state.includeHidden=e.targe
 $("btnReset").onclick=()=>{
   Object.assign(viewer.state,{page:1,tag:"",kind:"",q:"",since:"",until:"",sort:"desc",collection:""});
   $("q").value=""; $("vKind").value=""; $("vSince").value=""; $("vUntil").value=""; $("vSort").value="desc";
-  loadTags(); loadCollections(); load();
+  loadTags(); loadCollections(); loadStats(); load();
 };
 $("btnPick").onclick=()=>{ viewer.pick=!viewer.pick; renderGrid(); syncSelUI(); };
 $("btnClearSel").onclick=()=>{ viewer.sel.clear(); renderGrid(); syncSelUI(); };
@@ -2398,6 +2415,212 @@ $("expStart").onclick=async ()=>{
       toast(d.error||"启动导出失败"); return; }
     startExportPolling();
   }catch(e){ $("expStart").disabled=false; toast("请求失败："+e.message); }
+};
+
+/* ===================== 转移到另一个库 =====================
+ * 按标签把源库内容复制进目标库（实体 + 缩略图 + 标签），源库只读。
+ * 目标库已有同内容时只合并标签，不重复占空间。 */
+const xferState = { tags: [], scopeText: "", poll: null, busy: false, canStart: false };
+
+function xferMode(){ return $("xferMode").value === "cp" ? "cp" : "mv"; }
+
+function syncXferModeHint(){
+  const mv = xferMode() === "mv";
+  $("xferHint").textContent = mv
+    ? "移动会把实体文件、缩略图与标签一并搬到目标库，并清理源库里该内容的其余硬链接"
+    : "复制不会改动源库；目标库已存在的相同内容只合并标签，不重复占空间";
+}
+
+async function loadTransferTargets(){
+  const sel = $("xferTarget");
+  const srcId = expLibParam();
+  const {libraries} = await fetchLibraries();
+  const options = libraries.filter(l=>l.id!==srcId);
+  sel.innerHTML = options.length
+    ? options.map(l=>`<option value="${l.id}">${escapeHtml(l.name)}${l.exists?"":"（离线）"}</option>`).join("")
+    : '<option value="">没有其它库可转移</option>';
+  return options;
+}
+
+async function openTransferModal(tags){
+  if(!expLibParam()){ toast("请先选择一个具体的库再转移"); return; }
+  if(tags && tags.length){
+    xferState.tags = tags.slice();
+    xferState.scopeText = `标签 ${tags.join("、")}（含子标签）`;
+  }else{
+    xferState.tags = expTagsOfSelection();
+    xferState.scopeText = `已选 ${viewer.sel.size} 项，按其标签转移`;
+    if(!xferState.tags.length){ toast("选中的内容没有标签，无法按标签转移"); return; }
+  }
+  $("xferScope").textContent = xferState.scopeText;
+  $("xferMode").value = "mv";
+  syncXferModeHint();
+  $("xferProgress").style.display = "none";
+  $("xferProgress").textContent = "";
+  $("xferResult").innerHTML = "";
+  $("xferStart").disabled = true;
+  xferState.canStart = false;
+  $("xferPreview").innerHTML = '<span class="muted" style="font-size:12px">正在统计…</span>';
+  $("transferModal").showModal();
+  const options = await loadTransferTargets();
+  if(!options.length){
+    $("xferPreview").innerHTML =
+      '<span style="color:#f0a3a3;font-size:12.5px">至少需要两个媒体库才能转移</span>';
+    return;
+  }
+  loadTransferPreview();
+}
+
+async function loadTransferPreview(){
+  const box = $("xferPreview");
+  const targetId = $("xferTarget").value;
+  if(!targetId){
+    box.innerHTML = '<span class="muted" style="font-size:12px">请选择目标库</span>';
+    return;
+  }
+  box.innerHTML = '<span class="muted" style="font-size:12px">正在统计…</span>';
+  try{
+    const r = await fetch("/api/transfer/preview",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id: expLibParam(), target_library_id: targetId,
+        tags: xferState.tags, mode: xferMode()})});
+    const d = await r.json();
+    if(!d.ok){
+      box.innerHTML = `<span style="color:#f0a3a3;font-size:12.5px">${escapeHtml(d.error||"预览失败")}</span>`;
+      return;
+    }
+    renderTransferPreview(d);
+  }catch(e){
+    box.innerHTML = `<span style="color:#f0a3a3;font-size:12.5px">预览失败：${escapeHtml(e.message)}</span>`;
+  }
+}
+
+function renderTransferPreview(d){
+  const box = $("xferPreview");
+  const t = d.totals || {};
+  const mv = (d.mode || "mv") === "mv";
+  const skip = [];
+  if(t.cold) skip.push(`冷归档 ${t.cold}`);
+  if(t.missing) skip.push(`本地缺失 ${t.missing}`);
+  if(t.text) skip.push(`纯文本 ${t.text}`);
+  const need = d.need_bytes != null ? d.need_bytes : (t.bytes||0);
+  let html = `<div class="exp-stat">将${mv?"移动":"复制"} <b>${t.contents||0}</b> 个内容 ·
+    <b>${t.files||0}</b> 个文件 / <b>${fmtSize(t.bytes||0)}</b>` +
+    (t.merge ? ` · 其中 <b>${t.merge}</b> 个目标库已存在（只合并标签${mv?"、源库照常清理":""}）` : "") +
+    (mv && need < (t.bytes||0)
+      ? `<br><span class="muted">同卷直接改名，目标盘实际只需 ${fmtSize(need)}</span>` : "") +
+    (skip.length ? `<br><span class="muted">跳过：${escapeHtml(skip.join("、"))}</span>` : "") +
+    `</div>`;
+  (d.warnings||[]).forEach(w=>{
+    html += `<div class="muted" style="font-size:12px;margin-top:6px;color:#e5c368">⚠ ${escapeHtml(w)}</div>`;
+  });
+  const items = d.items || [];
+  if(items.length){
+    html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">
+      明细（前 ${items.length} 项）</summary>
+      <div style="font-size:12px;line-height:1.7;max-height:160px;overflow:auto;padding-left:8px">` +
+      items.map(it=>`<div>${escapeHtml(it.name||"")} · ${fmtSize(it.size||0)}` +
+        (it.merge ? ' · <span class="muted">合并标签</span>' : "") + `</div>`).join("") +
+      `</div></details>`;
+  }
+  box.innerHTML = html;
+  xferState.canStart = (t.contents||0) > 0;
+  $("xferStart").disabled = !xferState.canStart;
+}
+
+function renderTransferResult(res){
+  const box = $("xferResult");
+  if(!res){ box.innerHTML = ""; return; }
+  let html = `<div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-size:13px;line-height:1.9">
+    已${res.mode==="mv"?"移动":"复制"} <b>${res.copied||0}</b> 个内容 · <b>${fmtSize(res.bytes||0)}</b><br>
+    合并标签 <b>${res.merged||0}</b> 个（目标库已有相同内容）<br>` +
+    (res.mode==="mv" && res.purged
+      ? `源库已清理 <b>${res.purged.removed_paths||0}</b> 条路径 ·
+         <b>${res.purged.removed_thumbs||0}</b> 张缩略图 · 释放 <b>${fmtSize(res.purged.freed||0)}</b><br>`
+      : "") +
+    `目标库：<span class="dir">${escapeHtml(res.target||"")}</span></div>`;
+  const purgeFailed = (res.purged && res.purged.failed) || [];
+  if(purgeFailed.length){
+    html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">
+      源库清理未完成（${purgeFailed.length}，内容已在目标库，源侧残留可重跑清理）</summary>
+      <div style="font-size:12px;line-height:1.7;max-height:120px;overflow:auto;padding-left:8px">` +
+      purgeFailed.map(f=>`<div>${escapeHtml(f.path||"")} — ${escapeHtml(f.error||"")}</div>`).join("") +
+      `</div></details>`;
+  }
+  const failed = res.failed || [];
+  if(failed.length){
+    html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">
+      失败清单（${failed.length}）</summary>
+      <div style="font-size:12px;line-height:1.7;max-height:160px;overflow:auto;padding-left:8px">` +
+      failed.map(f=>`<div>${escapeHtml(f.dst||f.src||"")} — ${escapeHtml(f.error||"")}</div>`).join("") +
+      `</div></details>`;
+  }
+  box.innerHTML = html;
+}
+
+async function pollTransfer(){
+  try{
+    const r = await fetch("/api/transfer/status");
+    const d = await r.json();
+    const job = d.job || {};
+    const box = $("xferProgress");
+    if(job.status === "running"){
+      box.style.display = "block";
+      const p = job.progress || {};
+      box.textContent = job.message || "转移中…";
+      if(p.total) box.textContent += `（${p.done||0}/${p.total}）`;
+      return;
+    }
+    clearInterval(xferState.poll); xferState.poll = null; xferState.busy = false;
+    $("xferStart").disabled = !xferState.canStart;
+    $("xferCancel").textContent = "取消";
+    if(job.status === "error"){
+      box.style.display = "block";
+      box.textContent = "转移失败：" + (job.error || "未知错误");
+      toast("转移失败");
+      return;
+    }
+    if(job.status === "done"){
+      box.style.display = "none";
+      renderTransferResult(job.summary);
+      toast("转移完成");
+      loadStats(); loadTags(); load();
+    }
+  }catch(e){ /* 忽略轮询抖动 */ }
+}
+
+function startTransferPolling(){
+  if(xferState.poll) clearInterval(xferState.poll);
+  xferState.poll = setInterval(pollTransfer, 1500);
+  pollTransfer();
+}
+
+$("btnTransfer").onclick=()=>openTransferModal(null);
+$("xferClose").onclick=()=>$("transferModal").close();
+$("transferModal").addEventListener("click",e=>{ if(e.target===$("transferModal")) $("transferModal").close(); });
+$("xferCancel").onclick=()=>$("transferModal").close();
+$("xferTarget").addEventListener("change",()=>{ if($("transferModal").open) loadTransferPreview(); });
+$("xferMode").addEventListener("change",()=>{ syncXferModeHint();
+  if($("transferModal").open) loadTransferPreview(); });
+$("xferStart").onclick=async ()=>{
+  const targetId = $("xferTarget").value;
+  if(!targetId){ toast("请选择目标库"); return; }
+  xferState.busy = true;
+  $("xferStart").disabled = true;
+  $("xferPreview").innerHTML = "";
+  $("xferProgress").style.display = "block";
+  $("xferProgress").textContent = "正在提交…";
+  $("xferResult").innerHTML = "";
+  try{
+    const r = await fetch("/api/transfer/start",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id: expLibParam(), target_library_id: targetId,
+        tags: xferState.tags, mode: xferMode()})});
+    const d = await r.json();
+    if(!d.ok){ $("xferStart").disabled=false; $("xferProgress").style.display="none";
+      toast(d.error||"启动转移失败"); return; }
+    startTransferPolling();
+  }catch(e){ $("xferStart").disabled=false; toast("请求失败："+e.message); }
 };
 
 /* ===================== 删除 =====================

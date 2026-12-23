@@ -1138,7 +1138,8 @@ def tag_counts(library: str | None) -> list[dict]:
     return [{"tag": tg, "count": n} for tg, n in sorted(merged.items(), key=lambda x: (-x[1], x[0]))]
 
 
-def stats(library: str | None) -> dict:
+def stats(library: str | None, tag: str = "") -> dict:
+    """库整体统计；传 tag 时只统计该标签（含子标签）范围内的文件。"""
     lib, is_all = resolve_library(library)
     libs = online_libraries() if is_all else [lib]
     agg = {"files": 0, "size": 0, "videos": 0, "photos": 0,
@@ -1150,31 +1151,25 @@ def stats(library: str | None) -> dict:
             continue
         conn = _connect(db_path)
         try:
-            hidden = _hidden_expr(conn, prefix="files.")
+            hidden = _hidden_expr(conn)
+            clause, args = _build_clause(tag, "", "", hidden_expr=hidden)
+            # 先按 sha256 归并同一内容的多条消息记录，再在结果上做总量统计
+            grouped = ("SELECT f.sha256, MAX(f.size) AS size, MAX(f.kind) AS kind, "
+                       "MAX(CASE WHEN f.state='cold' THEN 1 ELSE 0 END) AS cold "
+                       f"FROM files f {clause} GROUP BY f.sha256")
             row = conn.execute(
-                "SELECT COUNT(DISTINCT sha256) c, "
-                "(SELECT COALESCE(SUM(size),0) FROM (SELECT size FROM files "
-                f"WHERE {hidden} GROUP BY sha256)) s, "
-                "COUNT(DISTINCT CASE WHEN kind='video' THEN sha256 END) v, "
-                "COUNT(DISTINCT CASE WHEN kind='photo' THEN sha256 END) p "
-                f"FROM files WHERE {hidden}"
-            ).fetchone()
+                "SELECT COUNT(*) c, COALESCE(SUM(size),0) s, "
+                "COALESCE(SUM(kind='video'),0) v, COALESCE(SUM(kind='photo'),0) p, "
+                "COALESCE(SUM(cold),0) cf, "
+                "COALESCE(SUM(CASE WHEN cold=1 THEN size ELSE 0 END),0) cs "
+                f"FROM ({grouped})", args).fetchone()
             agg["files"] += row["c"] or 0
             agg["size"] += row["s"] or 0
             agg["videos"] += row["v"] or 0
             agg["photos"] += row["p"] or 0
-            try:
-                cold = conn.execute(
-                    "SELECT COUNT(DISTINCT sha256) c, "
-                    "(SELECT COALESCE(SUM(size),0) FROM "
-                    "(SELECT size FROM files WHERE state='cold' "
-                    f"AND {hidden} GROUP BY sha256)) s "
-                    f"FROM files WHERE state='cold' AND {hidden}").fetchone()
-                agg["cold_files"] += cold["c"] or 0
-                agg["cold_size"] += cold["s"] or 0
-            except sqlite3.DatabaseError:
-                pass
-            if _has_dup_decisions(conn):
+            agg["cold_files"] += row["cf"] or 0
+            agg["cold_size"] += row["cs"] or 0
+            if not tag and _has_dup_decisions(conn):
                 hid = conn.execute(
                     "SELECT COUNT(DISTINCT sha256) c, "
                     "(SELECT COALESCE(SUM(size),0) FROM (SELECT size FROM files "
@@ -1183,11 +1178,13 @@ def stats(library: str | None) -> dict:
                 ).fetchone()
                 agg["hidden_files"] += hid["c"] or 0
                 agg["hidden_size"] += hid["s"] or 0
-            for (tg,) in conn.execute("SELECT DISTINCT tag FROM file_tags").fetchall():
-                tag_set.add(tg)
+            if not tag:
+                for (tg,) in conn.execute("SELECT DISTINCT tag FROM file_tags").fetchall():
+                    tag_set.add(tg)
         finally:
             conn.close()
-    agg["tags"] = len(tag_set)
+    if not tag:
+        agg["tags"] = len(tag_set)
     return agg
 
 
@@ -1581,6 +1578,8 @@ def _job_busy() -> str | None:
         return "导出任务正在进行中，请等它结束"
     if DELETE_JOB.running:
         return "删除任务正在进行中，请等它结束"
+    if TRANSFER_JOB.running:
+        return "跨库转移任务正在进行中，请等它结束"
     return None
 
 
@@ -1779,6 +1778,50 @@ class DeleteJob(ArchiveJob):
 DELETE_JOB = DeleteJob()
 
 
+class TransferJob(ArchiveJob):
+    """跨库转移后台任务：plan → copy(done/total) → purge → done。
+
+    mode='cp' 源库只读；mode='mv' 搬完后清理源库剩余硬链接/缩略图/B 行。
+    """
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "plan":
+                self.progress = {"done": 0, "total": payload.get("total", 0)}
+                act = "移动" if payload.get("mode") == "mv" else "复制"
+                self.message = (f"准备{act} {payload.get('total', 0)} 个内容到 "
+                                f"{payload.get('target', '')}")
+            elif name == "copy":
+                self.progress = dict(payload)
+                self.message = (f"转移 {payload.get('done', 0)}/{payload.get('total', 0)}"
+                                f" · {payload.get('name', '')}")
+            elif name == "purge":
+                self.message = "已移动，正在清理源库剩余硬链接与缩略图"
+            elif name == "done":
+                self.progress = {}
+                self.summary = payload
+                purged = payload.get("purged") or {}
+                tail = (f"，清理源库 {purged.get('removed_paths', 0)} 条路径"
+                        if payload.get("mode") == "mv" else "")
+                self.message = (f"转移完成：复制 {payload.get('copied', 0)} 个内容，"
+                                f"合并 {payload.get('merged', 0)} 个重复内容"
+                                f"{tail}，失败 {len(payload.get('failed') or [])}")
+
+    def finish(self, error: str | None = None, message: str | None = None) -> None:
+        with self.lock:
+            self.status = "error" if error else "done"
+            self.error = error
+            if message:
+                self.message = message
+            elif error:
+                self.message = "转移失败"
+            self.progress = {}
+            self.finished_at = datetime.now().isoformat(timespec="seconds")
+
+
+TRANSFER_JOB = TransferJob()
+
+
 def _brief_job(snap: dict) -> dict:
     """精简任务快照：/api/status 每 1.5 秒轮询一次，日志类字段不能带上去。"""
     return {k: v for k, v in snap.items() if k not in ("logs", "results")}
@@ -1894,6 +1937,90 @@ def start_delete_job(lib: dict, items, tags, permanent: bool,
         finally:
             if conn is not None:
                 conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _transfer_mode(raw) -> str:
+    """转移方式：只有显式传 cp 才复制，默认 mv（用户期望「搬到另一个库」）。"""
+    return "cp" if str(raw or "").strip().lower() == "cp" else "mv"
+
+
+def _transfer_roots(src_lib: dict, dst_lib: dict) -> tuple[Path, Path]:
+    """校验源/目标库并返回两者的库根目录（同库、目标不可用时报错）。"""
+    src_root = ml.library_out_dir(src_lib)
+    dst_root = ml.library_out_dir(dst_lib)
+    if src_root.resolve() == dst_root.resolve():
+        raise ValueError("源库与目标库是同一个库，请选择另一个库")
+    if not dst_root.exists():
+        raise ValueError(f"目标库目录不存在：{dst_root}")
+    return Path(src_root), Path(dst_root)
+
+
+def _open_transfer_dbs(src_root: Path, dst_root: Path):
+    src_db = src_root / ml.MEDIA_DB_NAME
+    if not src_db.exists():
+        raise ValueError("源库还没有媒体索引，无法转移")
+    return ml.open_b_db(src_db), ml.open_b_db(dst_root / ml.MEDIA_DB_NAME)
+
+
+def transfer_preview(src_lib: dict, dst_lib: dict, tags, mode: str = "mv") -> dict:
+    """跨库转移预览：只读源/目标库与磁盘，返回统计与明细。"""
+    import transfer_media as tm
+
+    src_root, dst_root = _transfer_roots(src_lib, dst_lib)
+    src_conn, dst_conn = _open_transfer_dbs(src_root, dst_root)
+    try:
+        plan = tm.build_transfer_plan(src_conn, src_root, _norm_tag_list(tags),
+                                      dst_conn, dst_root)
+        need = (tm._cross_volume_bytes(plan["entries"], src_root, dst_root)
+                if mode == "mv" else plan["totals"]["bytes"])
+    finally:
+        src_conn.close()
+        dst_conn.close()
+    entries = plan["entries"]
+    return {"totals": plan["totals"], "skipped": plan["skipped"],
+            "warnings": plan["warnings"], "mode": mode, "need_bytes": need,
+            "items": [{"name": e["name"], "size": e["size"], "kind": e["kind"],
+                       "merge": e["merge"], "dst_rel": e["dst_rel"]}
+                      for e in entries[:tm.PREVIEW_DETAIL_LIMIT]],
+            "target": {"id": dst_lib.get("id"), "name": dst_lib.get("name"),
+                       "path": str(dst_root)}}
+
+
+def start_transfer_job(src_lib: dict, dst_lib: dict, tags,
+                       mode: str = "mv") -> None:
+    """启动跨库转移后台任务（start 时重建计划，避免 preview 到执行之间的变动）。"""
+    mode = "cp" if (mode or "").strip().lower() == "cp" else "mv"
+    TRANSFER_JOB.begin("跨库转移进行中...")
+    src_root = Path(ml.library_out_dir(src_lib))
+    dst_root = Path(ml.library_out_dir(dst_lib))
+    tag_list = _norm_tag_list(tags)
+
+    def worker():
+        import transfer_media as tm
+
+        src_conn = dst_conn = None
+        try:
+            src_conn = ml.open_b_db(src_root / ml.MEDIA_DB_NAME)
+            dst_conn = ml.open_b_db(dst_root / ml.MEDIA_DB_NAME)
+            plan = tm.build_transfer_plan(src_conn, src_root, tag_list,
+                                          dst_conn, dst_root)
+            if not plan["entries"]:
+                TRANSFER_JOB.finish(None, "没有可转移的内容（可能都是纯文本或已归档）")
+                return
+            result = tm.run_transfer(plan, mode=mode, emit=TRANSFER_JOB.update)
+            TRANSFER_JOB.update("done", result)
+            TRANSFER_JOB.finish()
+        except tm.Cancelled:
+            TRANSFER_JOB.finish(None, "已取消（已完成的部分保留，源库剩余内容未改动）")
+        except Exception as exc:
+            TRANSFER_JOB.finish(str(exc))
+        finally:
+            if src_conn is not None:
+                src_conn.close()
+            if dst_conn is not None:
+                dst_conn.close()
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -3056,6 +3183,7 @@ class Handler(BaseHTTPRequestHandler):
                 "thumb_repair": THUMB_REPAIR_JOB.snapshot(),
                 "export": EXPORT_JOB.snapshot(),
                 "delete": DELETE_JOB.snapshot(),
+                "transfer": TRANSFER_JOB.snapshot(),
                 "telegram": _brief_job(TELEGRAM_INGEST_JOB.snapshot()),
                 "migrate": _brief_job(MIGRATE.snapshot()),
                 "libraries_online": [
@@ -3116,6 +3244,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/delete/status":
             self.send_json({"ok": True, "job": DELETE_JOB.snapshot()})
+            return
+        if path == "/api/transfer/status":
+            self.send_json({"ok": True, "job": TRANSFER_JOB.snapshot()})
             return
         if path == "/api/export/preview":
             lib_id = query.get("library", [""])[0] or None
@@ -3195,7 +3326,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "versions": tag_versions(lib_param, limit)})
             return
         if path == "/api/stats":
-            self.send_json({"ok": True, "stats": stats(lib_param)})
+            self.send_json({"ok": True, "stats": stats(
+                lib_param, query.get("tag", [""])[0] or "")})
             return
         if path == "/api/files":
             try:
@@ -3675,6 +3807,45 @@ class Handler(BaseHTTPRequestHandler):
                 return
             start_export_job(lib, tags, target, mode,
                              bool(body.get("delete_source")) and mode == "mv")
+            self.send_json({"ok": True, "started": True})
+            return
+        if path == "/api/transfer/preview":
+            body = self.read_json()
+            src_lib = _library_arg(body.get("library_id"))
+            dst_lib = ml.get_library(body.get("target_library_id") or "")
+            if src_lib is None or dst_lib is None:
+                self.send_error_json("请选择源库与目标库（聚合视图不支持跨库转移）")
+                return
+            try:
+                result = transfer_preview(src_lib, dst_lib, body.get("tags"),
+                                          _transfer_mode(body.get("mode")))
+            except Exception as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            self.send_json({"ok": True, **result})
+            return
+        if path == "/api/transfer/start":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            src_lib = _library_arg(body.get("library_id"))
+            dst_lib = ml.get_library(body.get("target_library_id") or "")
+            if src_lib is None or dst_lib is None:
+                self.send_error_json("请选择源库与目标库（聚合视图不支持跨库转移）")
+                return
+            tags = _norm_tag_list(body.get("tags"))
+            if not tags:
+                self.send_error_json("请至少选择一个标签")
+                return
+            mode = _transfer_mode(body.get("mode"))
+            try:
+                transfer_preview(src_lib, dst_lib, tags, mode)   # 先校验参数/库/空间
+            except Exception as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            start_transfer_job(src_lib, dst_lib, tags, mode)
             self.send_json({"ok": True, "started": True})
             return
         if path == "/api/delete/preview":

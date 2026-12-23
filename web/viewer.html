@@ -80,6 +80,7 @@
             <button class="ghost" id="btnClearSel" disabled>清空选择</button>
             <button class="ghost" id="btnRestore" disabled>还原所选</button>
             <button class="ghost" id="btnExport" disabled>导出</button>
+            <button class="ghost" id="btnTransfer" disabled>转移到库</button>
             <button class="ghost" id="btnDelete" disabled>删除</button>
             <button class="ghost" id="btnImport">导入文件夹</button>
             <button class="ghost" id="btnTgImport" title="把 Telegram 下载目录里的新内容搬进当前库">导入下载</button>
@@ -92,6 +93,7 @@
       </div>
       <div class="chips" id="collChips" style="margin-top:14px"></div>
       <div class="chips" id="tagChips" style="margin-top:8px"></div>
+      <div class="stats tag-stats" id="tagStats" style="display:none;margin-top:10px"></div>
     </section>
     <section style="margin-top:16px">
       <div class="grid" id="grid"></div>
@@ -396,6 +398,34 @@
     <div style="margin-top:14px;text-align:right">
       <button class="ghost" id="expCancel">取消</button>
       <button class="primary" id="expStart" style="margin-left:8px" disabled>开始导出</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="transferModal">
+  <div class="head">
+    <h3>按标签转移到另一个库</h3>
+    <span class="muted" id="xferScope" style="font-size:12px"></span>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="xferClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="field"><label for="xferTarget">目标库</label>
+      <select id="xferTarget" style="width:100%"></select></div>
+    <div class="field" style="margin-top:10px">
+      <label for="xferMode">方式</label>
+      <select id="xferMode" style="width:100%">
+        <option value="mv">移动（源库内容移走后从源库清除）</option>
+        <option value="cp">复制（源库内容保留）</option>
+      </select></div>
+    <div class="muted" style="font-size:12px;margin-top:-4px" id="xferHint">
+      移动会把实体文件、缩略图与标签一并搬到目标库，并清理源库里该内容的其余硬链接</div>
+    <div id="xferPreview" style="margin-top:12px"></div>
+    <div id="xferProgress" style="display:none;margin-top:12px;padding:10px 12px;
+         border:1px solid var(--line);border-radius:10px;font-size:12.5px"></div>
+    <div id="xferResult" style="margin-top:12px"></div>
+    <div style="margin-top:14px;text-align:right">
+      <button class="ghost" id="xferCancel">取消</button>
+      <button class="primary" id="xferStart" style="margin-left:8px" disabled>开始转移</button>
     </div>
   </div>
 </dialog>
