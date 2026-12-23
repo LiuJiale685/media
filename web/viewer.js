@@ -1500,11 +1500,25 @@ function renderTgResult(im){
   if(!s){ box.innerHTML=""; return; }
   let html = `<div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px">
     <div style="font-size:13px;line-height:1.9">
-      源记录 <b>${s.source_rows||0}</b> ·
+      源文件 <b>${s.source_files||0}</b> ·
       新增 <b>${s.added||0}</b> · 更新 <b>${s.updated||0}</b> · 跳过 <b>${s.skipped||0}</b><br>
       搬文件 <b>${s.moved||0}</b>（改名 ${s.renamed||0}，同内容清理 ${s.deduped||0}） ·
-      缩略图 <b>${s.thumbs||0}</b> · 消息 <b>${s.messages||0}</b> · 云端已删 ${s.deleted||0}
+      缩略图 <b>${s.thumbs||0}</b> · 消息 <b>${s.messages||0}</b> · 文本 ${s.texts||0} · 云端已删 ${s.deleted||0}
     </div>`;
+  const unrecorded = s.unrecorded || [];
+  if(unrecorded.length){
+    html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">
+      未登记 A 库记录（${unrecorded.length}）</summary>
+      <div style="font-size:12px;line-height:1.7;max-height:160px;overflow:auto;padding-left:8px">
+      ${unrecorded.slice(0,200).map(p=>`<div>${escapeHtml(p)}</div>`).join("")}</div></details>`;
+  }
+  const failed = s.failed || [];
+  if(failed.length){
+    html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">
+      搬文件失败（${failed.length}，B 行已回滚）</summary>
+      <div style="font-size:12px;line-height:1.7;max-height:160px;overflow:auto;padding-left:8px">
+      ${failed.slice(0,200).map(it=>`<div>${escapeHtml(it.path||"")}：${escapeHtml(it.error||"")}</div>`).join("")}</div></details>`;
+  }
   const missing = s.missing || [];
   if(missing.length){
     html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px">

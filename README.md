@@ -92,7 +92,7 @@ AUTH_DISABLED_BY_DEFAULT = True    # 改成 False
 | `contracts_media.py`                                                              | 拆仓冻结规则（与下载端 `contracts_dl.py` 逐字一致）                   |
 | `archive.py`                                                                      | 冷归档/还原（打包、上传、缩略图门禁）                                   |
 | `thumbs.py`                                                                       | 缩略图兜底：L2 抽帧、记账、`ensure_thumbs` 门禁                     |
-| `import_media.py` / `sync_to_media.py` / `visual_dedup.py` / `migrate_library.py` | 导入文件夹、下载目录回灌（导入下载）、视觉判重、旧库迁移                             |
+| `import_media.py` / `sync_to_media.py` / `visual_dedup.py` / `migrate_library.py` | 导入文件夹、下载目录增量回灌（导入下载：仅处理下载目录现存文件）、视觉判重、旧库迁移 |
 | `export_media.py`                                                                 | 导出/删除内核：标签树映射、导出计划与执行、删除计划（只依赖 `media_store`）         |
 | `web/`                                                                            | 浏览/归档/登录前端（`app.css`、`app-common.js` 为共用资产，**以本仓为准**） |
 | `tests/`                                                                          | 单测、契约黄金样本、冷归档端到端脚本                                    |

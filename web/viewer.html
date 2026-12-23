@@ -358,7 +358,8 @@
     <p class="muted" style="font-size:12px;margin:0 0 10px;line-height:1.6">
       把下载端暂存目录里已下载好的图片/视频搬进当前库（含缩略图与消息记录）。
       与「导入文件夹」的区别：这里读的是 Telegram 下载端自己的库（index.sqlite），
-      不做目录层级打标，只按下载记录回灌，完成后下载目录中的文件会被移走。</p>
+      不做目录层级打标，只按下载记录回灌，完成后下载目录中的媒体文件会移入媒体库；
+      已入库的历史记录不受影响。</p>
     <div class="field"><label for="tgDir">下载目录（绝对路径，含 index.sqlite）</label>
       <div style="display:flex;gap:8px">
         <input id="tgDir" placeholder="例如 H:\tdlib_down" style="flex:1">
