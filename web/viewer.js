@@ -1311,11 +1311,15 @@ function renderImportResult(res){
   let html = `<div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px">
     <div style="font-size:13px;line-height:1.9">
       扫描到 <b>${res.scanned||0}</b> 个文件 ·
-      已导入 <b>${res.imported||0}</b> 个（图片 ${cnt.photo||0} / 视频 ${cnt.video||0}） ·
-      有效新增 <b>${res.new||0}</b> · 哈希判重 <b>${res.deduped||0}</b> ·
-      跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
+      已入库 <b>${res.imported||0}</b> 个（图片 ${cnt.photo||0} / 视频 ${cnt.video||0}）
+      ＝ 新增内容 <b>${res.new||0}</b> ＋ 库内已有内容 <b>${res.deduped||0}</b>（哈希判重）
+      <br>扫描阶段跳过 <b>${skipped.length}</b>（隐藏/临时/快捷方式/非图片视频等，与哈希判重无关） ·
+      失败 <b>${failed.length}</b>`;
   if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;
   html += `</div>`;
+  if((res.imported||0) > 0 && !(res.new||0) && (res.deduped||0) > 0){
+    html += `<div class="muted" style="font-size:12px;margin-top:6px">本次没有新增内容：${res.deduped} 个均为库内已有内容，已判重合并复用（媒体库浏览不新增条目）。</div>`;
+  }
   (res.warnings||[]).forEach(w=>{ html += `<div class="muted" style="font-size:12px;margin-top:6px;color:#e5c368">⚠ ${escapeHtml(w)}</div>`; });
   if(groups.length){
     html += `<div class="muted" style="font-size:12px;margin-top:10px">按目录分组：</div>
@@ -1385,12 +1389,15 @@ function renderImportBanner(res, errorText){
   let html = `<button class="imp-close" title="关闭">✕</button>
     <div><b>✓ 导入完成</b>${res.dirs ? `（${res.dirs} 个目录）` : ""}
     · 库：${escapeHtml(res.library || "")}
-    · 扫描 <b>${res.scanned||0}</b> · 已导入 <b>${res.imported||0}</b>
+    · 扫描 <b>${res.scanned||0}</b> · 已入库 <b>${res.imported||0}</b>
     （图片 ${cnt.photo||0} / 视频 ${cnt.video||0}）
-    · 有效新增 <b>${res.new||0}</b> · 哈希判重 <b>${res.deduped||0}</b>
-    · 跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
+    ＝ 新增内容 <b>${res.new||0}</b> ＋ 库内已有内容 <b>${res.deduped||0}</b>（哈希判重）
+    · 扫描阶段跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
   if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;
   html += `</div>`;
+  if((res.imported||0) > 0 && !(res.new||0) && (res.deduped||0) > 0){
+    html += `<div class="muted" style="margin-top:4px">本次没有新增内容：${res.deduped} 个均为库内已有内容，已判重合并复用。</div>`;
+  }
   (res.warnings||[]).forEach(w=>{ html += `<div class="muted" style="margin-top:4px;color:#e5c368">⚠ ${escapeHtml(w)}</div>`; });
   if(groups.length){
     html += `<details><summary>按目录分组（${groups.length} 组）</summary>

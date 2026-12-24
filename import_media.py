@@ -638,10 +638,10 @@ def main() -> None:
         elif event == "done":
             print("\n===== 导入完成 =====", flush=True)
             print(f"库：{payload['library']}", flush=True)
-            print(f"已导入：{payload['imported']}  跳过：{len(payload['skipped'])}  "
+            print(f"已入库：{payload['imported']}（其中新增内容 {payload.get('new', 0)}，"
+                  f"库内已有内容/哈希判重 {payload.get('deduped', 0)}）  "
+                  f"扫描阶段跳过：{len(payload['skipped'])}  "
                   f"失败：{len(payload['failed'])}", flush=True)
-            print(f"内容新增：{payload.get('new', 0)}  哈希判重：{payload.get('deduped', 0)}",
-                  flush=True)
             for g in payload["groups"]:
                 print(f"  {g['dir']}  {g['count']} 个 · 标签 {','.join(g['tags'])}",
                       flush=True)

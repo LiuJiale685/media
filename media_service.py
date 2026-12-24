@@ -1404,10 +1404,11 @@ class ImportJob(ArchiveJob):
                 cnt = payload.get("counts") or {}
                 self.summary = payload
                 self.results.append(payload)
-                self.message = (f"导入完成：{payload.get('imported', 0)} 个"
-                                f"（图片 {cnt.get('photo', 0)} / 视频 {cnt.get('video', 0)}，"
-                                f"哈希判重 {payload.get('deduped', 0)}），"
-                                f"跳过 {len(payload.get('skipped') or [])}，"
+                self.message = (f"导入完成：入库 {payload.get('imported', 0)} 个"
+                                f"（图片 {cnt.get('photo', 0)} / 视频 {cnt.get('video', 0)}；"
+                                f"其中新增内容 {payload.get('new', 0)}，"
+                                f"库内已有内容(哈希判重) {payload.get('deduped', 0)}），"
+                                f"扫描阶段跳过 {len(payload.get('skipped') or [])}，"
                                 f"失败 {len(payload.get('failed') or [])}")
 
     def snapshot(self) -> dict:
