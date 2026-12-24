@@ -109,11 +109,23 @@ def _unique_name(used: set[str], target: Path, rel_dir: str,
         k += 1
 
 
-def _best_tag(hits: list[str]) -> str:
-    """多标签归属：命中最深的选中标签，同深度按字典序取首个。
+def _like_prefix(tag: str) -> str:
+    """`A/B` → LIKE 前缀模式 `A/B/%`（转义 % _ \\，配 ESCAPE '\\' 使用）。"""
+    esc = (tag + ml.TAG_SEP).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return esc + "%"
 
-    取最深是为了「同时选 A 与 A/B 时内容落在 A/B」；同深度（如 A/B 与 A/C）
-    按字典序裁决，与方案 §1 的口径一致，并在 conflicts 里列明细。
+
+def _branch_hits(hits: list[str], chosen: str) -> list[str]:
+    """命中里与 chosen 不同分支的标签（祖先不算：A/B/C 天然带 A、A/B）。"""
+    return [h for h in hits if h != chosen
+            and not chosen.startswith(h + ml.TAG_SEP)]
+
+
+def _best_tag(hits: list[str]) -> str:
+    """多标签归属：命中最深的标签，同深度按字典序取首个。
+
+    取最深是为了「同时选 A 与 A/B 时内容落在 A/B」，也让子树导出保留层级；
+    同深度（如 A/B 与 A/C）按字典序裁决，并在 conflicts 里列明细。
     """
     return sorted(hits, key=lambda t: (-t.count(ml.TAG_SEP), t))[0]
 
@@ -128,21 +140,32 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
     lib_root = Path(lib_root)
     target = Path(target) if str(target or "").strip() else None
     conn.row_factory = sqlite3.Row
-    dirs, warnings = plan_tag_dirs(tags)
-    if not dirs:
+    selected: list[str] = []
+    for raw in tags or []:
+        tag = ml.normalize_tag(raw)
+        if tag and tag not in selected:
+            selected.append(tag)
+    if not selected:
         raise ExportError("请至少选择一个标签")
     if target is not None:
         err = check_target(lib_root, target)
         if err:
             raise ExportError(err)
 
-    # 内容 → 命中的选中标签（file_tags 存了全祖先，tag='A' 天然覆盖 A/B/C）
+    # 内容 → 命中的标签。file_tags 存了全祖先，选中 A 会同时命中 A/B、A/B/C；
+    # 这里把子树里实际出现过的标签全部收进来，落盘时按最深标签保留层级。
     match: dict[str, list[str]] = {}
-    for tag in dirs:
-        for row in conn.execute(
-                "SELECT DISTINCT f.sha256 FROM files f "
-                "JOIN file_tags t ON t.sha256=f.sha256 WHERE t.tag=?", (tag,)):
-            match.setdefault(row[0], []).append(tag)
+    for tag in selected:
+        for sha, hit in conn.execute(
+                "SELECT DISTINCT t.sha256, t.tag FROM file_tags t "
+                "WHERE t.tag=? OR t.tag LIKE ? ESCAPE '\\'",
+                (tag, _like_prefix(tag))):
+            hits = match.setdefault(sha, [])
+            if hit not in hits:
+                hits.append(hit)
+    # 子树标签一起建目录，保证 测试/壁纸/锁屏 这类深层路径能落盘
+    subtree = sorted({hit for hits in match.values() for hit in hits} - set(selected))
+    dirs, warnings = plan_tag_dirs(selected + subtree)
 
     untagged = conn.execute(
         "SELECT COUNT(DISTINCT f.sha256) FROM files f WHERE NOT EXISTS("
@@ -162,7 +185,9 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
         if not rows:
             continue
         chosen = _best_tag(hits)
-        if len(hits) > 1:
+        # 祖先命中（A/B/C 自带 A、A/B）不算冲突，只有跨分支才需要裁决
+        rivals = _branch_hits(hits, chosen)
+        if rivals:
             skipped["conflict"] += 1
             name = rows[0]["name"] or Path(rows[0]["path"]).name
             conflicts.append({"sha": sha, "name": name, "tags": sorted(hits),
@@ -186,9 +211,12 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
                         "dst_rel": f"{rel_dir}/{name}", "tag": chosen,
                         "size": size, "kind": src["kind"]})
 
+    # 只列真正有内容的目录：子树里没内容的层级不建空目录，也不占预览
     tree = [{"tag": tag, "dir": dirs[tag],
              "contents": tree_stat[tag]["contents"],
-             "bytes": tree_stat[tag]["bytes"]} for tag in dirs]
+             "bytes": tree_stat[tag]["bytes"]}
+            for tag in sorted(dirs, key=lambda t: dirs[t].casefold())
+            if tree_stat[tag]["contents"]]
     total_bytes = sum(e["size"] for e in entries)
     totals = {"contents": len(entries), "files": len(entries),
               "bytes": total_bytes, "cold": skipped["cold"],

@@ -2343,7 +2343,8 @@ function renderExportPreview(d){
   const box = $("expPreview");
   const t = d.totals || {};
   let html = `<div class="exp-tree">` +
-    (d.tree||[]).map(n=>`<div><span class="dir">${escapeHtml(n.dir)}/</span>
+    (d.tree||[]).map(n=>`<div style="padding-left:${(n.dir.split("/").length-1)*12}px">
+      <span class="dir">${escapeHtml(n.dir.split("/").pop())}/</span>
       <span class="n">${n.contents} 项 · ${fmtSize(n.bytes)}</span></div>`).join("") +
     `</div>`;
   const skip = [];

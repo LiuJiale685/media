@@ -3153,11 +3153,22 @@ class ExportPlanTest(_LibFixture):
         self.assertEqual(plan["skipped"]["conflict"], 1)
         self.assertEqual(plan["conflicts"][0]["chosen"], "A/B")
 
-    def test_parent_tag_covers_children(self):
+    def test_parent_tag_keeps_subtree_layout(self):
+        self.add_content("b" * 64, ["media/2026/01/y.jpg"], tags=["A/B/C"])
+        self.add_content("c" * 64, ["media/2026/01/z.jpg"], tags=["A"])
+        plan = xm.build_export_plan(self.conn, self.root, ["A"], self.out)
+        self.assertEqual(plan["totals"]["contents"], 2)
+        self.assertEqual(sorted(e["dst_rel"] for e in plan["entries"]),
+                         ["A/B/C/y.jpg", "A/z.jpg"])
+        self.assertEqual(sorted(n["dir"] for n in plan["tree"]),
+                         ["A", "A/B/C"])
+        # 祖先命中（A/B/C 自带 A、A/B）不算冲突
+        self.assertEqual(plan["skipped"]["conflict"], 0)
+
+    def test_subtree_dir_only_lists_non_empty(self):
         self.add_content("b" * 64, ["media/2026/01/y.jpg"], tags=["A/B/C"])
         plan = xm.build_export_plan(self.conn, self.root, ["A"], self.out)
-        self.assertEqual(plan["totals"]["contents"], 1)
-        self.assertEqual(plan["entries"][0]["dst_rel"], "A/y.jpg")
+        self.assertEqual([n["dir"] for n in plan["tree"]], ["A/B/C"])
 
     def test_untagged_and_text_and_cold_skipped(self):
         self.add_content("c" * 64, ["media/2026/01/z.jpg"], tags=[])
