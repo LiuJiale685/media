@@ -94,6 +94,7 @@ AUTH_DISABLED_BY_DEFAULT = True    # 改成 False
 | `thumbs.py`                                                                       | 缩略图兜底：L2 抽帧、记账、`ensure_thumbs` 门禁                     |
 | `import_media.py` / `sync_to_media.py` / `visual_dedup.py` / `migrate_library.py` | 导入文件夹、下载目录增量回灌（导入下载：仅处理下载目录现存文件）、视觉判重、旧库迁移 |
 | `export_media.py`                                                                 | 导出/删除内核：标签树映射、导出计划与执行、删除计划（只依赖 `media_store`）         |
+| `db_check.py`                                                                     | 库结构检查 / 修复的固定入口（生产排障用，一次性的库排查代码统一写这里）              |
 | `web/`                                                                            | 浏览/归档/登录前端（`app.css`、`app-common.js` 为共用资产，**以本仓为准**） |
 | `tests/`                                                                          | 单测、契约黄金样本、冷归档端到端脚本                                    |
 
@@ -122,6 +123,22 @@ AUTH_DISABLED_BY_DEFAULT = True    # 改成 False
   找回只能回 Telegram 手动重新收藏，或从归档包还原。
 - 删除不触碰标签体系：不写 `tag_versions`、不改/删 `tag_aliases`、不删标签层级节点。
 - 聚合视图（库 = 全部）下导出/删除按钮禁用，需先切到单个库。
+
+## 库检查与修复
+
+生产库排障统一用 `db_check.py`（一次性的库检查 / 修补代码都写进这个文件，不再散落临时脚本）：
+
+```bat
+python db_check.py                       :: 检查 libraries.json 登记的全部库（B 库）
+python db_check.py H:\ll                 :: 指定库目录
+python db_check.py H:\ll\media.sqlite --fix   :: 检查并做安全修复
+python db_check.py --a                   :: 同时检查 A 库 index.sqlite
+```
+
+- 结构检查以 `open_b_db` / `open_a_db` 生成的规范库为基准，列出缺表、缺列、列名不符、缺索引，
+  并跑 `PRAGMA quick_check`；数据类问题（悬空 sha 引用等）只报告，不自动改。
+- `--fix` 只做安全结构变更：重命名历史列名（如 `dup_tag_merges.keep_sha256 → keep_sha`、
+  `hide_sha256 → from_sha`）、补建缺失表 / 列 / 索引，不动任何业务数据。执行前先停掉媒体服务。
 
 ## 测试
 
