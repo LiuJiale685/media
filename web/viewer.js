@@ -966,23 +966,42 @@ async function renderTagManager(){
   const rows=$("tagRows");
   if(!tags.length){ rows.innerHTML=`<tr><td colspan="3" class="empty">暂无标签</td></tr>`; return; }
   rows.innerHTML="";
+
+  // 按路径建树：父标签在前、子标签紧随其后，避免平铺排序把父子拆散
+  const nodes=new Map();
   tags.forEach(t=>{
-    const depth=t.tag.split("/").length;
-    const leaf=t.tag.split("/").pop();
-    const label=escapeHtml(t.tag);
+    const parts=t.tag.split("/");
+    for(let i=1;i<=parts.length;i++){
+      const full=parts.slice(0,i).join("/");
+      if(!nodes.has(full)) nodes.set(full,{label:parts[i-1],count:0,children:[]});
+    }
+    nodes.get(t.tag).count=t.count;
+  });
+  const roots=[];
+  nodes.forEach((n,full)=>{
+    const i=full.lastIndexOf("/");
+    if(i<0) roots.push(full); else nodes.get(full.slice(0,i)).children.push(full);
+  });
+  const order=(a,b)=>nodes.get(b).count-nodes.get(a).count||a.localeCompare(b);
+
+  const addRow=(full,depth)=>{
+    const n=nodes.get(full);
+    const label=escapeHtml(full);
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td style="padding-left:${(depth-1)*14+12}px">
-        <span class="tag" title="${label}">${depth>1?`<span class="muted">↳</span> `:""}${escapeHtml(leaf)}</span>
-        ${depth>1?`<span class="muted" style="font-size:11px;margin-left:6px">${escapeHtml(t.tag)}</span>`:""}
+    tr.innerHTML=`<td style="padding-left:${depth*18+12}px">
+        <span class="tag" title="${label}">${depth>0?`<span class="muted">↳</span> `:""}${escapeHtml(n.label)}</span>
+        ${depth>0?`<span class="muted" style="font-size:11px;margin-left:6px">${label}</span>`:""}
       </td>
-      <td class="muted">${t.count}</td>
+      <td class="muted">${n.count}</td>
       <td><button class="ghost" style="padding:5px 8px;margin-right:4px">设置上级</button>
         <button class="danger" style="padding:5px 8px">删除</button></td>`;
     const [btnRep,btnDel]=tr.querySelectorAll("button");
-    btnRep.onclick=()=>reparentTag(t.tag);
-    btnDel.onclick=()=>deleteTag(t.tag,t.count);
+    btnRep.onclick=()=>reparentTag(full);
+    btnDel.onclick=()=>deleteTag(full,n.count);
     rows.appendChild(tr);
-  });
+    n.children.sort(order).forEach(c=>addRow(c,depth+1));
+  };
+  roots.sort(order).forEach(f=>addRow(f,0));
 }
 
 /* 设置上级：把标签整棵子树挂到用户输入的父路径下。
