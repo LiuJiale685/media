@@ -396,8 +396,8 @@ function renderThumbRepair(job){
       + `<span>成功 <b>${s.ok||0}</b></span>`
       + `<span>失败 <b>${s.failed||0}</b></span>`
       + `<span>原文件缺失 <b>${s.file_missing||0}</b></span>`;
-    $("repairHint").textContent = (!s.ffmpeg && !s.pillow)
-      ? "未检测到 ffmpeg 与 Pillow，补图不可用。"
+    $("repairHint").textContent = (!s.ffmpeg && !s.pillow && !s.pdf)
+      ? "未检测到 ffmpeg、Pillow 与 PDF 渲染后端，补图不可用。"
       : (s.failed ? "失败的条目已记 missing，可再次点击重试；确认损坏的文件需从来源重新获取。" : "");
   }else{
     $("repairResult").innerHTML = "";

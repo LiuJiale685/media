@@ -33,6 +33,11 @@ function previewHtml(m){
   return phHtml(m);
 }
 
+/* PDF 判定：库里存的是原始扩展名，按 path 末尾判断即可（不依赖后端新增字段） */
+function isPdf(m){
+  return m && m.kind==="document" && /\.pdf$/i.test(m.name || m.path || "");
+}
+
 /* 二期元数据：用库里存的 width/height 直接定媒体区比例，图片还没加载就已占好位置，
    避免瀑布流跳动；未知时退回 CSS 的 4:3。极端长图/超宽图按 3:5 ~ 1.9:1 限幅，
    否则一张竖长截图会把整行撑得很高。 */
@@ -441,6 +446,8 @@ function openDetail(item){
   else if(item.kind==="photo"||item.kind==="sticker") box.innerHTML=`<img src="${item.url}" alt="">`;
   else if(item.kind==="audio"||item.kind==="voice") box.innerHTML=`<audio src="${item.url}" controls style="width:100%;margin:26px"></audio>`;
   else if(item.kind==="text") box.innerHTML=`<div class="textview">${escapeHtml(item.caption||"（空文本）")}</div>`;
+  else if(isPdf(item)) box.innerHTML=`<iframe src="${item.url}" title="${escapeHtml(item.name||'PDF')}"
+    style="width:100%;height:70vh;border:0;background:#fff"></iframe>`;
   else box.innerHTML=`<div class="muted" style="padding:44px">该类型无法直接预览，<a href="${item.url}" target="_blank">下载查看</a></div>`;
   const canNav = viewer.idx>=0 && viewer.items.length>1;
   // 元数据二期：分辨率、音轨信息、转发来源（老库没回填时这些字段为 null，整行不出现）
@@ -1311,9 +1318,10 @@ function renderImportResult(res){
   let html = `<div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px">
     <div style="font-size:13px;line-height:1.9">
       扫描到 <b>${res.scanned||0}</b> 个文件 ·
-      已入库 <b>${res.imported||0}</b> 个（图片 ${cnt.photo||0} / 视频 ${cnt.video||0}）
+      已入库 <b>${res.imported||0}</b> 个（图片 ${cnt.photo||0} / 视频 ${cnt.video||0}${
+        cnt.document?` / PDF ${cnt.document}`:""}）
       ＝ 新增内容 <b>${res.new||0}</b> ＋ 库内已有内容 <b>${res.deduped||0}</b>（哈希判重）
-      <br>扫描阶段跳过 <b>${skipped.length}</b>（隐藏/临时/快捷方式/非图片视频等，与哈希判重无关） ·
+      <br>扫描阶段跳过 <b>${skipped.length}</b>（隐藏/临时/快捷方式/非图片视频PDF等，与哈希判重无关） ·
       失败 <b>${failed.length}</b>`;
   if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;
   html += `</div>`;
@@ -1353,7 +1361,7 @@ function mergeImportSummaries(list){
   if(list.length === 1) return list[0];
   const merged = {library: list[0].library, scanned: 0, imported: 0,
     deduped: 0, new: 0,
-    counts: {photo:0, video:0}, skipped: [], failed: [], source_failed: [],
+    counts: {photo:0, video:0, document:0}, skipped: [], failed: [], source_failed: [],
     groups: [], warnings: [], dirs: list.length};
   list.forEach(r=>{
     merged.scanned += r.scanned||0;
@@ -1362,6 +1370,7 @@ function mergeImportSummaries(list){
     merged.new += r.new||0;
     merged.counts.photo += (r.counts&&r.counts.photo)||0;
     merged.counts.video += (r.counts&&r.counts.video)||0;
+    merged.counts.document += (r.counts&&r.counts.document)||0;
     (r.skipped||[]).forEach(x=>merged.skipped.push(x));
     (r.failed||[]).forEach(x=>merged.failed.push(x));
     (r.source_failed||[]).forEach(x=>merged.source_failed.push(x));
@@ -1390,7 +1399,7 @@ function renderImportBanner(res, errorText){
     <div><b>✓ 导入完成</b>${res.dirs ? `（${res.dirs} 个目录）` : ""}
     · 库：${escapeHtml(res.library || "")}
     · 扫描 <b>${res.scanned||0}</b> · 已入库 <b>${res.imported||0}</b>
-    （图片 ${cnt.photo||0} / 视频 ${cnt.video||0}）
+    （图片 ${cnt.photo||0} / 视频 ${cnt.video||0}${cnt.document?` / PDF ${cnt.document}`:""}）
     ＝ 新增内容 <b>${res.new||0}</b> ＋ 库内已有内容 <b>${res.deduped||0}</b>（哈希判重）
     · 扫描阶段跳过 <b>${skipped.length}</b> · 失败 <b>${failed.length}</b>`;
   if(srcFailed.length) html += ` · 源处置失败 <b>${srcFailed.length}</b>`;

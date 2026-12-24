@@ -40,10 +40,11 @@ CONFIG_FFMPEG_KEY = "ffmpeg_path"
 ENV_FFMPEG_KEY = "FFMPEG_EXE"
 THUMB_MAX_EDGE = 320          # 与 L1 的 320 目标一致
 EXTRACT_TIMEOUT = 60.0        # 单个视频抽帧上限；损坏文件不能卡住归档
-# 可以从原文件抽帧的类型；audio/voice/document/text 本就不是"看"的内容
+# 可以从原文件抽帧的类型；audio/voice/text 本就不是"看"的内容。
+# document 只有 PDF 能出图（见 can_extract），其余文档仍按不可抽帧处理。
 EXTRACT_KINDS = ("photo", "video", "animation", "sticker")
-# 补缺失缩略图（repair_missing_thumbs）只覆盖图片与视频两类
-REPAIR_KINDS = ("photo", "video")
+# 补缺失缩略图（repair_missing_thumbs）覆盖图片、视频与 PDF 文档
+REPAIR_KINDS = ("photo", "video", "document")
 
 # 静态图片后缀：这些一律走 Pillow（进程内解码，比起 ffmpeg 快一个量级，
 # 且 draft() 能吃掉超过 ffmpeg MJPEG 尺寸上限的超大 JPEG）。
@@ -52,6 +53,8 @@ REPAIR_KINDS = ("photo", "video")
 STATIC_IMAGE_SUFFIXES = frozenset({
     ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".tif", ".tiff",
 })
+# PDF 走"首页渲染"而不是 ffmpeg：ffmpeg 解不了 PDF，靠 pypdfium2 / PyMuPDF（可选依赖）。
+PDF_SUFFIXES = frozenset({".pdf"})
 THUMB_JPEG_QUALITY = 80
 # Pillow 默认把超过 ~1.79 亿像素的图当成解压炸弹直接报错，而相册里 2.7 亿像素
 # 的扫描件/全景照是真实存在的（DSCF-094.jpg 就是）。库内文件是本地可信来源，
@@ -196,6 +199,94 @@ def is_static_image(src: Path) -> bool:
     return Path(src).suffix.lower() in STATIC_IMAGE_SUFFIXES
 
 
+def is_pdf(src: Path) -> bool:
+    return Path(src).suffix.lower() in PDF_SUFFIXES
+
+
+def can_extract(kind: str | None, src: Path | str | None) -> bool:
+    """该条目是否还能从本地原文件出图：图片/视频/动图/贴纸，以及 PDF 文档。"""
+    if kind in EXTRACT_KINDS:
+        return True
+    return kind == "document" and bool(src) and is_pdf(Path(src))
+
+
+def pdf_backend() -> str | None:
+    """PDF 渲染后端：pypdfium2 优先（wheel 自带二进制、体积小），其次 PyMuPDF。
+
+    都相当于「没装也能跑」的可选依赖，找不到返回 None，调用方按 failed 记账。
+    """
+    try:
+        import pypdfium2  # noqa: F401
+        return "pypdfium2"
+    except Exception:
+        pass
+    try:
+        import fitz  # noqa: F401  PyMuPDF
+        return "pymupdf"
+    except Exception:
+        return None
+
+
+def _pdf_extract(src: Path, dest: Path) -> tuple[bool, str]:
+    """PDF 首页渲染成 JPEG 缩略图，返回 (成功, 失败原因)。
+
+    只取第一页：相册里的 PDF 多是扫描件/单据，首页足够辨识；渲染整本既慢又无意义。
+    后端可选 pypdfium2 / PyMuPDF，都缺则返回 no_pdf_backend（不阻塞导入）。
+    """
+    backend = pdf_backend()
+    if backend is None:
+        return False, "no_pdf_backend"
+    try:
+        from PIL import Image  # 渲染出来的位图统一用 Pillow 缩放与编码
+    except Exception:
+        return False, "no_pillow"
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        if backend == "pypdfium2":
+            import pypdfium2 as pdfium
+            doc = pdfium.PdfDocument(str(src))
+            try:
+                if len(doc) < 1:
+                    return False, "empty_pdf"
+                page = doc[0]
+                try:
+                    # scale 让短边不小于缩略图目标；留 2 倍冗余再缩，边缘更干净
+                    width, height = page.get_size()
+                    scale = max(1.0, (THUMB_MAX_EDGE * 2) / max(1.0, min(width, height)))
+                    bitmap = page.render(scale=scale)
+                    im = bitmap.to_pil()
+                finally:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+            finally:
+                doc.close()
+        else:
+            import fitz
+            with fitz.open(str(src)) as doc:
+                if doc.page_count < 1:
+                    return False, "empty_pdf"
+                page = doc.load_page(0)
+                rect = page.rect
+                scale = max(1.0, (THUMB_MAX_EDGE * 2) / max(1.0, min(rect.width, rect.height)))
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
+                im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                im.load()
+        im.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        im.save(tmp, "JPEG", quality=THUMB_JPEG_QUALITY)
+    except Exception:
+        _unlink_quietly(tmp)
+        return False, "decode_failed"
+    if not _looks_like_image(tmp):
+        _unlink_quietly(tmp)
+        return False, "decode_failed"
+    os.replace(tmp, dest)
+    return True, ""
+
+
 def _pillow_extract(src: Path, dest: Path) -> tuple[bool, str]:
     """Pillow 读静态图片 → JPEG，返回 (成功, 失败原因)。
 
@@ -237,11 +328,11 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
                   reject_dark: bool = False) -> tuple[bool, str]:
     """从 src 抽一帧存成 dest（JPEG）。返回 (成功, 失败原因)。
 
-    失败原因取值：no_ffmpeg / no_pillow / file_missing / decode_failed / timeout / dark。
+    失败原因取值：no_ffmpeg / no_pillow / no_pdf_backend / file_missing / decode_failed / timeout / dark。
     先写 .tmp 再原子替换，避免留下半张图。
 
-    分流：静态图片（STATIC_IMAGE_SUFFIXES）走 Pillow，视频/动图走 ffmpeg。
-    Pillow 只是可选依赖，缺了就整条回落到 ffmpeg，不至于图片全没图。
+    分流：静态图片（STATIC_IMAGE_SUFFIXES）走 Pillow，PDF 走首页渲染（pypdfium2/PyMuPDF），
+    视频/动图走 ffmpeg。Pillow 只是可选依赖，缺了就整条回落到 ffmpeg，不至于图片全没图。
 
     reject_dark=True：候选取帧点扩为 10%/25%/50% 时长 + 首帧，逐点抽到同一个 tmp
     文件再判亮度，通过才落盘；全部候选点都暗 → 返回 (False, "dark")，磁盘不新增文件。
@@ -252,6 +343,10 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
         return False, "file_missing"
     exe = ffmpeg or find_ffmpeg(cfg)
     dest.parent.mkdir(parents=True, exist_ok=True)
+
+    if is_pdf(src):
+        # ffmpeg 解不了 PDF，直接走首页渲染；后端缺失就记 failed，不落到 ffmpeg 分支
+        return _pdf_extract(src, dest)
 
     if is_static_image(src):
         ok, reason = _pillow_extract(src, dest)
@@ -403,8 +498,8 @@ def repair_missing_thumbs(library_root, conn, cfg: dict | None = None, *,
                           emit=None) -> dict:
     """把磁盘上缺缩略图的内容按类型重抽一遍，返回统计。
 
-    抽帧分流完全复用 extract_frame：图片走 Pillow、视频走 ffmpeg，不另写一套。
-    只处理 kinds（默认图片 + 视频）；thumb_state='failed' 的历史记录由
+    抽帧分流完全复用 extract_frame：图片走 Pillow、PDF 走首页渲染、视频走 ffmpeg。
+    只处理 kinds（默认图片 + 视频 + PDF 文档）；thumb_state='failed' 的历史记录由
     missing_shas 排除，避免每次都对确认补不上的文件白跑。
     """
     emit = emit or (lambda name, payload: None)
@@ -412,7 +507,7 @@ def repair_missing_thumbs(library_root, conn, cfg: dict | None = None, *,
     ffmpeg = find_ffmpeg(cfg)
     summary = {"checked": 0, "ok": 0, "failed": 0, "file_missing": 0,
                "by_kind": {}, "samples": [], "ffmpeg": bool(ffmpeg),
-               "pillow": pillow_available()}
+               "pillow": pillow_available(), "pdf": pdf_backend() is not None}
 
     todo = missing_shas(conn, limit=limit, kinds=kinds)
     total = len(todo)
@@ -428,6 +523,8 @@ def repair_missing_thumbs(library_root, conn, cfg: dict | None = None, *,
             continue
         rel = row["path"]
         src = (root / rel) if rel else None
+        if not can_extract(kind, src):  # document 里的非 PDF（docx/zip 等）不出图
+            continue
         summary["checked"] += 1
         if src is None or not src.is_file():
             summary["file_missing"] += 1
@@ -535,12 +632,13 @@ def ensure_thumbs(library_root: Path, conn, entries: list[dict], *,
         dark_reason = None
         if sha not in fixed:
             kind, duration, rel = kinds.get(sha, (None, None, None))
-            if kind not in EXTRACT_KINDS:
+            src_path = (root / rel) if rel else None
+            if not can_extract(kind, src_path):
                 errs.append("l2=not_visual")
-            elif not rel or not (root / rel).is_file():
+            elif src_path is None or not src_path.is_file():
                 errs.append("l2=file_missing")
             else:
-                ok, reason = extract_frame(root / rel,
+                ok, reason = extract_frame(src_path,
                                             thumb_file(root / THUMBS_DIR_NAME, sha),
                                             duration=duration, cfg=cfg, ffmpeg=ffmpeg,
                                             reject_dark=kind in DARK_CHECK_KINDS)

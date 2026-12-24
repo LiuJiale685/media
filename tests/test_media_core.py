@@ -42,6 +42,29 @@ def _jpeg_size(path: Path) -> tuple[int, int]:
         return im.width, im.height
 
 
+def _minimal_pdf_bytes() -> bytes:
+    """生成一份最小可渲染的 PDF（单页 200×200），用于 PDF 首页缩略图用例。"""
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R>>",
+        b"<</Length 25>>\nstream\n0 0 m 200 200 l S\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += b"xref\n0 %d\n" % (len(objects) + 1)
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += (b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n"
+            % (len(objects) + 1, xref_at))
+    return bytes(out)
+
+
 class _NoFfmpegMixin:
     """归档/还原/导入用例不校验抽帧结果，统一把 ffmpeg 探测置空。
 
@@ -194,6 +217,31 @@ class ThumbFallbackTest(unittest.TestCase):
             with mock.patch.object(thumbs, "_run_process", self._fake_run_ok):
                 ok, reason = thumbs.extract_frame(src, dest, duration=10)
         self.assertTrue(ok, reason)
+
+    def test_can_extract_pdf_only_for_document(self):
+        self.assertTrue(thumbs.can_extract("photo", "a.jpg"))
+        self.assertTrue(thumbs.can_extract("document", "a.pdf"))
+        self.assertFalse(thumbs.can_extract("document", "a.docx"))
+        self.assertFalse(thumbs.can_extract("audio", "a.mp3"))
+
+    def test_extract_frame_pdf_without_backend_degrades(self):
+        src = self.lib / "a.pdf"
+        src.write_bytes(b"%PDF-1.4\n")
+        dest = mlib.thumb_path(self.lib, "3" * 64)
+        with mock.patch.object(thumbs, "pdf_backend", lambda: None):
+            ok, reason = thumbs.extract_frame(src, dest)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "no_pdf_backend")
+        self.assertFalse(dest.exists())
+
+    @unittest.skipUnless(thumbs.pdf_backend() is not None, "需要 pypdfium2 或 PyMuPDF")
+    def test_extract_frame_pdf_renders_first_page(self):
+        src = self.lib / "real.pdf"
+        src.write_bytes(_minimal_pdf_bytes())
+        dest = mlib.thumb_path(self.lib, "4" * 64)
+        ok, reason = thumbs.extract_frame(src, dest)
+        self.assertTrue(ok, reason)
+        self.assertTrue(dest.read_bytes().startswith(b"\xff\xd8\xff"))
 
     def test_gate_skips_when_thumb_exists(self):
         sha = self._add(1, "video", b"v1", thumb=True)
@@ -1634,7 +1682,7 @@ class ImportMediaTest(_NoFfmpegMixin, unittest.TestCase):
         self.assertEqual(result["failed"], [])
 
     def test_import_filters_non_media(self):
-        # 只导入图片/视频；文档/压缩包等跳过并进清单
+        # 只导入图片/视频/PDF；文档/压缩包等跳过并进清单
         import import_media
         (self.src_dir / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
         (self.src_dir / "note.txt").write_bytes(b"hello")
@@ -1643,6 +1691,35 @@ class ImportMediaTest(_NoFfmpegMixin, unittest.TestCase):
         self.assertEqual(result["imported"], 1)
         self.assertEqual(result["counts"]["photo"], 1)
         self.assertEqual(len(result["skipped"]), 2)
+
+    def test_import_pdf_as_document(self):
+        # PDF 作为 document 导入，同名同内容幂等；非 PDF 的 document 仍被跳过
+        import import_media
+        (self.src_dir / "scan.pdf").write_bytes(b"%PDF-1.4\nfake\n%%EOF")
+        (self.src_dir / "doc.docx").write_bytes(b"PK\x03\x04fake")
+        result = import_media.import_files([self.src_dir], self.lib, source_action="keep")
+        self.assertEqual(result["imported"], 1)
+        self.assertEqual(result["counts"]["document"], 1)
+        self.assertEqual([Path(x["path"]).name for x in result["skipped"]], ["doc.docx"])
+        conn = mlib.open_b_db(self.out / mlib.MEDIA_DB_NAME)
+        try:
+            kind, mime = conn.execute(
+                "SELECT kind, mime FROM files WHERE sha256=?",
+                (result["files"][0]["sha256"],)).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(kind, "document")
+        self.assertEqual(mime, "application/pdf")
+
+    def test_import_plan_includes_pdf(self):
+        import import_media
+        (self.src_dir / "a.pdf").write_bytes(b"%PDF-1.4\n")
+        (self.src_dir / "b.docx").write_bytes(b"PK\x03\x04")
+        plan = import_media.import_plan(self.src_dir)
+        self.assertEqual(plan["scanned"], 2)
+        self.assertEqual([Path(f["src"]).name for f in plan["files"]], ["a.pdf"])
+        self.assertEqual(plan["files"][0]["kind"], "document")
+        self.assertEqual(len(plan["skipped"]), 1)
 
     def test_directory_tags_and_grouping(self):
         # 目录层级逐层打标；同父目录归一组（负 grouped_id）

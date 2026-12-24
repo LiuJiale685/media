@@ -1404,8 +1404,10 @@ class ImportJob(ArchiveJob):
                 cnt = payload.get("counts") or {}
                 self.summary = payload
                 self.results.append(payload)
+                docs = cnt.get("document", 0)
                 self.message = (f"导入完成：入库 {payload.get('imported', 0)} 个"
-                                f"（图片 {cnt.get('photo', 0)} / 视频 {cnt.get('video', 0)}；"
+                                f"（图片 {cnt.get('photo', 0)} / 视频 {cnt.get('video', 0)}"
+                                + (f" / PDF {docs}" if docs else "") + "；"
                                 f"其中新增内容 {payload.get('new', 0)}，"
                                 f"库内已有内容(哈希判重) {payload.get('deduped', 0)}），"
                                 f"扫描阶段跳过 {len(payload.get('skipped') or [])}，"

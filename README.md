@@ -153,4 +153,4 @@ python tests\e2e_cold_archive.py     :: 冷归档/还原端到端演练（自带
 ```
 
 本机没有 ffmpeg 时，`ThumbFallbackTest` 中 2~3 个抽帧用例会以 `no_ffmpeg` 失败；装了
-`pip install -r requirements-thumbs.txt`（自带 ffmpeg）后全绿。
+`pip install -r requirements-thumbs.txt`（自带 ffmpeg 与 PDF 渲染后端 pypdfium2）后全绿。

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """外部媒体导入器（方案 §五 契约泛化 + 媒体导入与目录打标方案）。
 
-把本地文件夹里的图片/视频导入媒体库 B（media.sqlite），按目录层级自动打标，
+把本地文件夹里的图片/视频/PDF 导入媒体库 B（media.sqlite），按目录层级自动打标，
 目录即组（稳定负数 grouped_id），源文件三态处置，返回数量核对结构。
 
 　　python import_media.py <目录>... [--library 库id|路径] [--source-action delete]
@@ -48,9 +48,10 @@ _PATH_KIND = {
     "photo": (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".avif"),
     "video": (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".ts", ".wmv"),
     "audio": (".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav"),
+    "document": (".pdf",),
 }
-# 只导入这两类；其余一律跳过并清单提示。
-IMPORT_KINDS = ("photo", "video")
+# 图片、视频，以及能出首页缩略图的 PDF 文档；其余 document（docx/zip…）仍跳过并进清单。
+_IMPORT_DOC_SUFFIXES = (".pdf",)
 # 源文件处置三态
 SOURCE_ACTIONS = ("delete", "keep", "recycle")
 # 跳过系统/隐藏文件与快捷方式
@@ -69,6 +70,13 @@ def _guess_kind(path: Path, mime: str) -> str:
         if ext in exts:
             return kind
     return "document"
+
+
+def _importable(path: Path, kind: str) -> bool:
+    """能否导入：图片/视频全收；document 只收 PDF（其余文档没有可展示的图）。"""
+    if kind in ("photo", "video"):
+        return True
+    return kind == "document" and path.suffix.lower() in _IMPORT_DOC_SUFFIXES
 
 
 def _resolve_library(arg: str | None) -> dict:
@@ -187,7 +195,7 @@ def _iter_source_files(source: Path, recursive: bool) -> list[Path]:
 
 
 def import_plan(root: Path | list, *, recursive: bool = True) -> dict:
-    """扫描 root（单目录，或文件/目录列表），过滤图片/视频，按目录分组生成计划。
+    """扫描 root（单目录，或文件/目录列表），过滤图片/视频/PDF，按目录分组生成计划。
 
     返回：
       {"root": str, "scanned": int,
@@ -217,8 +225,8 @@ def import_plan(root: Path | list, *, recursive: bool = True) -> dict:
                 continue
             mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
             kind = _guess_kind(p, mime)
-            if kind not in IMPORT_KINDS:
-                skipped.append({"path": str(p), "kind": kind, "reason": "非图片/视频"})
+            if not _importable(p, kind):
+                skipped.append({"path": str(p), "kind": kind, "reason": "非图片/视频/PDF"})
                 continue
             # 目录根：以目录本身为打标/分组基准；散文件：以父目录为基准
             base = src_root if src_root.is_dir() else src_root.parent
@@ -489,7 +497,7 @@ async def _import_one(conn, out_dir: Path, src: Path, *, source_action: str,
     indexed_sha, deduped = indexed
 
     # L2 抽帧补缩略图（导入端没有 L1 Telegram 缩略图，与媒体端归档门禁口径一致）
-    if kind in thumbs.EXTRACT_KINDS and not ml.has_thumb(out_dir, indexed_sha):
+    if thumbs.can_extract(kind, target) and not ml.has_thumb(out_dir, indexed_sha):
         ok, reason = await asyncio.to_thread(
             thumbs.extract_frame, target, ml.thumb_path(out_dir, indexed_sha),
             duration=meta.get("duration"), cfg=cfg)
@@ -517,7 +525,7 @@ def import_files(root: Path | list, library: dict, *, manual_tags: list[str] | N
                  caption: str = "", source_action: str = "delete",
                  recursive: bool = True, emit=None, move: bool | None = None,
                  cfg: dict | None = None, tags: list[str] | None = None) -> dict:
-    """导入 root 目录（递归）中的图片/视频到指定媒体库 B 库。返回数量核对结构。
+    """导入 root 目录（递归）中的图片/视频/PDF 到指定媒体库 B 库。返回数量核对结构。
 
     manual_tags（别名 tags）追加到每个文件；目录层级生成全祖先路径标签（如 a/b/c）。
     source_action ∈ {delete, keep, recycle}；emit(event, payload) 为结构化进度回调。
@@ -555,7 +563,7 @@ def import_files(root: Path | list, library: dict, *, manual_tags: list[str] | N
     imported: list[dict] = []
     failed: list[dict] = []
     source_failed: list[dict] = []
-    counts = {"photo": 0, "video": 0}
+    counts = {"photo": 0, "video": 0, "document": 0}
     deduped = 0        # 入库时命中库内已有同 sha 内容（含幂等重导）
     new = 0            # 库内首次出现的内容
     total = len(files)
