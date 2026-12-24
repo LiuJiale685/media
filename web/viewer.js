@@ -2303,9 +2303,15 @@ async function openExportModal(tags){
     expState.scopeText = `标签 ${tags.join("、")}（含子标签）`;
   }else{
     expState.tags = expTagsOfSelection();
-    expState.scopeText = `已选 ${viewer.sel.size} 项，按其标签归档`;
+    // 未勾选内容时退回当前激活标签（含子标签），等价于点「导出此标签」
+    const activeTag = (!viewer.sel.size && viewer.state.tag && viewer.state.tag!=="__untagged__")
+      ? viewer.state.tag : "";
+    if(!expState.tags.length && activeTag) expState.tags = [activeTag];
+    expState.scopeText = viewer.sel.size
+      ? `已选 ${viewer.sel.size} 项，按其标签归档`
+      : `标签 ${expState.tags.join("、")}（含子标签）`;
     if(!expState.tags.length){
-      toast("选中的内容没有标签，无法按标签树导出"); return;
+      toast("选中的内容没有标签，无法按标签树导出；也可先在标签面板选中标签再导出"); return;
     }
   }
   $("expScope").textContent = expState.scopeText;
@@ -2502,8 +2508,16 @@ async function openTransferModal(tags){
     xferState.scopeText = `标签 ${tags.join("、")}（含子标签）`;
   }else{
     xferState.tags = expTagsOfSelection();
-    xferState.scopeText = `已选 ${viewer.sel.size} 项，按其标签转移`;
-    if(!xferState.tags.length){ toast("选中的内容没有标签，无法按标签转移"); return; }
+    // 未勾选内容时退回当前激活标签（含子标签），等价于点标签面板的「转移到库」
+    const activeTag = (!viewer.sel.size && viewer.state.tag && viewer.state.tag!=="__untagged__")
+      ? viewer.state.tag : "";
+    if(!xferState.tags.length && activeTag) xferState.tags = [activeTag];
+    xferState.scopeText = viewer.sel.size
+      ? `已选 ${viewer.sel.size} 项，按其标签转移`
+      : `标签 ${xferState.tags.join("、")}（含子标签）`;
+    if(!xferState.tags.length){
+      toast("选中的内容没有标签，无法按标签转移；也可先在标签面板选中标签再转移"); return;
+    }
   }
   $("xferScope").textContent = xferState.scopeText;
   $("xferMode").value = "mv";
@@ -2689,7 +2703,12 @@ async function openDeleteModal(items, tags){
   delState.includeCold = false;
   if(!delState.items && !delState.tags.length){
     delState.items = [...viewer.sel.values()].map(it=>({sha256:it.sha256, path:it.path}));
-    if(!delState.items.length){ toast("请先选择要删除的内容"); return; }
+    if(!delState.items.length){
+      // 未勾选内容时退回当前激活标签（含子标签），等价于点标签面板的「删除此标签内容」
+      const activeTag = (viewer.state.tag && viewer.state.tag!=="__untagged__") ? viewer.state.tag : "";
+      if(!activeTag){ toast("请先选择要删除的内容"); return; }
+      delState.tags = [activeTag];
+    }
   }
   $("delScope").textContent = delState.tags.length
     ? `标签 ${delState.tags.join("、")}（含子标签）`
