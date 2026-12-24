@@ -247,7 +247,7 @@ async function loadCollections(){
   const mk=(label,cid,on,count)=>{
     const el=document.createElement("span"); el.className="chip coll"+(on?" on":"");
     el.innerHTML=label+(count!=null?`<span class="n">${count}</span>`:"");
-    el.onclick=()=>{ viewer.state.collection=cid; viewer.state.page=1; loadCollections(); load(); };
+    el.onclick=()=>{ viewer.state.collection=viewer.state.collection===cid?"":cid; viewer.state.page=1; loadCollections(); load(); };
     box.appendChild(el);
   };
   mk("★ 全部收藏","__any__",viewer.state.collection==="__any__",null);
