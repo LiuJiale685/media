@@ -127,11 +127,18 @@ def check(db_path: Path, kind: str = "B") -> tuple[list[tuple[str, str]], list[t
         if "dup_ignored_groups" in tables:
             bad = 0
             for (shas,) in conn.execute("SELECT shas FROM dup_ignored_groups"):
-                try:
-                    items = json.loads(shas or "[]")
-                except (ValueError, TypeError):
-                    bad += 1
+                text = (shas or "").strip()
+                if not text:
                     continue
+                # 历史数据可能是 JSON 数组，现行 media_service 写入的是逗号分隔串
+                if text.startswith("["):
+                    try:
+                        items = json.loads(text)
+                    except (ValueError, TypeError):
+                        bad += 1
+                        continue
+                else:
+                    items = [s.strip() for s in text.split(",") if s.strip()]
                 if not items:
                     continue
                 marks = ",".join("?" * len(items))
