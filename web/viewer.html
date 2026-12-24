@@ -29,6 +29,7 @@
       <label class="muted" style="font-size:12px">媒体库</label>
       <select id="libSelect" style="min-width:160px"></select>
       <button class="ghost" id="btnNewLib" type="button" style="padding:7px 12px">＋ 新建库</button>
+      <button class="ghost" id="btnEditLib" type="button" style="padding:7px 12px">编辑库</button>
       <button class="ghost" id="btnActivateLib" type="button" style="padding:7px 12px">设为当前</button>
       <button class="ghost" id="btnDeleteLib" type="button" style="padding:7px 12px">删除库</button>
       <div class="stats" id="statsRow"></div>
@@ -231,7 +232,7 @@
 
 <dialog class="modal" id="libModal">
   <div class="head">
-    <h3>新建媒体库</h3>
+    <h3 id="libModalTitle">新建媒体库</h3>
     <button class="ghost" style="margin-left:auto;padding:5px 12px" id="libModalClose">关闭</button>
   </div>
   <div class="body">
@@ -239,6 +240,12 @@
       <input id="newLibName" placeholder="例如：工作素材"></div>
     <div class="field"><label for="newLibPath">目录路径（必须是绝对路径）</label>
       <input id="newLibPath" placeholder="例如 D:\Telegram\工作"></div>
+    <div class="field" id="libMoveRow" style="display:none">
+      <label class="chk-inline"><input type="checkbox" id="libMoveFiles" checked>
+        同目录一起搬家（把库目录整体移动到新路径）</label>
+      <p class="muted" style="font-size:12px;margin:4px 0 0;line-height:1.6">
+        取消勾选则只改登记路径，磁盘文件原地不动（适用于已手工搬好目录）。</p>
+    </div>
     <p class="muted" style="font-size:12px;margin-top:8px;line-height:1.6">
       目录会自动创建并测试可写。每个库目录自带索引与媒体文件，可整体搬运/备份；浏览页可单库查看或聚合全部库。</p>
     <div style="margin-top:14px;text-align:right">

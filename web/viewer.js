@@ -1241,14 +1241,53 @@ async function initViewer(){
   loadStats(); loadTags(); loadCollections(); syncSelUI(); load();
 }
 initViewer();
-/* 库管理（媒体端独占）：新建 / 设为当前 / 删除 */
-$("btnNewLib").onclick=()=>{ $("newLibName").value=""; $("newLibPath").value=""; $("libModal").showModal(); };
+/* 库管理（媒体端独占）：新建 / 编辑（改名+换目录）/ 设为当前 / 删除 */
+let editingLibId = null;
+function openLibModal(mode){
+  const edit = mode === "edit";
+  $("libModalTitle").textContent = edit ? "编辑媒体库" : "新建媒体库";
+  $("btnCreateLib").textContent = edit ? "保存修改" : "创建并设为当前";
+  $("libMoveRow").style.display = edit ? "" : "none";
+  $("libModal").showModal();
+}
+$("btnNewLib").onclick=()=>{
+  editingLibId = null;
+  $("newLibName").value=""; $("newLibPath").value=""; $("libMoveFiles").checked=true;
+  openLibModal("new");
+};
+$("btnEditLib").onclick=()=>{
+  const id=$("libSelect").value;
+  if(!id || id==="all"){ toast("请先选择一个具体的库"); return; }
+  const lib=(($("libSelect")._libs)||[]).find(l=>l.id===id);
+  if(!lib){ toast("找不到该库"); return; }
+  editingLibId = id;
+  $("newLibName").value = lib.name || "";
+  $("newLibPath").value = lib.path || "";
+  $("libMoveFiles").checked = true;
+  openLibModal("edit");
+};
 $("libModalClose").onclick=()=>$("libModal").close();
 $("libModal").addEventListener("click",e=>{ if(e.target===$("libModal")) $("libModal").close(); });
 $("btnCreateLib").onclick=async ()=>{
   const name=$("newLibName").value.trim(), path=$("newLibPath").value.trim();
   if(!name){ toast("请填写库名称"); return; }
   if(!path){ toast("请填写目录路径"); return; }
+  const editing = editingLibId;
+  if(editing){
+    const lib=(($("libSelect")._libs)||[]).find(l=>l.id===editing)||{};
+    const pathChanged = path !== (lib.path||"");
+    const moveFiles = pathChanged && $("libMoveFiles").checked;
+    if(pathChanged && !moveFiles && !confirm("只改登记路径、不移动磁盘文件？\n请确认新目录里已经有该库的索引与媒体文件。")) return;
+    if(moveFiles && !confirm(`会把库目录整体移动到：\n${path}\n\n原目录内容全部搬走，中途请勿关闭程序。继续？`)) return;
+    try{
+      await updateLibrary(editing, name, path, moveFiles);
+      $("libModal").close();
+      editingLibId = null;
+      await initViewer();
+      toast(`已更新库「${name}」`);
+    }catch(e){ toast(e.message); }
+    return;
+  }
   try{
     const lib=await createLibrary(name,path);
     await activateLibrary(lib.id);

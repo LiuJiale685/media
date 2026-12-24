@@ -4481,6 +4481,25 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_json({"ok": True})
                 return
+            if rest.endswith("/update"):
+                lib_id = rest[:-len("/update")]
+                body = self.read_json()
+                busy = _job_busy()
+                if busy:
+                    self.send_error_json(busy)
+                    return
+                try:
+                    lib = ml.update_library(
+                        lib_id, name=body.get("name"), path=body.get("path"),
+                        move_files=bool(body.get("move_files")))
+                except ValueError as exc:
+                    self.send_error_json(str(exc))
+                    return
+                except OSError as exc:
+                    self.send_error_json(f"目录操作失败：{exc}")
+                    return
+                self.send_json({"ok": True, "library": lib})
+                return
         self.send_error_json("未知接口", 404)
 
     def do_DELETE(self):

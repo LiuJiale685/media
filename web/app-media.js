@@ -82,6 +82,15 @@ async function activateLibrary(id){
   if(!d.ok) throw new Error(d.error || "切换失败");
   return d;
 }
+/* 编辑库：改名 / 换目录。moveFiles=true 时同时把库目录整体搬到新路径。 */
+async function updateLibrary(id, name, path, moveFiles){
+  const r = await fetch("/api/libraries/" + encodeURIComponent(id) + "/update", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({name, path, move_files: !!moveFiles})});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "保存失败");
+  return d.library;
+}
 async function deleteLibrary(id){
   const r = await fetch("/api/libraries/" + encodeURIComponent(id), {method:"DELETE"});
   const d = await r.json();

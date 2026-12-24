@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import threading
@@ -741,6 +742,117 @@ def remove_library(lib_id: str) -> None:
             raise ValueError("不能删除当前活跃库，请先切换")
         cfg["libraries"] = [l for l in libs if l["id"] != lib_id]
         save_media_config(cfg)
+
+
+def library_move_conflict(src_dir: Path, dst_dir: Path) -> str | None:
+    """换目录前的物理校验：返回冲突原因，可移动时返回 None。
+
+    只校验「不动文件」的前提下能确定的问题；真正的搬移在 move_library_dir 里做。
+    """
+    src_dir = normalize_lib_path(src_dir)
+    dst_dir = normalize_lib_path(dst_dir)
+    if src_dir == dst_dir:
+        return None
+    try:
+        src_dir.relative_to(dst_dir)
+        return "目标目录不能是当前库目录的上级目录"
+    except ValueError:
+        pass
+    try:
+        dst_dir.relative_to(src_dir)
+        return "目标目录不能位于当前库目录内部"
+    except ValueError:
+        pass
+    if dst_dir.exists():
+        if not dst_dir.is_dir():
+            return f"目标路径已存在同名文件：{dst_dir}"
+        if any(dst_dir.iterdir()):
+            return f"目标目录非空：{dst_dir}（请换一个不存在的目录）"
+    return None
+
+
+def move_library_dir(src_dir: Path, dst_dir: Path) -> None:
+    """把库目录整体搬到新位置（同卷 os.replace 秒完，跨卷自动退化为复制+删除）。"""
+    src_dir = normalize_lib_path(src_dir)
+    dst_dir = normalize_lib_path(dst_dir)
+    if src_dir == dst_dir:
+        return
+    conflict = library_move_conflict(src_dir, dst_dir)
+    if conflict:
+        raise ValueError(conflict)
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    # 已存在的空目录先删掉，否则 shutil.move 会退化成 dst/<src 名> 的多套一层
+    if dst_dir.exists() and dst_dir.is_dir() and not any(dst_dir.iterdir()):
+        try:
+            dst_dir.rmdir()
+        except OSError:
+            pass
+    try:
+        os.replace(src_dir, dst_dir)
+        return
+    except OSError:
+        pass  # 跨卷 / 目标仍存在等情况，走复制
+    try:
+        shutil.move(str(src_dir), str(dst_dir))
+    except OSError as exc:
+        raise ValueError(f"目录移动失败：{exc}") from exc
+
+
+def update_library(lib_id: str, name: str | None = None, path: str | None = None,
+                   move_files: bool = False) -> dict:
+    """编辑库：改名和/或换目录。返回更新后的库对象。
+
+    - 只改 name 时不动磁盘。
+    - 改 path 但不移动文件：只改登记路径（用于库目录已被手工挪走、或指向另一份同名库）。
+    - 改 path 且 move_files=True：先把库目录整体搬到新路径，成功后才改登记。
+    改名不影响库 id，因此数据库内的相对路径无需任何改动。
+    """
+    with _LIB_LOCK:
+        cfg = load_media_config()
+        _seed_libraries(cfg)
+        lib = next((l for l in cfg["libraries"] if l["id"] == lib_id), None)
+        if lib is None:
+            raise ValueError("库不存在")
+        new_name = (name or "").strip() or lib["name"]
+        old_dir = normalize_lib_path(lib["path"])
+        new_dir = old_dir
+        do_move = False
+        path_changed = False
+        if path is not None and str(path).strip():
+            new_dir = normalize_lib_path(path)
+            if not new_dir.is_absolute():
+                raise ValueError("目录必须是绝对路径，例如 D:\\Telegram\\工作")
+            path_changed = new_dir != old_dir
+            if path_changed:
+                for other in cfg["libraries"]:
+                    if other["id"] == lib_id:
+                        continue
+                    if normalize_lib_path(other["path"]) == new_dir:
+                        raise ValueError(f"该目录已被库「{other['name']}」占用")
+                do_move = bool(move_files)
+                if do_move:
+                    conflict = library_move_conflict(old_dir, new_dir)
+                    if conflict:
+                        raise ValueError(conflict)
+                    if not old_dir.exists():
+                        raise ValueError(f"当前库目录不存在，无法移动：{old_dir}")
+                elif new_dir.exists() and not new_dir.is_dir():
+                    raise ValueError(f"目标路径已存在同名文件：{new_dir}")
+    # 磁盘操作放在锁外，避免长时间占用库注册表锁
+    if do_move:
+        move_library_dir(old_dir, new_dir)
+    elif path_changed:
+        _ensure_writable(new_dir)
+    with _LIB_LOCK:
+        cfg = load_media_config()
+        _seed_libraries(cfg)
+        lib = next((l for l in cfg["libraries"] if l["id"] == lib_id), None)
+        if lib is None:
+            raise ValueError("库不存在")
+        lib["name"] = new_name
+        lib["path"] = str(new_dir)
+        save_media_config(cfg)
+        return dict(lib)
 
 
 # --------------------------------------------------------------------------- #
