@@ -429,6 +429,44 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
     return {"total": total, "page": page, "per": per, "pages": pages, "items": items}
 
 
+def list_selection(library: str | None, tag: str, kind: str, q: str,
+                   since: str | None = None, until: str | None = None,
+                   collection: str | None = None,
+                   include_hidden: bool = False) -> dict:
+    """按当前筛选条件返回全部内容键（批量选择「全选」用，不分页）。
+
+    只取定位所需字段（library_id / sha256 / path / msg_id / state），
+    避免把整库元数据塞进响应。
+    """
+    lib, is_all = resolve_library(library)
+    since, until = date_bounds(since, until)
+    libs = online_libraries() if is_all else ([lib] if lib else [])
+    items: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for l in libs:
+        db_path = ml.library_db_path(l)
+        if not db_path.exists():
+            continue
+        conn = _connect(db_path)
+        try:
+            clause, args = _build_clause(
+                tag, kind, q, since, until,
+                collection=collection if _has_table(conn, "collection_files") else None,
+                hidden_expr=_hidden_expr(conn))
+            for sha, path, msg_id, state in conn.execute(
+                    f"SELECT f.sha256, MIN(f.path), MIN(f.msg_id), MIN(f.state) "
+                    f"FROM files f {clause} GROUP BY f.sha256", args):
+                key = (l["id"], sha)
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append({"library_id": l["id"], "sha256": sha, "path": path,
+                              "msg_id": msg_id, "state": state or "local"})
+        finally:
+            conn.close()
+    return {"items": items, "total": len(items)}
+
+
 def related_messages(library: str | None, sha256: str) -> dict:
     """同一内容 sha256 对应的全部消息记录。"""
     lib = ml.get_library(library) if library else None
@@ -1871,14 +1909,26 @@ def _norm_tag_list(raw) -> list[str]:
     return [str(t).strip() for t in (raw or []) if str(t).strip()]
 
 
-def export_preview(lib: dict, tags, target: str, mode: str) -> dict:
+def _norm_sha_list(raw) -> list[str]:
+    """选中内容的 sha 列表（导出/转移严格按选中项时使用）。"""
+    out: list[str] = []
+    for item in raw or []:
+        sha = item.get("sha256") if isinstance(item, dict) else item
+        sha = str(sha or "").strip().lower()
+        if sha and sha not in out:
+            out.append(sha)
+    return out
+
+
+def export_preview(lib: dict, tags, target: str, mode: str, items=None) -> dict:
     """导出预览：只读库与磁盘，返回目录树/统计/冲突明细。"""
     import export_media as xm
 
     lib_root = Path(ml.library_out_dir(lib))
     conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
     try:
-        plan = xm.build_export_plan(conn, lib_root, _norm_tag_list(tags), target)
+        plan = xm.build_export_plan(conn, lib_root, _norm_tag_list(tags), target,
+                                    shas=_norm_sha_list(items))
     finally:
         conn.close()
     return {"tree": plan["tree"], "totals": plan["totals"],
@@ -1887,10 +1937,11 @@ def export_preview(lib: dict, tags, target: str, mode: str) -> dict:
 
 
 def start_export_job(lib: dict, tags, target: str, mode: str,
-                     delete_source: bool) -> None:
+                     delete_source: bool, items=None) -> None:
     """启动导出后台任务（start 时重新建计划，避免 preview 到执行之间的库变动）。"""
     EXPORT_JOB.begin("导出进行中...")
     lib_root = ml.library_out_dir(lib)
+    shas = _norm_sha_list(items)
 
     def worker():
         import export_media as xm
@@ -1898,7 +1949,8 @@ def start_export_job(lib: dict, tags, target: str, mode: str,
         conn = None
         try:
             conn = ml.open_b_db(Path(lib_root) / ml.MEDIA_DB_NAME)
-            plan = xm.build_export_plan(conn, lib_root, _norm_tag_list(tags), target)
+            plan = xm.build_export_plan(conn, lib_root, _norm_tag_list(tags), target,
+                                        shas=shas)
             result = xm.run_export(plan, mode=mode, target=target,
                                    delete_source=delete_source,
                                    emit=EXPORT_JOB.update)
@@ -1995,7 +2047,8 @@ def _open_transfer_dbs(src_root: Path, dst_root: Path):
     return ml.open_b_db(src_db), ml.open_b_db(dst_root / ml.MEDIA_DB_NAME)
 
 
-def transfer_preview(src_lib: dict, dst_lib: dict, tags, mode: str = "mv") -> dict:
+def transfer_preview(src_lib: dict, dst_lib: dict, tags, mode: str = "mv",
+                     items=None) -> dict:
     """跨库转移预览：只读源/目标库与磁盘，返回统计与明细。"""
     import transfer_media as tm
 
@@ -2003,7 +2056,8 @@ def transfer_preview(src_lib: dict, dst_lib: dict, tags, mode: str = "mv") -> di
     src_conn, dst_conn = _open_transfer_dbs(src_root, dst_root)
     try:
         plan = tm.build_transfer_plan(src_conn, src_root, _norm_tag_list(tags),
-                                      dst_conn, dst_root)
+                                      dst_conn, dst_root,
+                                      shas=_norm_sha_list(items))
         need = (tm._cross_volume_bytes(plan["entries"], src_root, dst_root)
                 if mode == "mv" else plan["totals"]["bytes"])
     finally:
@@ -2020,13 +2074,14 @@ def transfer_preview(src_lib: dict, dst_lib: dict, tags, mode: str = "mv") -> di
 
 
 def start_transfer_job(src_lib: dict, dst_lib: dict, tags,
-                       mode: str = "mv") -> None:
+                       mode: str = "mv", items=None) -> None:
     """启动跨库转移后台任务（start 时重建计划，避免 preview 到执行之间的变动）。"""
     mode = "cp" if (mode or "").strip().lower() == "cp" else "mv"
     TRANSFER_JOB.begin("跨库转移进行中...")
     src_root = Path(ml.library_out_dir(src_lib))
     dst_root = Path(ml.library_out_dir(dst_lib))
     tag_list = _norm_tag_list(tags)
+    shas = _norm_sha_list(items)
 
     def worker():
         import transfer_media as tm
@@ -2036,7 +2091,7 @@ def start_transfer_job(src_lib: dict, dst_lib: dict, tags,
             src_conn = ml.open_b_db(src_root / ml.MEDIA_DB_NAME)
             dst_conn = ml.open_b_db(dst_root / ml.MEDIA_DB_NAME)
             plan = tm.build_transfer_plan(src_conn, src_root, tag_list,
-                                          dst_conn, dst_root)
+                                          dst_conn, dst_root, shas=shas)
             if not plan["entries"]:
                 TRANSFER_JOB.finish(None, "没有可转移的内容（可能都是纯文本或已归档）")
                 return
@@ -3471,19 +3526,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "job": TRANSFER_JOB.snapshot()})
             return
         if path == "/api/export/preview":
-            lib_id = query.get("library", [""])[0] or None
-            lib = _library_arg(lib_id)
+            lib = _library_arg(query.get("library", [""])[0] or None)
             if lib is None:
                 self.send_error_json("请先选择单个媒体库（聚合视图不支持导出）")
                 return
-            tags = query.get("tags", [""])[0]
-            target = query.get("target", [""])[0]
-            mode = query.get("mode", ["cp"])[0]
+            items = query.get("items", [""])[0]
             try:
-                result = export_preview(lib, tags, target, mode)
-            except ml.DependencyError as exc:
-                self.send_error_json(str(exc), 400)
-                return
+                result = export_preview(
+                    lib, query.get("tags", [""])[0], query.get("target", [""])[0],
+                    query.get("mode", ["cp"])[0], items.split(",") if items else None)
             except Exception as exc:
                 self.send_error_json(str(exc), 400)
                 return
@@ -3585,6 +3636,19 @@ class Handler(BaseHTTPRequestHandler):
                              in ("1", "true", "yes"),
                              seed=seed),
             })
+            return
+        if path == "/api/select-all":
+            # 批量选择「全选」：按当前筛选条件（库/标签/搜索等）返回全部内容键
+            self.send_json({"ok": True, **list_selection(
+                lib_param,
+                query.get("tag", [""])[0],
+                query.get("kind", [""])[0],
+                query.get("q", [""])[0].strip(),
+                since=query.get("since", [""])[0],
+                until=query.get("until", [""])[0],
+                collection=query.get("collection", [""])[0] or None,
+                include_hidden=query.get("include_hidden", ["0"])[0]
+                in ("1", "true", "yes"))})
             return
         if path == "/api/group-neighbors":
             gid_raw = query.get("grouped_id", [""])[0]
@@ -4014,8 +4078,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("请先选择单个媒体库（聚合视图不支持导出）")
                 return
             tags = _norm_tag_list(body.get("tags"))
-            if not tags:
-                self.send_error_json("请至少选择一个标签")
+            items = body.get("items") or []
+            if not tags and not items:
+                self.send_error_json("请至少选择一个标签或内容")
                 return
             target = (body.get("target") or "").strip()
             mode = (body.get("mode") or "cp").strip().lower()
@@ -4023,12 +4088,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("导出方式只能是 cp 或 mv")
                 return
             try:
-                export_preview(lib, tags, target, mode)   # 先校验参数/目录/空间
+                export_preview(lib, tags, target, mode, items)   # 先校验参数/目录/空间
             except Exception as exc:
                 self.send_error_json(str(exc), 400)
                 return
             start_export_job(lib, tags, target, mode,
-                             bool(body.get("delete_source")) and mode == "mv")
+                             bool(body.get("delete_source")) and mode == "mv", items)
             self.send_json({"ok": True, "started": True})
             return
         if path == "/api/transfer/preview":
@@ -4040,7 +4105,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 result = transfer_preview(src_lib, dst_lib, body.get("tags"),
-                                          _transfer_mode(body.get("mode")))
+                                          _transfer_mode(body.get("mode")),
+                                          body.get("items"))
             except Exception as exc:
                 self.send_error_json(str(exc), 400)
                 return
@@ -4058,16 +4124,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("请选择源库与目标库（聚合视图不支持跨库转移）")
                 return
             tags = _norm_tag_list(body.get("tags"))
-            if not tags:
-                self.send_error_json("请至少选择一个标签")
+            items = body.get("items") or []
+            if not tags and not items:
+                self.send_error_json("请至少选择一个标签或内容")
                 return
             mode = _transfer_mode(body.get("mode"))
             try:
-                transfer_preview(src_lib, dst_lib, tags, mode)   # 先校验参数/库/空间
+                transfer_preview(src_lib, dst_lib, tags, mode, items)   # 先校验参数/库/空间
             except Exception as exc:
                 self.send_error_json(str(exc), 400)
                 return
-            start_transfer_job(src_lib, dst_lib, tags, mode)
+            start_transfer_job(src_lib, dst_lib, tags, mode, items)
             self.send_json({"ok": True, "started": True})
             return
         if path == "/api/delete/preview":

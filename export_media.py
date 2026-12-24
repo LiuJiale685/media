@@ -24,6 +24,7 @@ from pathlib import Path
 import media_store as ml
 
 TEXT_KIND = "text"
+UNTAGGED_DIR_NAME = "未分类"   # 按选中内容导出时，无标签内容的兜底目录
 PREVIEW_DETAIL_LIMIT = 200   # preview 明细上限（总量另算，避免大库把响应撑爆）
 
 
@@ -130,8 +131,22 @@ def _best_tag(hits: list[str]) -> str:
     return sorted(hits, key=lambda t: (-t.count(ml.TAG_SEP), t))[0]
 
 
-def build_export_plan(conn, lib_root, tags, target) -> dict:
+def _untagged_dir(dirs: dict[str, str]) -> str:
+    """无标签内容的兜底目录名：与已有标签目录重名时追加 _2/_3。"""
+    used = {v.casefold() for v in dirs.values()}
+    base = ml.sanitize(UNTAGGED_DIR_NAME) or "untagged"
+    cand, k = base, 2
+    while cand.casefold() in used:
+        cand = f"{base}_{k}"
+        k += 1
+    return cand
+
+
+def build_export_plan(conn, lib_root, tags, target, shas=None) -> dict:
     """构建导出计划（只读库与磁盘，供 preview 与 start 各自调用）。
+
+    tags 与 shas 二选一：tags 按标签（含子标签）取内容，shas 严格按选中内容。
+    shas 模式下目录仍按内容自身的标签层级落盘，无标签内容归入「未分类/」。
 
     entries: [{sha256, src_rel, dst_rel, tag, size, kind}]
     skipped: {untagged, conflict, cold, missing, text}
@@ -145,8 +160,10 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
         tag = ml.normalize_tag(raw)
         if tag and tag not in selected:
             selected.append(tag)
-    if not selected:
-        raise ExportError("请至少选择一个标签")
+    wanted = [str(s or "").strip().lower() for s in (shas or [])]
+    wanted = [s for s in dict.fromkeys(wanted) if s]
+    if not selected and not wanted:
+        raise ExportError("请至少选择一个标签或内容")
     if target is not None:
         err = check_target(lib_root, target)
         if err:
@@ -155,21 +172,39 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
     # 内容 → 命中的标签。file_tags 存了全祖先，选中 A 会同时命中 A/B、A/B/C；
     # 这里把子树里实际出现过的标签全部收进来，落盘时按最深标签保留层级。
     match: dict[str, list[str]] = {}
-    for tag in selected:
-        for sha, hit in conn.execute(
-                "SELECT DISTINCT t.sha256, t.tag FROM file_tags t "
-                "WHERE t.tag=? OR t.tag LIKE ? ESCAPE '\\'",
-                (tag, _like_prefix(tag))):
+    if wanted:
+        for sha in wanted:
             hits = match.setdefault(sha, [])
-            if hit not in hits:
-                hits.append(hit)
-    # 子树标签一起建目录，保证 测试/壁纸/锁屏 这类深层路径能落盘
-    subtree = sorted({hit for hits in match.values() for hit in hits} - set(selected))
-    dirs, warnings = plan_tag_dirs(selected + subtree)
+            for (hit,) in conn.execute(
+                    "SELECT tag FROM file_tags WHERE sha256=? ORDER BY rowid", (sha,)):
+                if hit and hit not in hits:
+                    hits.append(hit)
+        # 目录由内容自身的标签决定，无标签内容后面单独兜底
+        dirs, warnings = plan_tag_dirs(sorted({h for hs in match.values() for h in hs}))
+    else:
+        for tag in selected:
+            for sha, hit in conn.execute(
+                    "SELECT DISTINCT t.sha256, t.tag FROM file_tags t "
+                    "WHERE t.tag=? OR t.tag LIKE ? ESCAPE '\\'",
+                    (tag, _like_prefix(tag))):
+                hits = match.setdefault(sha, [])
+                if hit not in hits:
+                    hits.append(hit)
+        # 子树标签一起建目录，保证 测试/壁纸/锁屏 这类深层路径能落盘
+        subtree = sorted({hit for hits in match.values() for hit in hits} - set(selected))
+        dirs, warnings = plan_tag_dirs(selected + subtree)
 
-    untagged = conn.execute(
-        "SELECT COUNT(DISTINCT f.sha256) FROM files f WHERE NOT EXISTS("
-        "SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256)").fetchone()[0] or 0
+    untagged_dir = ""
+    if wanted:
+        if any(not hs for hs in match.values()):
+            untagged_dir = _untagged_dir(dirs)
+            dirs[""] = untagged_dir
+            warnings.append(f"无标签内容归入 {untagged_dir}/")
+        untagged = 0
+    else:
+        untagged = conn.execute(
+            "SELECT COUNT(DISTINCT f.sha256) FROM files f WHERE NOT EXISTS("
+            "SELECT 1 FROM file_tags t WHERE t.sha256=f.sha256)").fetchone()[0] or 0
 
     skipped = {"untagged": int(untagged), "conflict": 0, "cold": 0,
                "missing": 0, "text": 0}
@@ -184,9 +219,9 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
             "WHERE sha256=? ORDER BY msg_id", (sha,)).fetchall()
         if not rows:
             continue
-        chosen = _best_tag(hits)
+        chosen = _best_tag(hits) if hits else ""
         # 祖先命中（A/B/C 自带 A、A/B）不算冲突，只有跨分支才需要裁决
-        rivals = _branch_hits(hits, chosen)
+        rivals = _branch_hits(hits, chosen) if chosen else []
         if rivals:
             skipped["conflict"] += 1
             name = rows[0]["name"] or Path(rows[0]["path"]).name
@@ -200,7 +235,10 @@ def build_export_plan(conn, lib_root, tags, target) -> dict:
         if src is None:
             skipped["cold" if not local else "missing"] += 1
             continue
-        rel_dir = dirs[chosen]
+        rel_dir = dirs[chosen] if chosen else untagged_dir
+        if not rel_dir:
+            skipped["untagged"] += 1
+            continue
         name = ml.sanitize(Path(src["name"] or src["path"]).name)
         if target is not None:
             name = _unique_name(used, target, rel_dir, name, src["msg_id"])

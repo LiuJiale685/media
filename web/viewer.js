@@ -79,17 +79,16 @@ function syncSelUI(){
   const noLib=(viewer.state.library||"")==="all";
   $("selCount").textContent=n+" 项";
   $("btnBulkAdd").disabled=!n;
+  $("btnSelectAll").disabled=!viewer.pick;
   $("btnClearSel").disabled=!n;
   $("btnBulkCollect").disabled=!n||noLib;
   $("btnBulkUncollect").disabled=!n||noLib;
   const hasCold=[...viewer.sel.values()].some(x=>x.state==="cold");
   $("btnRestore").disabled=!hasCold;  // 至少选中一个冷文件才可批量还原
-  // 导出/删除：选中 ≥1 项，或当前有激活标签（按标签导出/删除）；聚合视图无法定位库
-  const activeTag = viewer.state.tag && viewer.state.tag!=="__untagged__";
-  const canAct = n>0 || activeTag;
-  $("btnExport").disabled = !canAct || noLib;
-  $("btnDelete").disabled = !canAct || noLib;
-  $("btnTransfer").disabled = !canAct || noLib;
+  // 导出/删除/转移：工具栏入口严格按勾选内容执行（按标签的入口在标签面板里）
+  $("btnExport").disabled = !n || noLib;
+  $("btnDelete").disabled = !n || noLib;
+  $("btnTransfer").disabled = !n || noLib;
   $("btnExport").title = noLib ? "请先选择单个媒体库" : "";
   $("btnDelete").title = noLib ? "请先选择单个媒体库" : "";
   $("btnTransfer").title = noLib ? "请先选择单个媒体库" : "";
@@ -103,6 +102,25 @@ function toggleSel(key){
   if(viewer.sel.has(key)) viewer.sel.delete(key); else viewer.sel.set(key,item);
   renderGrid();
   syncSelUI();
+}
+
+/* 全选：取当前筛选（库/标签含子标签/搜索/时间/收藏夹）下的全部内容，跨页生效。
+   返回项只带定位字段，页内已有的条目用完整信息覆盖（标签、msg_id、state 等）。 */
+async function selectAllItems(){
+  const p=new URLSearchParams({tag:viewer.state.tag,kind:viewer.state.kind,q:viewer.state.q,
+    library:viewer.state.library||"",since:viewer.state.since||"",until:viewer.state.until||"",
+    collection:viewer.state.collection||"",include_hidden:viewer.state.includeHidden?"1":"0"});
+  try{
+    const d=await (await fetch("/api/select-all?"+p)).json();
+    if(!d.ok){ toast(d.error||"全选失败"); return; }
+    const pageMap=new Map(viewer.items.map(it=>[keyOf(it),it]));
+    (d.items||[]).forEach(it=>{
+      const key=keyOf(it);
+      viewer.sel.set(key, pageMap.get(key) || it);
+    });
+    toast(`已全选 ${viewer.sel.size} 项（当前筛选范围）`);
+    renderGrid(); syncSelUI();
+  }catch(e){ toast("全选失败："+e.message); }
 }
 
 async function loadStats(){
@@ -1120,6 +1138,8 @@ $("btnReset").onclick=()=>{
   loadTags(); loadCollections(); loadStats(); load();
 };
 $("btnPick").onclick=()=>{ viewer.pick=!viewer.pick; renderGrid(); syncSelUI(); };
+/* 全选：当前筛选范围（库/标签含子标签/搜索等）内的全部内容，不受分页限制 */
+$("btnSelectAll").onclick=selectAllItems;
 $("btnClearSel").onclick=()=>{ viewer.sel.clear(); renderGrid(); syncSelUI(); };
 $("btnRestore").onclick=()=>restoreFiles([...viewer.sel.values()]);
 $("btnHistory").onclick=openHistory;
@@ -2282,13 +2302,12 @@ $("visualConfirmDo").onclick=doVisualTrash;
 
 /* ===================== 导出（方案 docs/plans/导出与删除方案.md） =====================
  * 按标签树导出：选中标签按完整祖先路径建目录；同内容多标签按字典序首个命中。
- * 导出范围有两种来源：标签面板的「导出此标签」，或工具栏选中项（取其标签集合）。 */
-const expState = { tags: [], scopeText: "", poll: null, busy: false, canStart: false };
+ * 导出范围有两种来源：标签面板的「导出此标签」（按标签，含子标签），
+ * 或工具栏「导出」（严格按批量选择勾中的内容）。 */
+const expState = { tags: [], items: [], scopeText: "", poll: null, busy: false, canStart: false };
 
-function expTagsOfSelection(){
-  const set = new Set();
-  [...viewer.sel.values()].forEach(it=>(it.tags||[]).forEach(t=>set.add(t)));
-  return [...set].sort();
+function expShasOfSelection(){
+  return [...new Set([...viewer.sel.values()].map(it=>it.sha256).filter(Boolean))];
 }
 function expLibParam(){
   const id = viewer.state.library;
@@ -2300,19 +2319,14 @@ async function openExportModal(tags){
   if(!expLibParam()){ toast("请先选择一个具体的库再导出"); return; }
   if(tags && tags.length){
     expState.tags = tags.slice();
+    expState.items = [];
     expState.scopeText = `标签 ${tags.join("、")}（含子标签）`;
   }else{
-    expState.tags = expTagsOfSelection();
-    // 未勾选内容时退回当前激活标签（含子标签），等价于点「导出此标签」
-    const activeTag = (!viewer.sel.size && viewer.state.tag && viewer.state.tag!=="__untagged__")
-      ? viewer.state.tag : "";
-    if(!expState.tags.length && activeTag) expState.tags = [activeTag];
-    expState.scopeText = viewer.sel.size
-      ? `已选 ${viewer.sel.size} 项，按其标签归档`
-      : `标签 ${expState.tags.join("、")}（含子标签）`;
-    if(!expState.tags.length){
-      toast("选中的内容没有标签，无法按标签树导出；也可先在标签面板选中标签再导出"); return;
-    }
+    // 工具栏入口：严格按勾选的内容，不按标签扩大范围
+    expState.tags = [];
+    expState.items = expShasOfSelection();
+    expState.scopeText = `已选 ${expState.items.length} 项（按内容自身标签归档）`;
+    if(!expState.items.length){ toast("请先在批量选择中勾选要导出的内容"); return; }
   }
   $("expScope").textContent = expState.scopeText;
   $("expProgress").style.display = "none";
@@ -2335,7 +2349,8 @@ async function loadExportPreview(){
   }
   box.innerHTML = '<span class="muted" style="font-size:12px">正在统计…</span>';
   const qs = new URLSearchParams({library: expLibParam(),
-    tags: expState.tags.join(","), mode: expMode(), target});
+    tags: expState.tags.join(","), items: expState.items.join(","),
+    mode: expMode(), target});
   try{
     const r = await fetch("/api/export/preview?"+qs.toString());
     const d = await r.json();
@@ -2468,7 +2483,7 @@ $("expStart").onclick=async ()=>{
     const r = await fetch("/api/export/start",{method:"POST",
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({library_id: expLibParam(), tags: expState.tags,
-        target, mode, delete_source: mode==="mv"})});
+        items: expState.items, target, mode, delete_source: mode==="mv"})});
     const d = await r.json();
     if(!d.ok){ $("expStart").disabled=false; $("expProgress").style.display="none";
       toast(d.error||"启动导出失败"); return; }
@@ -2478,8 +2493,9 @@ $("expStart").onclick=async ()=>{
 
 /* ===================== 转移到另一个库 =====================
  * 按标签把源库内容复制进目标库（实体 + 缩略图 + 标签），源库只读。
- * 目标库已有同内容时只合并标签，不重复占空间。 */
-const xferState = { tags: [], scopeText: "", poll: null, busy: false, canStart: false };
+ * 目标库已有同内容时只合并标签，不重复占空间。
+ * 范围来源同导出：工具栏严格按勾选内容，标签面板按标签（含子标签）。 */
+const xferState = { tags: [], items: [], scopeText: "", poll: null, busy: false, canStart: false };
 
 function xferMode(){ return $("xferMode").value === "cp" ? "cp" : "mv"; }
 
@@ -2505,19 +2521,14 @@ async function openTransferModal(tags){
   if(!expLibParam()){ toast("请先选择一个具体的库再转移"); return; }
   if(tags && tags.length){
     xferState.tags = tags.slice();
+    xferState.items = [];
     xferState.scopeText = `标签 ${tags.join("、")}（含子标签）`;
   }else{
-    xferState.tags = expTagsOfSelection();
-    // 未勾选内容时退回当前激活标签（含子标签），等价于点标签面板的「转移到库」
-    const activeTag = (!viewer.sel.size && viewer.state.tag && viewer.state.tag!=="__untagged__")
-      ? viewer.state.tag : "";
-    if(!xferState.tags.length && activeTag) xferState.tags = [activeTag];
-    xferState.scopeText = viewer.sel.size
-      ? `已选 ${viewer.sel.size} 项，按其标签转移`
-      : `标签 ${xferState.tags.join("、")}（含子标签）`;
-    if(!xferState.tags.length){
-      toast("选中的内容没有标签，无法按标签转移；也可先在标签面板选中标签再转移"); return;
-    }
+    // 工具栏入口：严格按勾选的内容，不按标签扩大范围
+    xferState.tags = [];
+    xferState.items = expShasOfSelection();
+    xferState.scopeText = `已选 ${xferState.items.length} 项`;
+    if(!xferState.items.length){ toast("请先在批量选择中勾选要转移的内容"); return; }
   }
   $("xferScope").textContent = xferState.scopeText;
   $("xferMode").value = "mv";
@@ -2550,7 +2561,7 @@ async function loadTransferPreview(){
     const r = await fetch("/api/transfer/preview",{method:"POST",
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({library_id: expLibParam(), target_library_id: targetId,
-        tags: xferState.tags, mode: xferMode()})});
+        tags: xferState.tags, items: xferState.items, mode: xferMode()})});
     const d = await r.json();
     if(!d.ok){
       box.innerHTML = `<span style="color:#f0a3a3;font-size:12.5px">${escapeHtml(d.error||"预览失败")}</span>`;
@@ -2682,7 +2693,7 @@ $("xferStart").onclick=async ()=>{
     const r = await fetch("/api/transfer/start",{method:"POST",
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({library_id: expLibParam(), target_library_id: targetId,
-        tags: xferState.tags, mode: xferMode()})});
+        tags: xferState.tags, items: xferState.items, mode: xferMode()})});
     const d = await r.json();
     if(!d.ok){ $("xferStart").disabled=false; $("xferProgress").style.display="none";
       toast(d.error||"启动转移失败"); return; }
@@ -2702,13 +2713,9 @@ async function openDeleteModal(items, tags){
   delState.tags = (tags && tags.length) ? tags.slice() : [];
   delState.includeCold = false;
   if(!delState.items && !delState.tags.length){
+    // 工具栏入口：严格按勾选的内容；按标签删除走标签面板的「删除此标签内容」
     delState.items = [...viewer.sel.values()].map(it=>({sha256:it.sha256, path:it.path}));
-    if(!delState.items.length){
-      // 未勾选内容时退回当前激活标签（含子标签），等价于点标签面板的「删除此标签内容」
-      const activeTag = (viewer.state.tag && viewer.state.tag!=="__untagged__") ? viewer.state.tag : "";
-      if(!activeTag){ toast("请先选择要删除的内容"); return; }
-      delState.tags = [activeTag];
-    }
+    if(!delState.items.length){ toast("请先在批量选择中勾选要删除的内容"); return; }
   }
   $("delScope").textContent = delState.tags.length
     ? `标签 ${delState.tags.join("、")}（含子标签）`

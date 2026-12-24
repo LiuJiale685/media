@@ -103,8 +103,11 @@ def _cross_volume_bytes(entries: list[dict], src_root: Path, dst_root: Path) -> 
 # 转移计划
 # --------------------------------------------------------------------------- #
 def build_transfer_plan(src_conn: sqlite3.Connection, src_root, tags,
-                        dst_conn: sqlite3.Connection, dst_root) -> dict:
+                        dst_conn: sqlite3.Connection, dst_root,
+                        shas=None) -> dict:
     """构建转移计划（只读源库/磁盘与目标库记录）。
+
+    tags 与 shas 二选一：tags 按标签（含子标签）取内容，shas 严格按选中内容。
 
     entries: [{sha256, src_rel, dst_rel, name, size, kind, tags, merge}]
              merge=True 表示目标库已有同内容，只合并标签、不复制文件。
@@ -115,18 +118,27 @@ def build_transfer_plan(src_conn: sqlite3.Connection, src_root, tags,
     dst_root = Path(dst_root)
     names = [ml.normalize_tag(t) for t in (tags or [])]
     names = [t for t in dict.fromkeys(names) if t]
-    if not names:
-        raise TransferError("请至少选择一个标签")
+    wanted: list[str] = []
+    for sha in shas or []:
+        s = str(sha or "").strip().lower()
+        if s and s not in wanted:
+            wanted.append(s)
+    if not names and not wanted:
+        raise TransferError("请至少选择一个标签或内容")
 
     src_conn.row_factory = sqlite3.Row
     dst_conn.row_factory = sqlite3.Row
 
     match: dict[str, list[str]] = {}
-    for tag in names:
-        for row in src_conn.execute(
-                "SELECT DISTINCT f.sha256 FROM files f "
-                "JOIN file_tags t ON t.sha256=f.sha256 WHERE t.tag=?", (tag,)):
-            match.setdefault(row[0], []).append(tag)
+    if wanted:
+        for sha in wanted:
+            match.setdefault(sha, [])
+    else:
+        for tag in names:
+            for row in src_conn.execute(
+                    "SELECT DISTINCT f.sha256 FROM files f "
+                    "JOIN file_tags t ON t.sha256=f.sha256 WHERE t.tag=?", (tag,)):
+                match.setdefault(row[0], []).append(tag)
 
     skipped = {"cold": 0, "missing": 0, "text": 0}
     entries: list[dict] = []
