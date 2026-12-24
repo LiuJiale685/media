@@ -84,6 +84,11 @@ VISUAL_MIN_THUMB_EDGE = 32      # 缩略图边长 <32 记 failed（dHash 退化�
 # 置信度（仅展示与「高置信一键处理」，不参与判重）：阈值与一键处理护栏
 VISUAL_CONF_HIGH = 95           # 高置信阈值（页面上「可一键处理」的门槛）
 VISUAL_CONF_MID = 80            # 中置信阈值
+# s_hash 分段公式：dmax <= FLAT 记满分，之后线性衰减到 SCALE 处归零。
+# SCALE 取「生产库跨组 1 分位（20）× 0.8」= 16，让分数表达「离假重复还有多远」。
+VISUAL_HASH_CONF_FLAT = 1       # dmax 0..1 视为同一张图（平台区）
+VISUAL_HASH_CONF_SCALE = 16     # s_hash 衰减到 0 的 dmax
+VISUAL_STRICT_HAMMING = 1       # strict（可一键处理）允许的组内最大 dmax
 VISUAL_AUTO_MAX_MEMBERS = 4     # 一键处理允许的最大单组成员数（防链式聚类误并）
 VISUAL_AUTO_MAX_GROUPS = 200    # 单次一键处理的组数上限（防误操作）
 # 参与视觉判重的 kind：photo/sticker 只比 dHash；video/animation 追加时长/宽高双闸。

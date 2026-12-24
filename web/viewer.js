@@ -444,7 +444,11 @@ function openDetail(item){
     <dt>收藏夹</dt><dd id="mColls"></dd>
     <dt>描述</dt><dd>${escapeHtml(item.caption)||"—"}</dd><dt>消息 ID</dt><dd class="mono">${item.msg_id}</dd>
     ${item.copies>1?`<dt>同一内容</dt><dd>共 ${item.copies} 条消息（下方可逐条查看）</dd>`:""}
-    <dt>相册组</dt><dd class="mono">${item.grouped_id||"—"}</dd><dt>路径</dt><dd class="mono">${escapeHtml(item.path)}</dd>
+    <dt>相册组</dt><dd class="mono">${item.grouped_id||"—"}</dd>
+    <dt>路径</dt><dd class="mono">${escapeHtml(item.path)}
+      <button class="ghost" id="mReveal" style="padding:2px 8px;margin-left:8px"
+        ${(cold||missing||item.kind==="text")?"disabled":""}
+        title="${(cold||missing||item.kind==="text")?"本地没有原文件，无法打开所在目录":"在资源管理器中打开所在目录"}">打开目录</button></dd>
     <dt>SHA256</dt><dd class="mono">${escapeHtml(item.sha256).slice(0,32)}…</dd>
     ${item.url&&!missing?`<dt>原文件</dt><dd><a href="${item.url}" target="_blank">在新标签页打开</a></dd>`:""}
     ${item.kind!=="text"?`<dt>本地</dt><dd>${cold?`<span class="pill warn">已归档（${escapeHtml(item.archive_id||"") }）</span>`:(missing?'<span class="pill warn">缺失（缩略图仍可见）</span>':'在位')}</dd>`:""}
@@ -456,6 +460,8 @@ function openDetail(item){
   $("mTagInput").value="";
   const mRestore=$("mRestore");
   if(mRestore) mRestore.onclick=()=>restoreFiles([item]);
+  const mReveal=$("mReveal");
+  if(mReveal) mReveal.onclick=()=>revealInFolder(item);
   $("modal").showModal();
   renderGroupPanel(item);
   const mp=$("mPhoto");
@@ -471,6 +477,19 @@ function openDetail(item){
       window.open("/photo.html?"+p, "_blank");
     };
   }
+}
+
+/* ---------------- 在资源管理器中打开所在目录（仅本机可用） ---------------- */
+async function revealInFolder(item){
+  if(!item.path){ toast("该条目没有文件路径"); return; }
+  try{
+    const r=await fetch("/api/reveal",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({library_id:item.library_id, path:item.path})});
+    const d=await r.json();
+    if(!d.ok){ toast(d.error||"打开目录失败",4000); return; }
+    toast(d.selected?"已在资源管理器中定位文件":"原文件不在位，已打开所在目录");
+  }catch(e){ toast("打开目录失败"); }
 }
 
 /* ---------------- 冷归档还原（方案 7.2） ---------------- */

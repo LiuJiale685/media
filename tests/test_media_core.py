@@ -2311,11 +2311,13 @@ class VisualDedupTest(unittest.TestCase):
         self.assertEqual(g["trashed_count"], 0)
 
     def test_confidence_levels(self):
-        # 距离 0 + 同尺寸 → 高；距离 1 → 中；尺寸比 0.4 → 不给高
+        # 分段公式：dmax 0–1 是平台区（同一张图）→ 高；dmax 2 → 95 分但 strict 限 1 bit 不给高；
+        # 尺寸比 0.4 → 分数掉到 mid，也不给高
         cases = [
             (1, bytes(8), bytes(8), 1000, 1000),
             (2, bytes(8), bytes([0, 0, 0, 0, 0, 0, 0, 1]), 1000, 1000),
-            (3, bytes(8), bytes(8), 1000, 2500),
+            (3, bytes(8), bytes([0, 0, 0, 0, 0, 0, 0, 3]), 1000, 1000),
+            (4, bytes(8), bytes(8), 1000, 2500),
         ]
         for gid, sig1, sig2, sz1, sz2 in cases:
             for i, (sig, size) in enumerate(((sig1, sz1), (sig2, sz2))):
@@ -2333,8 +2335,11 @@ class VisualDedupTest(unittest.TestCase):
         conf = {g["group_id"]: g for g in d["groups"]}
         self.assertEqual(conf[1]["conf_level"], "high")
         self.assertEqual(conf[1]["confidence"], 100)
-        self.assertLess(conf[2]["confidence"], 95)      # 差 1 bit 不给高置信
-        self.assertNotEqual(conf[3]["conf_level"], "high")  # 尺寸差 2.5 倍不给高
+        self.assertEqual(conf[2]["conf_level"], "high")   # dmax=1 落在平台区
+        self.assertEqual(conf[2]["confidence"], 100)
+        self.assertEqual(conf[3]["conf_level"], "mid")    # dmax=2：95 分但 strict 不过
+        self.assertEqual(conf[3]["confidence"], 95)
+        self.assertNotEqual(conf[4]["conf_level"], "high")  # 尺寸差 2.5 倍不给高
         self.assertEqual(d["groups"][0]["conf_reasons"][0].split("=")[0], "hamming")
 
     def test_visual_groups_order_by_confidence(self):

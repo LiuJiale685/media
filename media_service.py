@@ -1555,6 +1555,37 @@ def pick_folder() -> str:
     return str(p) if p.is_dir() else ""
 
 
+def reveal_file(lib: dict, rel_path: str) -> dict:
+    """在资源管理器里定位库内文件；文件不存在时退化为打开其父目录。
+
+    只接受库目录内的相对路径，越界（.. / 绝对路径）一律拒绝。
+    """
+    raw = str(rel_path or "").strip()
+    if not raw:
+        raise ValueError("缺少文件路径")
+    rel = Path(raw.replace("\\", "/"))
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError("文件路径不合法")
+    root = ml.library_out_dir(lib).resolve()
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise ValueError("文件路径不合法")
+    if not target.exists():
+        parent = target.parent
+        while not parent.exists() and parent != root and root in parent.parents:
+            parent = parent.parent
+        if not parent.exists():
+            raise ValueError("目录不存在")
+        os.startfile(str(parent))
+        return {"path": str(parent), "selected": False}
+    # explorer /select 会打开父目录并选中文件（Windows 专用）
+    import subprocess
+    subprocess.Popen(["explorer", "/select,", str(target)])
+    return {"path": str(target), "selected": True}
+
+
 def _job_busy() -> str | None:
     """归档/还原/迁移类任务的互斥检查：返回占用提示，空闲返回 None。
 
@@ -2178,7 +2209,10 @@ def _visual_confidence(members: list[dict]) -> tuple[int, str, list[str]]:
     ratio = (min(sizes) / max(sizes)) if len(sizes) == len(members) and max(sizes) > 0 else 0.0
     reasons.append(f"size_ratio={ratio:.2f}")
 
-    s_hash = max(0.0, 1.0 - dmax / ml.VISUAL_HAMMING_MAX)
+    # 分段公式（方案 A）：dmax 落在平台区记满分，之后按「跨组下沿」比例衰减，
+    # 不再把判重阈值 VISUAL_HAMMING_MAX 当分母（否则阈值边缘必然 0 分）。
+    flat, scale = ml.VISUAL_HASH_CONF_FLAT, ml.VISUAL_HASH_CONF_SCALE
+    s_hash = 1.0 if dmax <= flat else max(0.0, 1.0 - (dmax - flat) / (scale - flat))
     s_size = 0.0 if ratio <= 0 else max(
         0.0, 1.0 - min(1.0, abs(math.log(ratio)) / math.log(ml.VISUAL_SIZE_RATIO_MAX)))
 
@@ -2193,10 +2227,10 @@ def _visual_confidence(members: list[dict]) -> tuple[int, str, list[str]]:
         if len(res) > 1:
             return 60, "low", reasons + ["res_mismatch"]
         conf = 100.0 * (0.65 * s_hash + 0.15 * s_size + 0.20 * s_dur)
-        strict = dmax == 0 and ratio >= 0.95 and delta <= ml.VISUAL_DURATION_TOL / 2
+        strict = dmax <= ml.VISUAL_STRICT_HAMMING and ratio >= 0.95 and delta <= ml.VISUAL_DURATION_TOL / 2
     else:
         conf = 100.0 * (0.80 * s_hash + 0.20 * s_size)
-        strict = dmax == 0 and ratio >= 0.95
+        strict = dmax <= ml.VISUAL_STRICT_HAMMING and ratio >= 0.95
 
     score = int(round(max(0.0, min(100.0, conf))))
     if len(members) > ml.VISUAL_AUTO_MAX_MEMBERS:
@@ -4165,6 +4199,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             start_telegram_ingest(source_str, lib)
             self.send_json({"ok": True, "started": True, "source_dir": source_str})
+            return
+        if path == "/api/reveal":
+            # 只对本机开放：接口会在服务器所在机器上弹出资源管理器窗口
+            if self._client() not in ("127.0.0.1", "::1"):
+                self.send_error_json("只能在运行服务的本机上打开目录", 403)
+                return
+            body = self.read_json()
+            if (body.get("library_id") or "") == "all":
+                self.send_error_json("聚合视图下请先选择单个媒体库")
+                return
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            try:
+                result = reveal_file(lib, body.get("path") or "")
+            except ValueError as exc:
+                self.send_error_json(str(exc))
+                return
+            except OSError as exc:
+                self.send_error_json(f"打开目录失败：{exc}", 500)
+                return
+            self.send_json({"ok": True, **result})
             return
         if path == "/api/collections/create":
             body = self.read_json()
