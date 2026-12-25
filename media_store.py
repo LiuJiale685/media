@@ -236,6 +236,21 @@ CREATE TABLE IF NOT EXISTS visual_sigs (
 );
 """
 
+# 缩略图判色缓存（B 库 only，方案见 .trae/documents/缩略图体检方案.md §3.0）。
+# 按 (sha256, thumb_mtime, thumb_size) 记住判色结论：缩略图重抽后 mtime/size 变化，
+# 缓存自动失效，无需主动清理。纯加速层：读写失败一律退回重新判色，不影响正确性。
+THUMB_CHECKS_DDL = """
+CREATE TABLE IF NOT EXISTS thumb_checks (
+    sha256      TEXT PRIMARY KEY,
+    thumb_mtime REAL NOT NULL,
+    thumb_size  INTEGER NOT NULL,
+    state       TEXT NOT NULL,      -- solid / ok / na
+    mean        REAL,
+    diag        TEXT,
+    checked_at  TEXT
+);
+"""
+
 DUP_GROUPS_DDL = """
 CREATE TABLE IF NOT EXISTS dup_groups (
     scan_id    TEXT,
@@ -310,8 +325,8 @@ CREATE TABLE IF NOT EXISTS file_tags (
 );
 CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag);
 """ + COLLECTIONS_DDL + _DELETED_MESSAGES_DDL + TAG_VERSIONS_DDL + TAG_ALIASES_DDL \
-    + VISUAL_SIGS_DDL + DUP_GROUPS_DDL + DUP_DECISIONS_DDL + DUP_IGNORED_DDL \
-    + DUP_EXCLUDED_DDL + DUP_TAG_MERGES_DDL
+    + VISUAL_SIGS_DDL + THUMB_CHECKS_DDL + DUP_GROUPS_DDL + DUP_DECISIONS_DDL \
+    + DUP_IGNORED_DDL + DUP_EXCLUDED_DDL + DUP_TAG_MERGES_DDL
 
 
 # 兼容别名：老调用方/单测仍用 SCHEMA（= B 全量）。新代码请用 A_SCHEMA / B_SCHEMA。

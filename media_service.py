@@ -1643,9 +1643,11 @@ def _job_busy() -> str | None:
     if VISUAL_JOB.running:
         return "视觉判重扫描正在进行中，请等它结束"
     if DARK_THUMB_JOB.running:
-        return "缩略图体检正在进行中，请等它结束"
+        return "重抽纯色缩略图正在进行中，请等它结束"
     if THUMB_REPAIR_JOB.running:
         return "补缩略图任务正在进行中，请等它结束"
+    if THUMB_ORPHAN_JOB.running:
+        return "清理冗余缩略图正在进行中，请等它结束"
     if EXPORT_JOB.running:
         return "导出任务正在进行中，请等它结束"
     if DELETE_JOB.running:
@@ -1706,7 +1708,7 @@ VISUAL_JOB = VisualJob()
 
 
 class DarkThumbJob(ArchiveJob):
-    """黑图缩略图体检后台任务（方案 docs/plans/黑图缩略图修复方案.md §4）。"""
+    """重抽纯色缩略图后台任务（方案 .trae/documents/缩略图体检方案.md）。"""
 
     def update(self, name: str, payload: dict) -> None:
         with self.lock:
@@ -1714,18 +1716,18 @@ class DarkThumbJob(ArchiveJob):
                 total = payload.get("total", 0) or 0
                 done = payload.get("done", 0)
                 self.progress = dict(payload)
-                self.message = f"体检缩略图 {done}/{total}"
+                self.message = f"重抽纯色缩略图 {done}/{total}"
             elif name == "done":
                 self.progress = {}
                 self.summary = payload
                 if not payload.get("ffmpeg"):
-                    self.message = "未检测到 ffmpeg，无法体检缩略图"
+                    self.message = "未检测到 ffmpeg，无法重抽纯色缩略图"
                 else:
-                    self.message = (f"体检完成：检查 {payload.get('checked', 0)} 个，"
-                                    f"黑图 {payload.get('dark', 0)} 个，"
+                    self.message = (f"重抽完成：检查 {payload.get('checked', 0)} 个，"
+                                    f"纯色 {payload.get('solid', 0)} 个，"
                                     f"修好 {payload.get('fixed', 0)} 个")
 
-    def begin(self, message: str = "缩略图体检进行中...") -> None:
+    def begin(self, message: str = "重抽纯色缩略图进行中...") -> None:
         with self.lock:
             self.status = "running"
             self.message = message
@@ -1771,6 +1773,36 @@ class ThumbRepairJob(ArchiveJob):
 
 
 THUMB_REPAIR_JOB = ThumbRepairJob()
+
+
+class ThumbOrphanJob(ArchiveJob):
+    """清理冗余缩略图后台任务：把 .thumbs 下不被 B 库引用的缩略图移入回收站。"""
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "progress":
+                total = payload.get("total", 0) or 0
+                done = payload.get("done", 0)
+                self.progress = dict(payload)
+                self.message = f"清理冗余缩略图 {done}/{total}"
+            elif name == "done":
+                self.progress = {}
+                self.summary = payload
+                self.message = (f"清理完成：移入回收站 {payload.get('moved', 0)} 个，"
+                                f"失败 {len(payload.get('failed') or [])} 个")
+
+    def begin(self, message: str = "清理冗余缩略图进行中...") -> None:
+        with self.lock:
+            self.status = "running"
+            self.message = message
+            self.error = None
+            self.progress = {}
+            self.summary = None
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.finished_at = None
+
+
+THUMB_ORPHAN_JOB = ThumbOrphanJob()
 
 
 # --------------------------------------------------------------------------- #
@@ -2159,6 +2191,36 @@ def run_thumb_repair(lib: dict) -> None:
             THUMB_REPAIR_JOB.finish()
         except Exception as exc:
             THUMB_REPAIR_JOB.finish(str(exc))
+        finally:
+            conn.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def run_orphan_purge(lib: dict, dry_run: bool = False) -> None:
+    """清理冗余缩略图。dry_run 时同步执行并直接返回统计（不启线程）。"""
+    import thumbs
+
+    lib_root = Path(ml.library_out_dir(lib))
+    if dry_run:
+        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        try:
+            return thumbs.orphan_thumbs(lib_root, conn)
+        finally:
+            conn.close()
+
+    THUMB_ORPHAN_JOB.begin()
+
+    def worker():
+        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        try:
+            summary = thumbs.purge_orphan_thumbs(lib_root, conn,
+                                                 emit=THUMB_ORPHAN_JOB.update)
+            with THUMB_ORPHAN_JOB.lock:
+                THUMB_ORPHAN_JOB.summary = summary
+            THUMB_ORPHAN_JOB.finish()
+        except Exception as exc:
+            THUMB_ORPHAN_JOB.finish(str(exc))
         finally:
             conn.close()
 
@@ -3461,6 +3523,7 @@ class Handler(BaseHTTPRequestHandler):
                 "visual": VISUAL_JOB.snapshot(),
                 "dark_thumbs": DARK_THUMB_JOB.snapshot(),
                 "thumb_repair": THUMB_REPAIR_JOB.snapshot(),
+                "thumb_orphan": THUMB_ORPHAN_JOB.snapshot(),
                 "export": EXPORT_JOB.snapshot(),
                 "delete": DELETE_JOB.snapshot(),
                 "transfer": TRANSFER_JOB.snapshot(),
@@ -3506,6 +3569,7 @@ class Handler(BaseHTTPRequestHandler):
                 "restore_job": RESTORE_JOB.snapshot(),
                 "dark_thumbs": DARK_THUMB_JOB.snapshot(),
                 "thumb_repair": THUMB_REPAIR_JOB.snapshot(),
+                "thumb_orphan": THUMB_ORPHAN_JOB.snapshot(),
                 "staging": staging,
                 "archives": archives,
                 "restore_cache": cache,
@@ -3954,6 +4018,41 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json("该媒体库目录不可用（离线？）")
                 return
             run_thumb_repair(lib)
+            self.send_json({"ok": True, "started": True})
+            return
+        if path == "/api/thumbs/orphan/scan":
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            if not ml.library_out_dir(lib).exists():
+                self.send_error_json("该媒体库目录不可用（离线？）")
+                return
+            found = run_orphan_purge(lib, dry_run=True)
+            self.send_json({"ok": True, "count": found["count"],
+                            "bytes": found["bytes"],
+                            "skipped_recent": found["skipped_recent"]})
+            return
+        if path == "/api/thumbs/orphan/purge":
+            busy = _job_busy()
+            if busy:
+                self.send_error_json(busy, 409)
+                return
+            body = self.read_json()
+            lib = self._lib_from_body(body)
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            if not ml.library_out_dir(lib).exists():
+                self.send_error_json("该媒体库目录不可用（离线？）")
+                return
+            try:
+                ml.require_send2trash()   # 缺依赖直接 400，一个文件都不动
+            except ml.DependencyError as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            run_orphan_purge(lib)
             self.send_json({"ok": True, "started": True})
             return
         if path == "/api/visual/apply":

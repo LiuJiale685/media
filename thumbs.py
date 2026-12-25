@@ -21,7 +21,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from contracts_media import THUMBS_DIR_NAME, thumb_file
+from contracts_media import THUMBS_DIR_NAME, THUMB_SUFFIX, thumb_file
 
 # files.thumb_state
 THUMB_OK = "ok"            # 有图（磁盘上确实有文件）
@@ -61,13 +61,21 @@ THUMB_JPEG_QUALITY = 80
 # 放宽到 5 亿；draft() 会先降采样再解码，内存不会真的按全尺寸分配。
 PILLOW_MAX_PIXELS = 500_000_000
 
-# 黑图体检（方案 docs/plans/黑图缩略图修复方案.md §3.1）：阈值写死，不进 config
-DARK_MEAN_MAX = 12                              # 32x32 灰度均值上限
-DARK_STD_MAX = 4                                # 灰度标准差上限
+# 纯色缩略图体检（方案 .trae/documents/缩略图体检方案.md §2）：阈值写死，不进 config。
+# 判据只看 32x32 灰度的标准差：低于 SOLID_STD_MAX 即视为「趋近纯色」（黑/白/单色/灰屏/绿幕），
+# mean 只做「暗系 / 亮系」分类标签，不参与判定。
+SOLID_STD_MAX = 8                               # 灰度标准差上限：低于此值视为趋近纯色
+SOLID_CLASSIFY_MEAN = 128                       # mean 低于此值归「暗系」，否则「亮系」（仅标签）
+DARK_MEAN_MAX = 12                              # 保留常量：仅供旧调用与文案，不参与判定
+DARK_STD_MAX = 4                                # 保留常量：旧口径，已不参与判定
 DARK_CHECK_KINDS = ("video", "animation")       # 只修视频类
 DARK_SEEK_FRACTIONS = (0.10, 0.25, 0.50)        # 依次尝试的取帧点（按时长比例）
 LUMA_EDGE = 32                                  # 亮度判定用的缩略尺寸
 _LUMA_BYTES = LUMA_EDGE * LUMA_EDGE
+
+# 冗余缩略图（孤儿）保护窗口：最近 10 分钟内写入的 .thumb 一律不算孤儿，
+# 避让「导入中 thumb 已落盘、B 行尚未提交」的窗口期（导入不走 _job_busy）。
+ORPHAN_MIN_AGE_SECONDS = 600
 
 # 进程调用入口（单独一层，便于测试替换）。故意不直接用 subprocess.run：
 # 归档测试会 mock subprocess.run 来伪造 bz.exe，那样会连带把抽帧也一起假掉。
@@ -171,14 +179,52 @@ def luma_stats(path: Path, *, ffmpeg: Path) -> tuple[float, float] | None:
     return mean, var ** 0.5
 
 
-def is_dark_thumb(path: Path, *, ffmpeg: Path) -> tuple[bool, str]:
-    """→ (是否黑图, 诊断串 'mean=3.2;std=1.1')。读数失败返回 (False,'luma_na')，绝不误杀。"""
+def judge_thumb(path: Path, *, ffmpeg: Path) -> tuple[str, float | None, str]:
+    """判缩略图是否趋近纯色 → (state, mean, diag)。state ∈ {"solid","ok","na"}。
+
+    只按标准差判：32x32 灰度没有起伏（std < SOLID_STD_MAX）即纯色，mean 任意值都算，
+    覆盖黑场、白闪、纯色封面、灰屏、绿幕等整类坏图。mean 返回给调用方做「暗系/亮系」标签。
+    na = 读数失败（解码失败/无 ffmpeg 输出），绝不误判为纯色。
+    """
     stats = luma_stats(path, ffmpeg=ffmpeg)
     if stats is None:
-        return False, "luma_na"
+        return "na", None, "luma_na"
     mean, std = stats
     diag = f"mean={mean:.1f};std={std:.1f}"
-    return (mean < DARK_MEAN_MAX and std < DARK_STD_MAX), diag
+    return ("solid" if std < SOLID_STD_MAX else "ok"), mean, diag
+
+
+def thumb_check_cached(conn, sha: str, thumb_mtime: float,
+                       thumb_size: int) -> tuple | None:
+    """查判色缓存：mtime 与 size 全等才返回 (state, mean, diag)，否则 None。
+
+    缓存是纯加速层：表缺失/读失败一律返回 None，静默退回「重新判色」。
+    """
+    try:
+        row = conn.execute(
+            "SELECT state, mean, diag FROM thumb_checks "
+            "WHERE sha256=? AND thumb_mtime=? AND thumb_size=?",
+            (sha, float(thumb_mtime), int(thumb_size))).fetchone()
+    except Exception:
+        return None
+    return (row[0], row[1], row[2]) if row else None
+
+
+def record_thumb_check(conn, sha: str, thumb_mtime: float, thumb_size: int,
+                       state: str, mean: float | None, diag: str) -> None:
+    """写判色缓存（UPSERT）。失败吞掉——记账失败不阻断主流程。"""
+    try:
+        conn.execute(
+            "INSERT INTO thumb_checks "
+            "(sha256, thumb_mtime, thumb_size, state, mean, diag, checked_at) "
+            "VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(sha256) DO UPDATE SET thumb_mtime=excluded.thumb_mtime, "
+            "thumb_size=excluded.thumb_size, state=excluded.state, "
+            "mean=excluded.mean, diag=excluded.diag, checked_at=excluded.checked_at",
+            (sha, float(thumb_mtime), int(thumb_size), state, mean, diag,
+             time.strftime("%Y-%m-%dT%H:%M:%S")))
+    except Exception:
+        pass
 
 
 def _dark_seeks(duration: float | None) -> list[float]:
@@ -325,17 +371,18 @@ def _pillow_extract(src: Path, dest: Path) -> tuple[bool, str]:
 def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
                   cfg: dict | None = None, ffmpeg: Path | None = None,
                   timeout: float = EXTRACT_TIMEOUT,
-                  reject_dark: bool = False) -> tuple[bool, str]:
+                  reject_solid: bool = False) -> tuple[bool, str]:
     """从 src 抽一帧存成 dest（JPEG）。返回 (成功, 失败原因)。
 
-    失败原因取值：no_ffmpeg / no_pillow / no_pdf_backend / file_missing / decode_failed / timeout / dark。
+    失败原因取值：no_ffmpeg / no_pillow / no_pdf_backend / file_missing / decode_failed / timeout / solid。
     先写 .tmp 再原子替换，避免留下半张图。
 
     分流：静态图片（STATIC_IMAGE_SUFFIXES）走 Pillow，PDF 走首页渲染（pypdfium2/PyMuPDF），
     视频/动图走 ffmpeg。Pillow 只是可选依赖，缺了就整条回落到 ffmpeg，不至于图片全没图。
 
-    reject_dark=True：候选取帧点扩为 10%/25%/50% 时长 + 首帧，逐点抽到同一个 tmp
-    文件再判亮度，通过才落盘；全部候选点都暗 → 返回 (False, "dark")，磁盘不新增文件。
+    reject_solid=True：候选取帧点扩为 10%/25%/50% 时长 + 首帧，逐点抽到同一个 tmp
+    文件再判纯色，通过才落盘；全部候选点都趋近纯色 → 返回 (False, "solid:<diag>")，
+    磁盘不新增文件。判据与体检共用 judge_thumb，保证「体检判纯色、重抽也拒纯色」同一把尺。
     """
     src = Path(src)
     dest = Path(dest)
@@ -359,7 +406,7 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
     if exe is None:
         return False, "no_ffmpeg"
     tmp = dest.with_name(dest.name + ".tmp")
-    if reject_dark:
+    if reject_solid:
         seeks = _dark_seeks(duration)
     else:
         seeks = [thumb_time_seconds(duration)]
@@ -379,11 +426,11 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
             _unlink_quietly(tmp)
             break
         if proc.returncode == 0 and _looks_like_image(tmp):
-            if reject_dark:
-                dark, diag = is_dark_thumb(tmp, ffmpeg=exe)
-                if dark:
-                    # 保留诊断串，供 ensure_thumbs 记 dark:mean=…;std=…
-                    last = f"dark:{diag}"
+            if reject_solid:
+                state, _mean, diag = judge_thumb(tmp, ffmpeg=exe)
+                if state == "solid":
+                    # 保留诊断串，供体检/门禁记 solid:mean=…;std=…
+                    last = f"solid:{diag}"
                     continue  # 同一个 tmp 文件，下一个候选点直接覆盖
             os.replace(tmp, dest)
             return True, ""
@@ -629,7 +676,7 @@ def ensure_thumbs(library_root: Path, conn, entries: list[dict], *,
             errs.append("l1=engine_unavailable")
 
         # L2：本地抽帧（此刻原文件还在本地，是最后一次机会）
-        dark_reason = None
+        solid_reason = None
         if sha not in fixed:
             kind, duration, rel = kinds.get(sha, (None, None, None))
             src_path = (root / rel) if rel else None
@@ -641,13 +688,13 @@ def ensure_thumbs(library_root: Path, conn, entries: list[dict], *,
                 ok, reason = extract_frame(src_path,
                                             thumb_file(root / THUMBS_DIR_NAME, sha),
                                             duration=duration, cfg=cfg, ffmpeg=ffmpeg,
-                                            reject_dark=kind in DARK_CHECK_KINDS)
+                                            reject_solid=kind in DARK_CHECK_KINDS)
                 if ok:
                     fixed[sha] = SRC_LOCAL
                 else:
                     errs.append(f"l2={reason}")
-                    if reason.startswith("dark"):
-                        dark_reason = reason
+                    if reason.startswith("solid"):
+                        solid_reason = reason
 
         if sha in fixed:
             record_thumb(conn, [sha], THUMB_OK, fixed[sha], None)
@@ -655,9 +702,9 @@ def ensure_thumbs(library_root: Path, conn, entries: list[dict], *,
                 invalidate_visual_sig(conn, [sha])  # 换过图，旧指纹作废
             report[fixed[sha]] += 1
         else:
-            # 黑帧记 missing：原文件还在本地，下次归档/还原继续尝试重抽。
-            if dark_reason is not None:
-                record_thumb(conn, [sha], THUMB_MISSING, None, dark_reason)
+            # 纯色记 missing：原文件还在本地，下次归档/还原继续尝试重抽。
+            if solid_reason is not None:
+                record_thumb(conn, [sha], THUMB_MISSING, None, solid_reason)
             else:
                 record_thumb(conn, [sha], THUMB_FAILED, None, ";".join(errs))
             errors[sha] = errs
@@ -758,69 +805,164 @@ def _dark_candidate_rows(conn, since: str | None, until: str | None) -> list[dic
     return out
 
 
-def scan_dark_thumbs(library_root, conn, cfg: dict | None = None, *, since=None,
-                     until=None, emit=None) -> dict:
-    """按日期范围扫描视频类缩略图 → 判黑 → 重抽修复 → 记账（CLI/Web 共用）。
+# --------------------------------------------------------------------------- #
+# 纯色缩略图体检（方案 .trae/documents/缩略图体检方案.md）
+# --------------------------------------------------------------------------- #
+def _solid_bucket(mean: float) -> str:
+    """按 mean 分桶（每 10 一档），仅用于前端展示纯色图的亮度分布。"""
+    bucket = int(mean // 10 * 10)
+    return f"{bucket}-{bucket + 10}"
 
-    since / until 为 YYYY-MM-DD；until 含当天整日（复用 contracts_media.date_bounds
-    的调用方约定）。两者都为空即全量。
+
+def find_solid_thumbs(library_root, conn, cfg: dict | None = None, *, since=None,
+                      until=None, emit=None) -> dict:
+    """只读判定：扫视频类缩略图 → 判纯色 → 分桶/样本，不抽帧、不记账、不删指纹。
+
+    判色经 §3.0 缓存：`mtime+size` 与上次一致直接复用结论，跳过 ffmpeg。
+    items 为全量纯色条目，供 repair_solid_thumbs 一次流程内直接复用（不重复判色）。
     """
     emit = emit or (lambda name, payload: None)
     root = Path(library_root)
     ffmpeg = find_ffmpeg(cfg)
-    summary = {"checked": 0, "dark": 0, "fixed": 0, "no_source": 0, "failed": 0,
-               "by_kind": {}, "buckets": {}, "samples": [], "ffmpeg": bool(ffmpeg)}
+    summary = {"ffmpeg": bool(ffmpeg), "candidates": 0, "checked": 0, "solid": 0,
+               "dark": 0, "bright": 0, "skipped_cached": 0, "judged": 0,
+               "buckets": {}, "samples": [], "items": []}
     if ffmpeg is None:
-        emit("done", summary)
         return summary
 
     rows = _dark_candidate_rows(conn, since, until)
     total = len(rows)
     emit("progress", {"done": 0, "total": total, "fixed": 0, "failed": 0})
 
-    done = 0
-    for row in rows:
-        checked = False
+    for done, row in enumerate(rows, 1):
         sha = row["sha256"]
         thumb = thumb_file(root / THUMBS_DIR_NAME, sha)
         if thumb.is_file():
-            checked = True
-            summary["checked"] += 1
-            stats = luma_stats(thumb, ffmpeg=ffmpeg)
-            if stats is not None:
-                mean, std = stats
-                dark = mean < DARK_MEAN_MAX and std < DARK_STD_MAX
-                diag = f"mean={mean:.1f};std={std:.1f}"
+            summary["candidates"] += 1
+            try:
+                st = thumb.stat()
+                mtime, size = st.st_mtime, st.st_size
+            except OSError:
+                mtime, size = None, None
+            cached = (thumb_check_cached(conn, sha, mtime, size)
+                      if mtime is not None else None)
+            if cached is not None:
+                state, mean, diag = cached
+                summary["skipped_cached"] += 1
             else:
-                dark, diag = False, "luma_na"   # 读数失败绝不误杀
-            if dark:
+                state, mean, diag = judge_thumb(thumb, ffmpeg=ffmpeg)
+                summary["judged"] += 1
+                if mtime is not None:
+                    record_thumb_check(conn, sha, mtime, size, state, mean, diag)
+            if state == "na":
+                continue
+            summary["checked"] += 1
+            if state != "solid":
+                continue
+            summary["solid"] += 1
+            if mean is not None and mean < SOLID_CLASSIFY_MEAN:
                 summary["dark"] += 1
-                bucket = int(stats[0] // 10 * 10)  # 均值分布：确认黑图是独立一簇
-                key = f"{bucket}-{bucket + 10}"
+            else:
+                summary["bright"] += 1
+            if mean is not None:
+                key = _solid_bucket(mean)
                 summary["buckets"][key] = summary["buckets"].get(key, 0) + 1
-                if len(summary["samples"]) < 20:
-                    summary["samples"].append({"sha256": sha, "kind": row["kind"],
-                                               "diag": diag})
-                rel = row["path"]
-                src = (root / rel) if rel else None
-                if src is not None and src.is_file():
-                    ok, reason = extract_frame(
-                        src, thumb, duration=row["duration"], cfg=cfg,
-                        ffmpeg=ffmpeg, reject_dark=True)
-                    if ok:
-                        record_thumb(conn, [sha], THUMB_OK, SRC_LOCAL, None)
-                        invalidate_visual_sig(conn, [sha])
-                        summary["fixed"] += 1
-                    else:
-                        record_thumb(conn, [sha], THUMB_MISSING, None, reason or "dark")
-                        summary["failed"] += 1
-                else:
-                    record_thumb(conn, [sha], THUMB_FAILED, None, "dark:no_source")
-                    summary["no_source"] += 1
-        if checked:
-            key = row["kind"] or "video"
-            summary["by_kind"][key] = summary["by_kind"].get(key, 0) + 1
-        done += 1
+            if len(summary["samples"]) < 20:
+                summary["samples"].append({"sha256": sha, "kind": row["kind"],
+                                           "diag": diag, "mean": mean})
+            summary["items"].append({"sha256": sha, "kind": row["kind"], "mean": mean,
+                                     "diag": diag, "duration": row["duration"],
+                                     "path": row["path"], "thumb_mtime": mtime})
+        if done % 20 == 0 or done == total:
+            try:
+                conn.commit()   # 判色缓存及时落盘，中断也不白判
+            except Exception:
+                pass
+            emit("progress", {"done": done, "total": total, "fixed": 0, "failed": 0})
+
+    try:
+        conn.commit()
+    except Exception:
+        pass
+    return summary
+
+
+def _known_solid_failed(conn, shas) -> set[str]:
+    """已有 `thumb_state='failed' AND thumb_error LIKE 'solid:%'` 的 sha（缩略图未变则跳过）。"""
+    shas = [s for s in dict.fromkeys(shas or []) if s]
+    out: set[str] = set()
+    try:
+        for start in range(0, len(shas), 500):
+            chunk = shas[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for sha, in conn.execute(
+                    f"SELECT sha256 FROM files WHERE sha256 IN ({marks}) "
+                    "AND thumb_state='failed' AND thumb_error LIKE 'solid:%'", chunk):
+                out.add(sha)
+    except Exception:
+        return out
+    return out
+
+
+def repair_solid_thumbs(library_root, conn, cfg: dict | None = None, *, since=None,
+                        until=None, emit=None) -> dict:
+    """扫 + 修：一次判色（复用 find_solid_thumbs 的 items）→ 当场重抽坏的 → 记账。
+
+    已知结论为「全候选点纯色」且缩略图未变的条目直接跳过（不再白抽），
+    避免纯色视频每轮都重判又重抽。
+    """
+    emit = emit or (lambda name, payload: None)
+    root = Path(library_root)
+    ffmpeg = find_ffmpeg(cfg)
+    summary = {"checked": 0, "solid": 0, "dark": 0, "bright": 0, "fixed": 0,
+               "failed": 0, "no_source": 0, "skipped_cached": 0, "judged": 0,
+               "skipped_known": 0, "by_kind": {}, "buckets": {}, "samples": [],
+               "ffmpeg": bool(ffmpeg)}
+    if ffmpeg is None:
+        emit("done", summary)
+        return summary
+
+    found = find_solid_thumbs(root, conn, cfg, since=since, until=until, emit=emit)
+    for key in ("checked", "solid", "dark", "bright", "skipped_cached", "judged",
+                "buckets", "samples"):
+        summary[key] = found[key]
+
+    items = found["items"]
+    known = _known_solid_failed(conn, [it["sha256"] for it in items])
+    total = len(items)
+    emit("progress", {"done": 0, "total": total, "fixed": 0, "failed": 0})
+
+    for done, item in enumerate(items, 1):
+        sha, kind = item["sha256"], item["kind"] or "video"
+        summary["by_kind"][kind] = summary["by_kind"].get(kind, 0) + 1
+        thumb = thumb_file(root / THUMBS_DIR_NAME, sha)
+        # 已确认「全候选点纯色」且图上没变 → 跳过，不再发起抽帧
+        if sha in known:
+            try:
+                if thumb.stat().st_mtime == item["thumb_mtime"]:
+                    summary["skipped_known"] += 1
+                    continue
+            except OSError:
+                pass
+        rel = item["path"]
+        src = (root / rel) if rel else None
+        if src is None or not src.is_file():
+            record_thumb(conn, [sha], THUMB_FAILED, None, "solid:no_source")
+            summary["no_source"] += 1
+        else:
+            ok, reason = extract_frame(src, thumb, duration=item["duration"], cfg=cfg,
+                                       ffmpeg=ffmpeg, reject_solid=True)
+            if ok:
+                record_thumb(conn, [sha], THUMB_OK, SRC_LOCAL, None)
+                invalidate_visual_sig(conn, [sha])
+                summary["fixed"] += 1
+            elif reason.startswith("solid"):
+                # 记 failed 是有意的：配合上面的跳过规则，下一轮不再为它抽帧
+                record_thumb(conn, [sha], THUMB_FAILED, None, "solid:all_candidates")
+                summary["failed"] += 1
+            else:
+                record_thumb(conn, [sha], THUMB_MISSING, None, reason or "decode_failed")
+                summary["failed"] += 1
         if done % 20 == 0 or done == total:
             try:
                 conn.commit()
@@ -833,5 +975,78 @@ def scan_dark_thumbs(library_root, conn, cfg: dict | None = None, *, since=None,
         conn.commit()
     except Exception:
         pass
+    emit("done", json.loads(json.dumps(summary, default=str)))
+    return summary
+
+
+def scan_dark_thumbs(library_root, conn, cfg: dict | None = None, *, since=None,
+                     until=None, emit=None) -> dict:
+    """旧名保留为别名：判据已从「纯黑」放宽到「趋近纯色」，返回字段是 repair 的超集。"""
+    return repair_solid_thumbs(library_root, conn, cfg, since=since, until=until,
+                               emit=emit)
+
+
+# --------------------------------------------------------------------------- #
+# 冗余缩略图（孤儿）：B 库没有该 sha 的 .thumb
+# --------------------------------------------------------------------------- #
+def orphan_thumbs(library_root, conn, *, min_age: float = ORPHAN_MIN_AGE_SECONDS) -> dict:
+    """列出 .thumbs 下不被 B 库任何内容引用的缩略图（只读，不动文件）。
+
+    白名单取 `SELECT DISTINCT sha256 FROM files`，**不按 state 过滤**：
+    冷归档（cold）与视觉判重隐藏/trashed 的缩略图都保留，只有真正无引用的才算孤儿。
+    min_age 内的新文件记入 skipped_recent，避让导入进行中的写入窗口。
+    """
+    root = Path(library_root)
+    thumbs_dir = root / THUMBS_DIR_NAME
+    out = {"count": 0, "bytes": 0, "skipped_recent": 0, "items": []}
+    if not thumbs_dir.is_dir():
+        return out
+    try:
+        known = {r[0] for r in conn.execute("SELECT DISTINCT sha256 FROM files")
+                 if r[0]}
+    except Exception:
+        return out
+
+    now = time.time()
+    for fp in thumbs_dir.glob(f"*{THUMB_SUFFIX}"):
+        if not fp.is_file():
+            continue
+        sha = fp.name[:-len(THUMB_SUFFIX)]
+        if sha in known:
+            continue
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        if now - st.st_mtime < min_age:
+            out["skipped_recent"] += 1
+            continue
+        out["count"] += 1
+        out["bytes"] += st.st_size
+        out["items"].append({"sha256": sha, "path": str(fp),
+                             "size": st.st_size, "mtime": st.st_mtime})
+    return out
+
+
+def purge_orphan_thumbs(library_root, conn, *, dry_run: bool = False,
+                        min_age: float = ORPHAN_MIN_AGE_SECONDS,
+                        emit=None) -> dict:
+    """清理冗余缩略图：内部重算孤儿（很便宜），dry_run 只出统计，否则移入回收站。"""
+    emit = emit or (lambda name, payload: None)
+    found = orphan_thumbs(library_root, conn, min_age=min_age)
+    summary = {"dry_run": bool(dry_run), "count": found["count"], "moved": 0,
+               "failed": [], "bytes": found["bytes"],
+               "skipped_recent": found["skipped_recent"]}
+    if dry_run or not found["items"]:
+        emit("done", json.loads(json.dumps(summary, default=str)))
+        return summary
+
+    import media_store as mlib
+    paths = [it["path"] for it in found["items"]]
+    emit("progress", {"done": 0, "total": len(paths)})
+    moved, failed = mlib.send_to_trash(paths)
+    summary["moved"] = len(moved)
+    summary["failed"] = failed
+    emit("progress", {"done": len(paths), "total": len(paths)})
     emit("done", json.loads(json.dumps(summary, default=str)))
     return summary

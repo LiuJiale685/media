@@ -137,12 +137,17 @@ function renderSidebarLive(st){
   else if((st.migrate || {}).status === "running"){ label = "迁移中"; busy = true; }
   else if(dt.status === "running"){
     const p = dt.progress || {};
-    label = p.total ? `体检缩略图 ${p.done||0}/${p.total}` : "体检缩略图";
+    label = p.total ? `重抽纯色缩略图 ${p.done||0}/${p.total}` : "重抽纯色缩略图";
     busy = true;
   }
   else if((st.thumb_repair || {}).status === "running"){
     const p = st.thumb_repair.progress || {};
     label = p.total ? `补缩略图 ${p.done||0}/${p.total}` : "补缩略图";
+    busy = true;
+  }
+  else if((st.thumb_orphan || {}).status === "running"){
+    const p = st.thumb_orphan.progress || {};
+    label = p.total ? `清理冗余缩略图 ${p.done||0}/${p.total}` : "清理冗余缩略图";
     busy = true;
   }
   else if((st.export || {}).status === "running"){
