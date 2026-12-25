@@ -61,7 +61,7 @@ THUMB_JPEG_QUALITY = 80
 # 放宽到 5 亿；draft() 会先降采样再解码，内存不会真的按全尺寸分配。
 PILLOW_MAX_PIXELS = 500_000_000
 
-# 纯色缩略图体检（方案 .trae/documents/缩略图体检方案.md §2）：阈值写死，不进 config。
+# 纯色缩略图体检（方案 docs/plans/缩略图体检方案.md §2）：阈值写死，不进 config。
 # 判据只看 32x32 灰度的标准差：低于 SOLID_STD_MAX 即视为「趋近纯色」（黑/白/单色/灰屏/绿幕），
 # mean 只做「暗系 / 亮系」分类标签，不参与判定。
 SOLID_STD_MAX = 8                               # 灰度标准差上限：低于此值视为趋近纯色
@@ -806,7 +806,7 @@ def _dark_candidate_rows(conn, since: str | None, until: str | None) -> list[dic
 
 
 # --------------------------------------------------------------------------- #
-# 纯色缩略图体检（方案 .trae/documents/缩略图体检方案.md）
+# 纯色缩略图体检（方案 docs/plans/缩略图体检方案.md）
 # --------------------------------------------------------------------------- #
 def _solid_bucket(mean: float) -> str:
     """按 mean 分桶（每 10 一档），仅用于前端展示纯色图的亮度分布。"""

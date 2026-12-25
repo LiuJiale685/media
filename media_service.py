@@ -1708,7 +1708,7 @@ VISUAL_JOB = VisualJob()
 
 
 class DarkThumbJob(ArchiveJob):
-    """重抽纯色缩略图后台任务（方案 .trae/documents/缩略图体检方案.md）。"""
+    """重抽纯色缩略图后台任务（方案 docs/plans/缩略图体检方案.md）。"""
 
     def update(self, name: str, payload: dict) -> None:
         with self.lock:

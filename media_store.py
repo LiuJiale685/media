@@ -236,7 +236,7 @@ CREATE TABLE IF NOT EXISTS visual_sigs (
 );
 """
 
-# 缩略图判色缓存（B 库 only，方案见 .trae/documents/缩略图体检方案.md §3.0）。
+# 缩略图判色缓存（B 库 only，方案见 docs/plans/缩略图体检方案.md §3.0）。
 # 按 (sha256, thumb_mtime, thumb_size) 记住判色结论：缩略图重抽后 mtime/size 变化，
 # 缓存自动失效，无需主动清理。纯加速层：读写失败一律退回重新判色，不影响正确性。
 THUMB_CHECKS_DDL = """
