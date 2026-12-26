@@ -54,20 +54,21 @@
       </div>
     </section>
 
-    <!-- 缩略图体检 -->
+    <!-- 重抽纯色缩略图 -->
     <section class="card">
       <div class="row" style="align-items:flex-end">
         <div style="flex:1;min-width:220px">
-          <b style="font-size:13px">缩略图体检</b>
+          <b style="font-size:13px">重抽纯色缩略图</b>
           <div class="muted" style="font-size:12px;margin-top:4px;line-height:1.7">
-            扫描视频 / 动图的缩略图，重抽全黑或近全黑的帧（不处理图片与贴图）。</div>
+            扫描视频 / 动图的缩略图，趋近纯色（全黑、全白、单色）的重抽新帧；
+            不处理图片与贴图。每次最多重抽一次，抽不出正常帧的会标记跳过，不再重复尝试。</div>
         </div>
         <div class="field" style="width:150px"><label for="darkSince">开始日期</label>
           <input id="darkSince" type="date"></div>
         <div class="field" style="width:150px"><label for="darkUntil">截止日期</label>
           <input id="darkUntil" type="date"></div>
         <div class="field"><label>&nbsp;</label>
-          <button class="ghost" id="btnDarkScan">开始体检</button></div>
+          <button class="ghost" id="btnDarkScan">重抽纯色</button></div>
       </div>
       <div class="bar" style="margin-top:14px"><i id="darkBar"></i></div>
       <div class="stats" style="margin-top:9px"><span id="darkMsg">空闲</span></div>
@@ -90,6 +91,23 @@
       <div class="stats" style="margin-top:9px"><span id="repairMsg">空闲</span></div>
       <div class="stats" id="repairResult" style="margin-top:6px"></div>
       <p class="muted" style="font-size:12px;margin:8px 0 0;line-height:1.7" id="repairHint"></p>
+    </section>
+
+    <!-- 冗余缩略图 -->
+    <section class="card">
+      <div class="row" style="align-items:flex-end">
+        <div style="flex:1;min-width:220px">
+          <b style="font-size:13px">冗余缩略图</b>
+          <div class="muted" style="font-size:12px;margin-top:4px;line-height:1.7">
+            清理 .thumbs 里已不被任何内容引用的缩略图。清理前进回收站，可恢复。</div>
+        </div>
+        <div class="field"><label>&nbsp;</label>
+          <button class="ghost" id="btnOrphanPurge">清理冗余</button></div>
+      </div>
+      <div class="bar" style="margin-top:14px"><i id="orphanBar"></i></div>
+      <div class="stats" style="margin-top:9px"><span id="orphanMsg">空闲</span></div>
+      <div class="stats" id="orphanResult" style="margin-top:6px"></div>
+      <p class="muted" style="font-size:12px;margin:8px 0 0;line-height:1.7" id="orphanHint"></p>
     </section>
 
     <!-- 归档触发 -->

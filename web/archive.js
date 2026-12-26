@@ -152,6 +152,7 @@ function loadStatus(){
     renderRestoreJob(d.restore_job);   // 先更新还原状态，供包清单渲染「还原中」标志
     renderDarkThumb(d.dark_thumbs);
     renderThumbRepair(d.thumb_repair);
+    renderOrphan(d.thumb_orphan);
     renderArchives(d.archives || []);
     renderCache(d);
   })();
@@ -327,14 +328,14 @@ async function savePassword(){
   loadStatus();
 }
 
-/* ===================== 缩略图体检 ===================== */
+/* ===================== 重抽纯色缩略图 ===================== */
 function renderDarkThumb(job){
   job = job || {};
   const p = job.progress || {};
   const running = job.status === "running";
   $("darkBar").style.width = (running && p.total)
     ? Math.round((p.done||0)*100/p.total)+"%" : "0%";
-  const label = {idle:"空闲", running:"体检中", done:"已完成", error:"出错"}[job.status] || job.status || "空闲";
+  const label = {idle:"空闲", running:"重抽中", done:"已完成", error:"出错"}[job.status] || job.status || "空闲";
   let text = label;
   if(running && p.total) text += ` · ${p.done||0}/${p.total}`;
   if(job.message) text += ` · ${job.message}`;
@@ -346,12 +347,13 @@ function renderDarkThumb(job){
   if(s && !running){
     $("darkResult").innerHTML =
       `<span>检查 <b>${s.checked||0}</b></span>`
-      + `<span>黑图 <b>${s.dark||0}</b></span>`
+      + `<span>纯色 <b>${s.solid||0}</b>（暗 ${s.dark||0} / 亮 ${s.bright||0}）</span>`
       + `<span>修好 <b>${s.fixed||0}</b></span>`
       + `<span>无本地源 <b>${s.no_source||0}</b></span>`;
+    const cache = `（本轮判色 ${s.judged||0} 条，复用上次结论 ${s.skipped_cached||0} 条）`;
     $("darkHint").textContent = s.ffmpeg === false
-      ? "未检测到 ffmpeg，缩略图体检不可用。"
-      : (s.dark ? "建议重跑一次视觉判重以刷新分组（见媒体浏览页的视觉判重）。" : "");
+      ? "未检测到 ffmpeg，重抽纯色不可用。"
+      : (s.solid ? `建议重跑一次视觉判重以刷新分组（见媒体浏览页的视觉判重）。${cache}` : cache);
   }else{
     $("darkResult").innerHTML = "";
     if(!running) $("darkHint").textContent = "";
@@ -370,7 +372,7 @@ async function startDarkScan(){
     $("btnDarkScan").disabled = false;
     return;
   }
-  toast("缩略图体检已启动", 2500);
+  toast("重抽纯色已启动", 2500);
   loadStatus();
 }
 
@@ -417,6 +419,65 @@ async function startThumbRepair(){
   loadStatus();
 }
 
+/* ===================== 冗余缩略图 ===================== */
+function renderOrphan(job){
+  job = job || {};
+  const p = job.progress || {};
+  const running = job.status === "running";
+  const bar = $("orphanBar");
+  if(bar) bar.style.width = (running && p.total)
+    ? Math.round((p.done||0)*100/p.total)+"%" : "0%";
+  const label = {idle:"空闲", running:"清理中", done:"已完成", error:"出错"}[job.status] || job.status || "空闲";
+  let text = label;
+  if(running && p.total) text += ` · ${p.done||0}/${p.total}`;
+  if(job.message) text += ` · ${job.message}`;
+  if(job.error) text += ` · ${job.error}`;
+  $("orphanMsg").textContent = text;
+  $("btnOrphanPurge").disabled = running;
+
+  const s = job.summary;
+  if(s && !running){
+    $("orphanResult").innerHTML =
+      `<span>清理 <b>${s.moved||0}</b> 个</span>`
+      + `<span>${fmtSize(s.bytes||0)}</span>`;
+    const failed = (s.failed || []).length;
+    $("orphanHint").textContent = failed
+      ? `${failed} 个移动失败（可能被占用），可再次点击重试。`
+      : (s.moved ? "已移入回收站，可从系统回收站恢复。" : "");
+  }else{
+    $("orphanResult").innerHTML = "";
+    if(!running) $("orphanHint").textContent = "";
+  }
+}
+
+async function startOrphanPurge(){
+  $("btnOrphanPurge").disabled = true;
+  const s = await postJSON("/api/thumbs/orphan/scan", {library_id: arc.libId});
+  if(!s.ok){
+    toast(s.error || "检查失败", 6000);
+    $("btnOrphanPurge").disabled = false;
+    return;
+  }
+  if(!s.count){
+    toast("没有可清理的冗余缩略图", 4000);
+    $("btnOrphanPurge").disabled = false;
+    return;
+  }
+  const mb = (s.bytes/1048576).toFixed(1);
+  if(!confirm(`将把 ${s.count} 个冗余缩略图（${mb} MB）移入回收站，不影响任何现存内容。继续？`)){
+    $("btnOrphanPurge").disabled = false;
+    return;
+  }
+  const d = await postJSON("/api/thumbs/orphan/purge", {library_id: arc.libId});
+  if(!d.ok){
+    toast(d.error || "启动失败", 6000);
+    $("btnOrphanPurge").disabled = false;
+    return;
+  }
+  toast("清理冗余缩略图已启动", 2500);
+  loadStatus();
+}
+
 /* ===================== 初始化 ===================== */
 $("btnArchive").onclick = startArchive;
 $("btnSetPwd").onclick = savePassword;
@@ -426,6 +487,7 @@ $("btnRebuild").onclick = rebuild;
 $("arcMode").onchange = applyArchiveMode;
 $("btnDarkScan").onclick = startDarkScan;
 $("btnRepairThumb").onclick = startThumbRepair;
+$("btnOrphanPurge").onclick = startOrphanPurge;
 
 fillLibrarySelect($("libSelect"), {
   onChange: v => { arc.libId = v; arc.selTags.clear(); loadStatus(); applyArchiveMode(); }

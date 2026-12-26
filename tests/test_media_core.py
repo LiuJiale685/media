@@ -417,29 +417,48 @@ class DarkThumbTest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
         return run
 
-    def test_is_dark_thumb_all_zero_is_dark(self):
+    def test_judge_thumb_black_is_solid(self):
         with mock.patch.object(thumbs, "_run_process", self._luma_runner(0)):
-            dark, diag = thumbs.is_dark_thumb(self.lib / "x.thumb",
-                                              ffmpeg=Path("ffmpeg-fake"))
-        self.assertTrue(dark)
+            state, mean, diag = thumbs.judge_thumb(self.lib / "x.thumb",
+                                                   ffmpeg=Path("ffmpeg-fake"))
+        self.assertEqual(state, "solid")
+        self.assertEqual(mean, 0.0)
         self.assertIn("mean=0.0", diag)
 
-    def test_is_dark_thumb_bright_is_not_dark(self):
-        with mock.patch.object(thumbs, "_run_process", self._luma_runner(128)):
-            dark, _diag = thumbs.is_dark_thumb(self.lib / "x.thumb",
-                                               ffmpeg=Path("ffmpeg-fake"))
-        self.assertFalse(dark)
+    def test_judge_thumb_white_is_solid(self):
+        with mock.patch.object(thumbs, "_run_process", self._luma_runner(255)):
+            state, mean, _diag = thumbs.judge_thumb(self.lib / "x.thumb",
+                                                    ffmpeg=Path("ffmpeg-fake"))
+        self.assertEqual(state, "solid", "白闪/纯白封面也是趋近纯色")
+        self.assertEqual(mean, 255.0)
 
-    def test_is_dark_thumb_decode_failure_never_dark(self):
+    def test_judge_thumb_flat_gray_is_solid(self):
+        with mock.patch.object(thumbs, "_run_process", self._luma_runner(128)):
+            state, mean, _diag = thumbs.judge_thumb(self.lib / "x.thumb",
+                                                    ffmpeg=Path("ffmpeg-fake"))
+        self.assertEqual(state, "solid")
+        self.assertEqual(mean, 128.0)
+
+    def test_judge_thumb_noisy_is_ok(self):
+        def run(cmd, **kw):
+            if "rawvideo" not in cmd:
+                raise AssertionError("只应做判色")
+            pixels = bytes((i * 7) % 256 for i in range(thumbs.LUMA_EDGE ** 2))
+            return subprocess.CompletedProcess(cmd, 0, pixels, b"")
+        with mock.patch.object(thumbs, "_run_process", run):
+            state, _mean, _diag = thumbs.judge_thumb(self.lib / "x.thumb",
+                                                     ffmpeg=Path("ffmpeg-fake"))
+        self.assertEqual(state, "ok")
+
+    def test_judge_thumb_decode_failure_is_na(self):
         def bad(cmd, **kw):
             return subprocess.CompletedProcess(cmd, 1, b"", b"")
         with mock.patch.object(thumbs, "_run_process", bad):
-            dark, diag = thumbs.is_dark_thumb(self.lib / "x.thumb",
-                                              ffmpeg=Path("ffmpeg-fake"))
-        self.assertFalse(dark, "读数失败不能误杀")
-        self.assertEqual(diag, "luma_na")
+            state, mean, diag = thumbs.judge_thumb(self.lib / "x.thumb",
+                                                   ffmpeg=Path("ffmpeg-fake"))
+        self.assertEqual((state, mean, diag), ("na", None, "luma_na"), "读数失败不能误判")
 
-    def test_extract_frame_reject_dark_tries_next_seek(self):
+    def test_extract_frame_reject_solid_retries_next_seek(self):
         src = self.lib / "a.mp4"
         src.write_bytes(b"fake-video")
         dest = mlib.thumb_path(self.lib, "f" * 64)
@@ -449,10 +468,12 @@ class DarkThumbTest(unittest.TestCase):
         def run(cmd, **kw):
             if "rawvideo" in cmd:
                 state["luma_calls"] += 1
-                # 第 1 个候选点判为黑，第 2 个点判为正常
-                value = 0 if state["luma_calls"] == 1 else 200
-                return subprocess.CompletedProcess(
-                    cmd, 0, bytes([value]) * (thumbs.LUMA_EDGE ** 2), b"")
+                # 第 1 个候选点判为纯色，第 2 个点判为正常（有起伏 → std 大）
+                if state["luma_calls"] == 1:
+                    pixels = bytes([0]) * (thumbs.LUMA_EDGE ** 2)
+                else:
+                    pixels = bytes((i * 7) % 256 for i in range(thumbs.LUMA_EDGE ** 2))
+                return subprocess.CompletedProcess(cmd, 0, pixels, b"")
             seeks.append(cmd[cmd.index("-ss") + 1])
             out = Path(cmd[-1])
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -462,27 +483,27 @@ class DarkThumbTest(unittest.TestCase):
         with mock.patch.object(thumbs, "_run_process", run):
             ok, reason = thumbs.extract_frame(src, dest, duration=10,
                                               ffmpeg=Path("ffmpeg-fake"),
-                                              reject_dark=True)
+                                              reject_solid=True)
         self.assertTrue(ok, reason)
-        self.assertEqual(len(seeks), 2, "黑帧后应换下一个取帧点")
+        self.assertEqual(len(seeks), 2, "纯色帧后应换下一个取帧点")
         self.assertTrue(dest.is_file())
         self.assertFalse(dest.with_name(dest.name + ".tmp").exists(), "只留最终文件")
 
-    def test_extract_frame_reject_dark_all_dark_writes_nothing(self):
+    def test_extract_frame_reject_solid_all_solid_writes_nothing(self):
         src = self.lib / "a.mp4"
         src.write_bytes(b"fake-video")
         dest = mlib.thumb_path(self.lib, "a" * 64)
         with mock.patch.object(thumbs, "_run_process", self._luma_runner(0)):
             ok, reason = thumbs.extract_frame(src, dest, duration=10,
                                               ffmpeg=Path("ffmpeg-fake"),
-                                              reject_dark=True)
+                                              reject_solid=True)
         self.assertFalse(ok)
-        self.assertTrue(reason.startswith("dark"), reason)
-        self.assertFalse(dest.exists(), "全暗时磁盘不新增文件")
+        self.assertTrue(reason.startswith("solid"), reason)
+        self.assertFalse(dest.exists(), "全纯色时磁盘不新增文件")
         self.assertFalse(dest.with_name(dest.name + ".tmp").exists())
 
-    def test_extract_frame_without_reject_dark_keeps_dark_frame(self):
-        # 回归保护：默认行为不变，黑帧仍算成功
+    def test_extract_frame_without_reject_solid_keeps_solid_frame(self):
+        # 回归保护：默认行为不变，纯色帧仍算成功
         src = self.lib / "a.mp4"
         src.write_bytes(b"fake-video")
         dest = mlib.thumb_path(self.lib, "b" * 64)
@@ -501,13 +522,13 @@ class DarkThumbTest(unittest.TestCase):
             ok, reason = thumbs.extract_frame(src, dest, duration=10,
                                               ffmpeg=Path("ffmpeg-fake"))
         self.assertTrue(ok, reason)
-        self.assertEqual(calls["luma"], 0, "不传 reject_dark 时不该做亮度判定")
+        self.assertEqual(calls["luma"], 0, "不传 reject_solid 时不该做纯色判定")
 
-    def test_gate_passes_reject_dark_only_for_video(self):
+    def test_gate_passes_reject_solid_only_for_video(self):
         seen: dict[str, bool] = {}
 
         def fake_extract(src, dest, **kw):
-            seen[Path(src).name] = kw.get("reject_dark", False)
+            seen[Path(src).name] = kw.get("reject_solid", False)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(b"\xff\xd8\xff\xe0ok")
             return True, ""
@@ -524,25 +545,25 @@ class DarkThumbTest(unittest.TestCase):
         with mock.patch.object(thumbs, "extract_frame", fake_extract):
             thumbs.ensure_thumbs(self.lib, self.conn, [entry(vid, 1), entry(pic, 2)],
                                  l1=lambda s, ids: (False, "no_thumbnail"))
-        self.assertTrue(seen.get("1_" + vid[:6] + ".bin"), "视频要判黑")
-        self.assertFalse(seen.get("2_" + pic[:6] + ".bin"), "图片不判黑")
+        self.assertTrue(seen.get("1_" + vid[:6] + ".bin"), "视频要判纯色")
+        self.assertFalse(seen.get("2_" + pic[:6] + ".bin"), "图片不判纯色")
 
-    def test_gate_dark_with_source_records_missing(self):
+    def test_gate_solid_with_source_records_missing(self):
         sha = self._add(1, "video", b"v-dark", with_thumb=False)
         rel = self.conn.execute("SELECT path FROM files WHERE sha256=?",
                                 (sha,)).fetchone()[0]
         entry = {"sha256": sha, "member_path": rel, "restore_paths": [rel],
                  "msg_ids": [1], "size": 1, "month": "2026-05"}
         with mock.patch.object(thumbs, "extract_frame",
-                               lambda *a, **k: (False, "dark:mean=1.0;std=0.5")):
+                               lambda *a, **k: (False, "solid:mean=1.0;std=0.5")):
             thumbs.ensure_thumbs(self.lib, self.conn, [entry],
                                  l1=lambda s, ids: (False, "no_thumbnail"))
         state, err = self.conn.execute(
             "SELECT thumb_state, thumb_error FROM files WHERE sha256=?", (sha,)).fetchone()
         self.assertEqual(state, "missing", "原文件还在 → 下次继续尝试")
-        self.assertIn("dark", err)
+        self.assertIn("solid", err)
 
-    def test_gate_dark_without_source_records_failed(self):
+    def test_gate_solid_without_source_records_failed(self):
         sha = self._add(1, "video", b"v-cold", with_thumb=False)
         rel = self.conn.execute("SELECT path FROM files WHERE sha256=?",
                                 (sha,)).fetchone()[0]
@@ -574,13 +595,13 @@ class DarkThumbTest(unittest.TestCase):
             return True, ""
 
         with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
-             mock.patch.object(thumbs, "is_dark_thumb",
-                               lambda p, ffmpeg: (True, "mean=0.0;std=0.0")), \
-             mock.patch.object(thumbs, "luma_stats", lambda p, ffmpeg: (0.0, 0.0)), \
+             mock.patch.object(thumbs, "judge_thumb",
+                               lambda p, ffmpeg: ("solid", 0.0, "mean=0.0;std=0.0")), \
              mock.patch.object(thumbs, "extract_frame", fake_extract):
             summary = thumbs.scan_dark_thumbs(self.lib, self.conn, {},
                                               since="2026-05-01", until="2026-05-31")
         self.assertEqual(summary["checked"], 1, "只查视频类且按日期命中")
+        self.assertEqual(summary["solid"], 1)
         self.assertEqual(summary["dark"], 1)
         self.assertEqual(summary["fixed"], 1)
         state = self.conn.execute(
@@ -609,15 +630,14 @@ class DarkThumbTest(unittest.TestCase):
                                 (sha,)).fetchone()[0]
         (self.lib / rel).unlink()
         with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
-             mock.patch.object(thumbs, "is_dark_thumb",
-                               lambda p, ffmpeg: (True, "mean=0.0;std=0.0")), \
-             mock.patch.object(thumbs, "luma_stats", lambda p, ffmpeg: (0.0, 0.0)):
+             mock.patch.object(thumbs, "judge_thumb",
+                               lambda p, ffmpeg: ("solid", 0.0, "mean=0.0;std=0.0")):
             summary = thumbs.scan_dark_thumbs(self.lib, self.conn, {})
         self.assertEqual(summary["no_source"], 1)
         state, err = self.conn.execute(
             "SELECT thumb_state, thumb_error FROM files WHERE sha256=?", (sha,)).fetchone()
         self.assertEqual(state, "failed")
-        self.assertEqual(err, "dark:no_source")
+        self.assertEqual(err, "solid:no_source")
 
     def test_repair_missing_thumbs_fills_photo_and_video(self):
         pic = self._add(1, "photo", b"p1", with_thumb=False)
@@ -673,6 +693,235 @@ class DarkThumbTest(unittest.TestCase):
         self.assertEqual(removed, 1)
         rows = {r[0] for r in self.conn.execute("SELECT sha256 FROM visual_sigs")}
         self.assertEqual(rows, {"b" * 64})
+
+
+class SolidThumbTest(unittest.TestCase):
+    """纯色缩略图体检：只读判定、判色缓存、一次判色一次重抽（方案 §3.1）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="tg_solid_")
+        self.lib = Path(self.tmp.name) / "lib"
+        self.lib.mkdir()
+        self.conn = mlib.open_b_db(self.lib / mlib.MEDIA_DB_NAME)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _add(self, msg_id: int, kind: str, data: bytes, *, duration: int | None = 10,
+             with_thumb: bool = True, date: str = "2026-05-01T10:00:00") -> str:
+        sha = hashlib.sha256(data).hexdigest()
+        rel = f"media/2026/05/{msg_id}_{sha[:6]}.bin"
+        target = self.lib / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        self.conn.execute(
+            "INSERT INTO files (path, sha256, name, size, kind, msg_id, duration, date) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (rel, sha, f"{msg_id}.bin", len(data), kind, msg_id, duration, date))
+        self.conn.commit()
+        if with_thumb:
+            fp = mlib.thumb_path(self.lib, sha)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(b"\xff\xd8\xff\xe0black")
+        return sha
+
+    def test_find_solid_thumbs_is_read_only(self):
+        vid = self._add(1, "video", b"v1")
+        self._add(2, "photo", b"p1")
+        self.conn.execute(
+            "INSERT INTO visual_sigs(sha256,algo,sig,kind,status) VALUES(?,?,?,?,'ok')",
+            (vid, mlib.DHASH_ALGO, b"\x00" * 8, "video"))
+        self.conn.commit()
+        states_before = self.conn.execute(
+            "SELECT sha256, thumb_state FROM files ORDER BY sha256").fetchall()
+        sigs_before = self.conn.execute("SELECT COUNT(*) FROM visual_sigs").fetchone()[0]
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
+             mock.patch.object(thumbs, "judge_thumb",
+                               lambda p, ffmpeg: ("solid", 0.0, "mean=0.0;std=0.0")), \
+             mock.patch.object(thumbs, "extract_frame",
+                               side_effect=AssertionError("只读判定不得抽帧")):
+            summary = thumbs.find_solid_thumbs(self.lib, self.conn, {})
+        self.assertEqual(summary["solid"], 1)
+        self.assertEqual(len(summary["items"]), 1)
+        self.assertEqual(
+            states_before,
+            self.conn.execute("SELECT sha256, thumb_state FROM files ORDER BY sha256")
+            .fetchall(), "只读判定不改账本")
+        self.assertEqual(
+            sigs_before,
+            self.conn.execute("SELECT COUNT(*) FROM visual_sigs").fetchone()[0],
+            "只读判定不删指纹")
+
+    def test_repair_solid_thumbs_judges_each_thumb_once(self):
+        self._add(1, "video", b"v1")
+        self._add(2, "animation", b"a1")
+        calls = {"n": 0}
+
+        def judge(p, ffmpeg):
+            calls["n"] += 1
+            return "ok", 120.0, "mean=120.0;std=40.0"
+
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
+             mock.patch.object(thumbs, "judge_thumb", judge):
+            summary = thumbs.repair_solid_thumbs(self.lib, self.conn, {})
+        self.assertEqual(calls["n"], 2, "每张候选 thumb 只判一次，不重复扫")
+        self.assertEqual(summary["judged"], 2)
+        self.assertEqual(summary["solid"], 0)
+
+    def test_repair_solid_all_candidates_solid_records_failed(self):
+        sha = self._add(1, "video", b"v1")
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
+             mock.patch.object(thumbs, "judge_thumb",
+                               lambda p, ffmpeg: ("solid", 0.0, "mean=0.0;std=0.0")), \
+             mock.patch.object(thumbs, "extract_frame",
+                               lambda *a, **k: (False, "solid:mean=0.0;std=0.0")):
+            summary = thumbs.repair_solid_thumbs(self.lib, self.conn, {})
+        self.assertEqual(summary["failed"], 1)
+        state, err = self.conn.execute(
+            "SELECT thumb_state, thumb_error FROM files WHERE sha256=?", (sha,)).fetchone()
+        self.assertEqual(state, "failed")
+        self.assertEqual(err, "solid:all_candidates")
+
+    def test_repair_solid_second_round_skips_failed_and_cached(self):
+        self._add(1, "video", b"v1")
+        judge_calls = {"n": 0}
+
+        def judge(p, ffmpeg):
+            judge_calls["n"] += 1
+            return "solid", 0.0, "mean=0.0;std=0.0"
+
+        def fake_extract(*a, **k):
+            raise AssertionError("全候选点纯色且已知，不该再抽帧")
+
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
+             mock.patch.object(thumbs, "judge_thumb", judge), \
+             mock.patch.object(thumbs, "extract_frame",
+                               lambda *a, **k: (False, "solid:mean=0.0;std=0.0")):
+            thumbs.repair_solid_thumbs(self.lib, self.conn, {})
+            judge_calls["n"] = 0
+            second = thumbs.repair_solid_thumbs(self.lib, self.conn, {})
+        self.assertEqual(second["judged"], 0, "第二轮全部命中判色缓存")
+        self.assertEqual(judge_calls["n"], 0)
+        self.assertEqual(second["skipped_known"], 1, "已知 solid failed 且图未变 → 跳过抽帧")
+
+    def test_thumb_check_cache_hit_skips_ffmpeg(self):
+        sha = self._add(1, "video", b"v1")
+        thumb = mlib.thumb_path(self.lib, sha)
+        st = thumb.stat()
+        thumbs.record_thumb_check(self.conn, sha, st.st_mtime, st.st_size,
+                                  "solid", 0.0, "mean=0.0;std=0.0")
+        self.conn.commit()
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
+             mock.patch.object(thumbs, "luma_stats",
+                               side_effect=AssertionError("命中缓存不该跑 ffmpeg")):
+            summary = thumbs.find_solid_thumbs(self.lib, self.conn, {})
+        self.assertEqual(summary["skipped_cached"], 1)
+        self.assertEqual(summary["judged"], 0)
+        self.assertEqual(summary["solid"], 1)
+
+    def test_thumb_check_cache_invalidated_by_mtime(self):
+        sha = self._add(1, "video", b"v1")
+        thumb = mlib.thumb_path(self.lib, sha)
+        st = thumb.stat()
+        thumbs.record_thumb_check(self.conn, sha, st.st_mtime, st.st_size,
+                                  "ok", 200.0, "mean=200.0;std=40.0")
+        self.conn.commit()
+        os.utime(thumb, (st.st_atime, st.st_mtime + 100))  # 图变了（mtime 变化）
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
+             mock.patch.object(thumbs, "luma_stats", lambda p, ffmpeg: (0.0, 0.0)):
+            summary = thumbs.find_solid_thumbs(self.lib, self.conn, {})
+        self.assertEqual(summary["judged"], 1, "mtime 变了 → 缓存未命中，重判")
+        self.assertEqual(summary["skipped_cached"], 0)
+
+    def test_thumb_check_cache_missing_table_falls_back(self):
+        sha = self._add(1, "video", b"v1")
+        self.conn.execute("DROP TABLE thumb_checks")
+        self.conn.commit()
+        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: Path("ff")), \
+             mock.patch.object(thumbs, "luma_stats", lambda p, ffmpeg: (0.0, 0.0)):
+            summary = thumbs.find_solid_thumbs(self.lib, self.conn, {})
+        self.assertEqual(summary["judged"], 1, "表缺失不抛异常，退回正常判色")
+        self.assertIsNotNone(sha)
+
+
+class OrphanThumbTest(unittest.TestCase):
+    """冗余缩略图：只认 B 库无引用的 .thumb，含保护窗口与回收站清理（方案 §3.1 F/G）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="tg_orphan_")
+        self.lib = Path(self.tmp.name) / "lib"
+        self.lib.mkdir()
+        self.conn = mlib.open_b_db(self.lib / mlib.MEDIA_DB_NAME)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _add(self, msg_id: int, kind: str, data: bytes, *, state: str = "local") -> str:
+        sha = hashlib.sha256(data).hexdigest()
+        rel = f"media/2026/05/{msg_id}_{sha[:6]}.bin"
+        target = self.lib / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        self.conn.execute(
+            "INSERT INTO files (path, sha256, name, size, kind, msg_id, state) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (rel, sha, f"{msg_id}.bin", len(data), kind, msg_id, state))
+        self.conn.commit()
+        fp = mlib.thumb_path(self.lib, sha)
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(b"\xff\xd8\xff\xe0t")
+        return sha
+
+    def _orphan(self, name: str, *, age: float = 3600) -> Path:
+        fp = mlib.thumb_path(self.lib, name)
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(b"\xff\xd8\xff\xe0orphan")
+        old = time.time() - age
+        os.utime(fp, (old, old))
+        return fp
+
+    def test_orphan_thumbs_detects_only_unknown_sha(self):
+        self._add(1, "photo", b"local", state="local")
+        self._add(2, "video", b"cold", state="cold")
+        self._add(3, "photo", b"hidden", state="hidden")
+        self._orphan("a" * 64)
+        self._orphan("b" * 64)
+        found = thumbs.orphan_thumbs(self.lib, self.conn)
+        self.assertEqual(found["count"], 2)
+        shas = {it["sha256"] for it in found["items"]}
+        self.assertEqual(shas, {"a" * 64, "b" * 64}, "cold/hidden 的缩略图不是孤儿")
+
+    def test_orphan_thumbs_min_age_protects_recent(self):
+        self._orphan("c" * 64, age=0)   # 刚写入
+        found = thumbs.orphan_thumbs(self.lib, self.conn)
+        self.assertEqual(found["count"], 0)
+        self.assertEqual(found["skipped_recent"], 1)
+
+    def test_purge_orphan_dry_run_touches_nothing(self):
+        fp = self._orphan("a" * 64)
+        result = thumbs.purge_orphan_thumbs(self.lib, self.conn, dry_run=True)
+        self.assertEqual(result["moved"], 0)
+        self.assertEqual(result["count"], 1)
+        self.assertTrue(fp.is_file(), "dry_run 不动文件")
+
+    def test_purge_orphan_moves_to_trash(self):
+        orphan_a = self._orphan("a" * 64)
+        orphan_b = self._orphan("b" * 64)
+        live = self._add(1, "photo", b"live", state="local")
+        live_thumb = mlib.thumb_path(self.lib, live)
+        moved_paths: list[str] = []
+
+        def fake_trash(paths):
+            moved_paths.extend(paths)
+            return list(paths), []
+
+        with mock.patch.object(mlib, "send_to_trash", fake_trash):
+            result = thumbs.purge_orphan_thumbs(self.lib, self.conn)
+        self.assertEqual(result["moved"], 2)
+        self.assertEqual(set(moved_paths), {str(orphan_a), str(orphan_b)})
+        self.assertNotIn(str(live_thumb), moved_paths, "现存内容的 thumb 不该被清理")
 
 
 class MigrateLibraryTest(unittest.TestCase):
