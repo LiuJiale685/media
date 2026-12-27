@@ -5203,6 +5203,31 @@ def run_cli(args) -> bool:
     return False
 
 
+def _assert_library_ready(lib: dict, db_path: Path) -> None:
+    """迁移/回滚未完成的库拒绝启动（方案 §6「不可自动降级」）。
+
+    为什么必须在启动时拦：迁移是「媒体先加密、B 库后转密文」的分步过程，
+    中途存在 B 库还是明文、媒体已是密文的一段时间。此时若服务起来，浏览页会
+    把密文当图片/视频直接吐出去，看起来就是「文件全坏了」，而用户很可能
+    在这个过程中做出错误处置（删文件、重建库）。
+    """
+    if vault is None:
+        return
+    root = vault.root_of(ml.library_out_dir(lib))
+    if root is None:
+        return
+    state = vault.store(root).state
+    if state in (None, "READY"):
+        return
+    hint = {
+        "MIGRATING": "迁移进行中，请等 vault_migrate.py run 跑完（中断则重跑续跑）",
+        "ROLLING_BACK": "正在反向解密回明文，请等 vault_migrate.py rollback 跑完",
+        "FAILED": "上次迁移中断，请重跑 vault_migrate.py run 续跑，或 rollback 回退",
+    }.get(state, "状态未知，请检查 .vault/vault.state")
+    raise SystemExit(
+        f"库「{lib['name']}」的保险箱状态为 {state}，拒绝启动：{hint}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="收藏媒体库服务（浏览/归档）")
     parser.add_argument("--host", default="0.0.0.0",
@@ -5278,6 +5303,7 @@ def main() -> None:
         db_path = ml.library_db_path(lib)
         if not db_path.exists():
             continue
+        _assert_library_ready(lib, db_path)
         if vault is not None and vault.is_vault_db(db_path):
             print(f"  · 库「{lib['name']}」为加密库：启动即锁定，请先在页面解锁")
             continue

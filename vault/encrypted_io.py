@@ -1,6 +1,7 @@
 """PVLT 文件的流式加密与随机读解密。
 
 - encrypt_path：明文文件 → 密文文件（1 MiB 分块、逐块 AEAD、fsync）
+- decrypt_path：密文文件 → 明文文件（迁移回滚用，流式解密并算 sha）
 - EncryptedFileReader：密文文件 → 明文随机读（Range 请求、sha 校验、
   read/seek/tell 文件对象接口可直喂 PyAV / Pillow，全程不落明文盘）
 """
@@ -112,6 +113,37 @@ def encrypt_path(src: Path, dst: Path, store: VaultStore,
         raise
     return EncryptResult(object_uuid=object_uuid, plain_size=plain_size,
                          sha256_hex=sha.hexdigest())
+
+
+def decrypt_path(src: Path, dst: Path, store: VaultStore) -> str:
+    """把密文 src 解密写成明文 dst，返回明文 sha256 十六进制（回滚用）。
+
+    一边解密一边算 sha，不额外多读一遍；dst 必须是尚不存在的新文件，
+    失败时删除半成品——绝不留下「看起来像明文但被截断」的文件。
+    """
+    src, dst = Path(src), Path(dst)
+    if dst.exists():
+        raise FileExistsError(f"dst already exists: {dst}")
+    sha = hashlib.sha256()
+    written = 0
+    try:
+        with EncryptedFileReader(src, store) as rd, open(dst, "xb") as fout:
+            for piece in rd.iter_plain():
+                fout.write(piece)
+                sha.update(piece)
+                written += len(piece)
+            fout.flush()
+            os.fsync(fout.fileno())
+            if written != rd.plain_size:
+                raise VaultFormatError(
+                    f"解密长度与头不符: {written} != {rd.plain_size}")
+    except Exception:
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return sha.hexdigest()
 
 
 class EncryptedFileReader:

@@ -66,6 +66,57 @@ class VaultRuntimeBase(unittest.TestCase):
     def _unlock(self):
         runtime.unlock(self.root, PW)
 
+    # --- 共用 fixture：造一个「A 库 + B 库行 + 密文文件」的库内对象 ---
+    def _mk_library_file(self, rel, data, sha):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        a = sqlite3.connect(self.root / ml.DB_NAME)
+        try:
+            a.executescript(ml._A_FILES_TABLE_DDL)
+            a.execute(
+                "INSERT OR REPLACE INTO files(path,sha256,name,size,kind,msg_id,"
+                "caption,date,mime) VALUES(?,?,?,?,?,?,?,?,?)",
+                (rel, sha, Path(rel).name, len(data), "photo", 1, "",
+                 "2026-01-01T00:00:00+00:00", "image/jpeg"))
+            a.commit()
+        finally:
+            a.close()
+        b = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
+        try:
+            b.execute("INSERT OR REPLACE INTO files "
+                      "(path, sha256, name, size, kind, msg_id, date) "
+                      "VALUES (?,?,?,?,?,?,?)",
+                      (rel, sha, Path(rel).name, len(data), "photo", 1,
+                       "2026-01-01T00:00:00"))
+            b.commit()
+        finally:
+            b.close()
+        runtime.encrypt_if_vaulted(p)
+
+    def _cipherize_b_db(self):
+        """把库内 B 库真转成 SQLCipher（与迁移同路径：明文直连 + ATTACH 带 KEY）。"""
+        import sqlcipher3.dbapi2 as sc
+        db = self.root / ml.MEDIA_DB_NAME
+        if vault_db.is_vault_db(db):
+            return
+        conn = ml.open_b_db(db)
+        conn.close()
+        enc = self.root / "_enc.sqlite"
+        enc.unlink(missing_ok=True)
+        key = self.store.db_key_hex()
+        raw = sc.connect(str(db))
+        try:
+            raw.execute(f"ATTACH DATABASE '{enc.as_posix()}' AS enc KEY \"x'{key}'\"")
+            raw.execute("SELECT sqlcipher_export('enc')")
+            raw.execute("DETACH DATABASE enc")
+            raw.commit()
+        finally:
+            raw.close()
+        for x in self.root.glob("media.sqlite-*"):
+            x.unlink(missing_ok=True)
+        enc.replace(db)
+
 
 class RootDetection(VaultRuntimeBase):
     def test_root_of_and_locked(self):
@@ -839,56 +890,129 @@ class Tooling(VaultRuntimeBase):
             svc.reveal_file({"id": "L1", "name": "L1", "path": str(self.root)}, rel)
         self.assertIn("加密", str(ctx.exception))
 
-    # --- helpers ---
-    def _cipherize_b_db(self):
-        """把库内 B 库真转成 SQLCipher（与迁移同路径：明文直连 + ATTACH 带 KEY）。"""
-        import sqlcipher3.dbapi2 as sc
-        db = self.root / ml.MEDIA_DB_NAME
-        if vault_db.is_vault_db(db):
-            return
-        conn = ml.open_b_db(db)
-        conn.close()
-        enc = self.root / "_enc.sqlite"
-        enc.unlink(missing_ok=True)
-        key = self.store.db_key_hex()
-        raw = sc.connect(str(db))
-        try:
-            raw.execute(f"ATTACH DATABASE '{enc.as_posix()}' AS enc KEY \"x'{key}'\"")
-            raw.execute("SELECT sqlcipher_export('enc')")
-            raw.execute("DETACH DATABASE enc")
-            raw.commit()
-        finally:
-            raw.close()
-        for x in self.root.glob("media.sqlite-*"):
-            x.unlink(missing_ok=True)
-        enc.replace(db)
 
-    def _mk_library_file(self, rel, data, sha):
-        p = self.root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(data)
-        a = sqlite3.connect(self.root / ml.DB_NAME)
+class MigrationLifecycle(VaultRuntimeBase):
+    """迁移状态机与回滚（方案 §6「不可自动降级」+ §2.3 回滚口径）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.store.unlock(PW)
+        import media_store as ml2
+        self._mk_plain_db()
+        self._lib = ml2
+        # 一份真实媒体文件（明文），交给迁移处理
+        self.data = b"\xff\xd8\xff\xe0" + b"jpeg-body" * 500
+        self.rel = "media/2026/01/a.jpg"
+        self._mk_library_file(self.rel, self.data, _sha(self.data))
+
+    def _mk_plain_db(self):
+        """建一个最小可用的明文 B 库（迁移需要 files 表）。"""
+        conn = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
         try:
-            a.executescript(ml._A_FILES_TABLE_DDL)
-            a.execute(
-                "INSERT OR REPLACE INTO files(path,sha256,name,size,kind,msg_id,"
-                "caption,date,mime) VALUES(?,?,?,?,?,?,?,?,?)",
-                (rel, sha, Path(rel).name, len(data), "photo", 1, "",
-                 "2026-01-01T00:00:00+00:00", "image/jpeg"))
-            a.commit()
+            conn.execute("CREATE TABLE IF NOT EXISTS files("
+                         "path TEXT PRIMARY KEY, sha256 TEXT, name TEXT, "
+                         "size INTEGER, kind TEXT, msg_id INTEGER, "
+                         "mtime REAL, date TEXT)")
+            conn.commit()
         finally:
-            a.close()
-        b = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
+            conn.close()
+
+    def test_run_sets_migrating_then_ready(self):
+        """迁移开始即写 MIGRATING：中途起服务必须被拦住。"""
+        from vault import migrate as vm
+        mig = vm.Migration(self.root, self.store)
+        self.assertEqual(vm.preflight(self.root).problems, [])
+        seen = []
+
+        def progress(done, total, label):
+            if not seen:
+                seen.append(self.store.state)  # 第一组开始时的状态
+
+        mig.run(progress=progress)
+        self.assertEqual(seen, [vm.STATE_MIGRATING])
+        self.assertEqual(self.store.state, vm.STATE_READY)
+
+    def test_failed_migration_leaves_failed_state(self):
+        """迁移中途抛错 → vault.state=FAILED，不能停在 MIGRATING。"""
+        from vault import migrate as vm
+        mig = vm.Migration(self.root, self.store)
+        with mock.patch.object(vm.Migration, "_migrate_group",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                mig.run()
+        self.assertEqual(self.store.state, vm.STATE_FAILED)
+
+    def test_service_refuses_non_ready_state(self):
+        """media_service 的启动护栏：MIGRATING/FAILED 一律拒绝启动。"""
+        import media_service
+        lib = {"id": "x", "name": "测试库", "out_dir": str(self.root)}
+        with mock.patch.object(media_service, "vault", runtime):
+            with mock.patch.object(ml, "library_out_dir", return_value=self.root):
+                for state in ("MIGRATING", "ROLLING_BACK", "FAILED"):
+                    self.store.set_state(state)
+                    with self.assertRaises(SystemExit) as cm:
+                        media_service._assert_library_ready(
+                            lib, self.root / ml.MEDIA_DB_NAME)
+                    self.assertIn(state, str(cm.exception))
+                self.store.set_state("READY")
+                media_service._assert_library_ready(
+                    lib, self.root / ml.MEDIA_DB_NAME)  # 不抛
+
+    def test_rollback_restores_plain_and_archives_vault(self):
+        """迁移后回滚：媒体回到明文、B 库回到明文、.vault 被改名归档。"""
+        from vault import migrate as vm
+        mig = vm.Migration(self.root, self.store)
+        mig.run()
+        self.assertEqual(self.store.state, vm.STATE_READY)
+        media = self.root / self.rel
+        self.assertTrue(looks_like_vault_file(media))
+        self.assertTrue(vault_db.is_vault_db(self.root / ml.MEDIA_DB_NAME))
+
+        stats = vm.Rollback(self.root, self.store).run()
+        self.assertEqual(stats["groups_restored"], 1)
+        self.assertTrue(stats["db_restored"])
+        self.assertEqual(media.read_bytes(), self.data)
+        self.assertFalse(looks_like_vault_file(media))
+        self.assertFalse(vault_db.is_vault_db(self.root / ml.MEDIA_DB_NAME))
+        # .vault 必须消失，否则服务仍当成加密库
+        self.assertFalse((self.root / ".vault" / "vault.header").exists())
+        self.assertTrue(Path(stats["vault_archived_to"]).is_dir())
+        # B 库明文可读，行仍在
+        conn = sqlite3.connect(str(self.root / ml.MEDIA_DB_NAME))
         try:
-            b.execute("INSERT OR REPLACE INTO files "
-                      "(path, sha256, name, size, kind, msg_id, date) "
-                      "VALUES (?,?,?,?,?,?,?)",
-                      (rel, sha, Path(rel).name, len(data), "photo", 1,
-                       "2026-01-01T00:00:00"))
-            b.commit()
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
         finally:
-            b.close()
-        runtime.encrypt_if_vaulted(p)
+            conn.close()
+        # 清理归档目录，避免 tearDown 前占用
+        shutil.rmtree(stats["vault_archived_to"], ignore_errors=True)
+
+    def test_rollback_aborts_on_sha_mismatch(self):
+        """密文损坏时回滚必须中止，且不留下半截明文。"""
+        from vault import migrate as vm
+        mig = vm.Migration(self.root, self.store)
+        mig.run()
+        media = self.root / self.rel
+        raw = bytearray(media.read_bytes())
+        raw[-1] ^= 0xFF          # 破坏最后一个块的 tag
+        media.write_bytes(bytes(raw))
+        with self.assertRaises(Exception):
+            vm.Rollback(self.root, self.store).run()
+        self.assertFalse(media.with_name(media.name + ".pvlt.tmp").exists())
+
+    def test_verify_sample_covers_recent(self):
+        """抽样校验必须覆盖最近 N 条，且报告如实标注口径。"""
+        from vault import migrate as vm
+        mig = vm.Migration(self.root, self.store)
+        mig.run()
+        conn = sqlite3.connect(str(mig.mig_db))
+        try:
+            result = mig.final_verify(conn, sample_percent=1, recent=100)
+        finally:
+            conn.close()
+        self.assertTrue(result["ok"])
+        self.assertIn("sample", result["mode"])
+        self.assertEqual(result["total_files"], 1)
 
 
 if __name__ == "__main__":

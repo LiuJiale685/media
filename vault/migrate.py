@@ -5,12 +5,16 @@
     run        逐组事务（加密→解密回读校验→替换→重建硬链接→复核），
                断点可恢复（migration.sqlite 状态机）；缩略图逐条加密；
                B 库 sqlcipher_export + 双重校验 + 原库备份后原子替换；
-               最终全量校验（每条 files 行解密比对 sha256）→ vault.state=READY
+               最终校验（默认逐行全量，可抽样）→ vault.state=READY
+    rollback   按 migration.sqlite 的记录**反向解密回明文**（含 B 库、缩略图、
+               硬链接重建），完成后把 .vault 整体改名归档
 
 安全语义：
 - 任何一组失败即中止（fail-fast），已 COMMITTED 的组不回退（可断点续跑）
 - 解密校验通过才删明文（回滚不需要整库备份，方案 §2.3）
 - 「原始库整体保留」不可行（空间），回滚 = 按 COMMITTED 记录反向解密
+- 迁移期间 vault.state=MIGRATING：此时 B 库与媒体可能一新一旧，
+  服务必须拒绝启动（media_service 有对应护栏），见方案 §6「不可自动降级」
 """
 
 from __future__ import annotations
@@ -26,7 +30,8 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from . import crypto
-from .encrypted_io import EncryptedFileReader, encrypt_path, replace_with_retry
+from .encrypted_io import (EncryptedFileReader, decrypt_path, encrypt_path,
+                           replace_with_retry)
 from .format import looks_like_vault_file
 from .vaultstore import (EXEMPT_DIR_NAMES, VAULT_DIR, VaultLocked, VaultStore)
 
@@ -36,6 +41,12 @@ DB_NAME = "media.sqlite"
 TMP_SUFFIX = ".pvlt.tmp"
 SPACE_FACTOR = 1.02
 SPACE_MARGIN_BYTES = 2 * 1024 * 1024 * 1024
+
+# vault.state 的取值（方案 §6）
+STATE_MIGRATING = "MIGRATING"   # 迁移进行中：B 库/媒体可能一新一旧，服务禁止启动
+STATE_READY = "READY"           # 迁移完成且校验通过，可正常服务
+STATE_FAILED = "FAILED"         # 迁移中断（可重跑续跑），服务禁止启动
+STATE_ROLLING_BACK = "ROLLING_BACK"  # 反向解密进行中，同样禁止启动
 
 
 class MigrationError(Exception):
@@ -222,8 +233,12 @@ class Migration:
 
     # ------------------------------------------------------------- 执行
     def run(self, report: Optional[PreflightReport] = None,
-            *, progress=None) -> dict:
-        """执行到完成或失败。返回统计。progress(done, total, label) 可选回调。"""
+            *, progress=None, verify_sample_percent: int = 100,
+            verify_recent: int = 0) -> dict:
+        """执行到完成或失败。返回统计。progress(done, total, label) 可选回调。
+
+        verify_sample_percent / verify_recent：最终校验的口径（见 final_verify）。
+        """
         if not self.store.unlocked:
             raise VaultLocked("vault must be unlocked before migration")
         if report is None:
@@ -238,6 +253,26 @@ class Migration:
                      (time.strftime("%Y-%m-%dT%H:%M:%S"),))
         conn.commit()
 
+        # 先落 MIGRATING：此后任何时候服务启动都会被护栏拦住。
+        # 顺序很重要——必须在改动第一个字节之前写，否则会出现
+        # 「媒体已加密、B 库还是明文」而服务照常启动的窗口。
+        self.store.set_state(STATE_MIGRATING,
+                             started_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        try:
+            return self._run_locked(conn, report, progress,
+                                    verify_sample_percent, verify_recent)
+        except BaseException:
+            # 失败/中断也要留痕：MIGRATING 会让运维以为还活着，FAILED 才是真实状态。
+            # 续跑时下一次 run() 会重新写成 MIGRATING。
+            self.store.set_state(STATE_FAILED,
+                                 failed_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+            raise
+        finally:
+            conn.close()
+
+    def _run_locked(self, conn: sqlite3.Connection, report: PreflightReport,
+                    progress, verify_sample_percent: int,
+                    verify_recent: int) -> dict:
         stats = {"groups": 0, "groups_committed": 0, "thumbs": 0,
                  "thumbs_committed": 0, "db_converted": False,
                  "bytes_plain": 0, "bytes_cipher": 0}
@@ -271,16 +306,18 @@ class Migration:
         if report.db_path is not None:
             stats["db_converted"] = self._convert_db(conn, report)
 
-        verify = self.final_verify(conn)
+        verify = self.final_verify(conn,
+                                   sample_percent=verify_sample_percent,
+                                   recent=verify_recent)
         stats["verify"] = verify
         if not verify["ok"]:
             conn.commit()
             raise MigrationError("最终校验失败:\n  " + "\n  ".join(verify["problems"]))
-        self.store.set_state("READY", migrated_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        self.store.set_state(STATE_READY,
+                             migrated_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
         conn.execute("INSERT OR REPLACE INTO meta VALUES('finished_at',?)",
                      (time.strftime("%Y-%m-%dT%H:%M:%S"),))
         conn.commit()
-        conn.close()
         return stats
 
     # --------------------------------------------------- 组事务（§4.3）
@@ -514,15 +551,41 @@ class Migration:
         return True
 
     # ------------------------------------------------------------ 最终校验
-    def final_verify(self, conn: sqlite3.Connection) -> dict:
+    def final_verify(self, conn: sqlite3.Connection, *,
+                     sample_percent: int = 100, recent: int = 0,
+                     progress=None) -> dict:
+        """解密比对 files 行。默认全量；sample_percent<100 时抽样 + 额外覆盖 recent 条。
+
+        大库全量校验等于再把全库读一遍（1.17 TB ≈ 迁移本身耗时），生产可在
+        停机窗口不足时降为抽样；抽样只证明「样本正确」，报告里如实标注口径。
+        """
         problems: list = []
         # 加密库读行
         from sqlcipher3 import dbapi2 as sc
         c = sc.connect(str(self.root / DB_NAME))
         c.execute(f"PRAGMA key = \"x'{self.store.db_key_hex()}'\"")
         c.row_factory = sc.Row
-        rows = c.execute("SELECT path, sha256, size FROM files").fetchall()
-        for row in rows:
+        # 「最近 N 条」优先按 date：某些早期库/测试库没有 date 列，退回 rowid
+        cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
+        order = "date DESC, rowid DESC" if "date" in cols else "rowid DESC"
+        rows = c.execute(
+            f"SELECT path, sha256, size FROM files ORDER BY {order}"
+        ).fetchall()
+        total_rows = len(rows)
+
+        if sample_percent >= 100:
+            targets = rows
+            mode = "full"
+        else:
+            # 取最近的 recent 条 + 其余按行号等距抽样，保证同一份库每次抽样可复现
+            head = rows[:recent] if recent > 0 else []
+            tail = rows[recent:]
+            step = max(1, 100 // max(sample_percent, 1))
+            sample = tail[::step]
+            targets = head + sample
+            mode = f"sample {sample_percent}% + recent {recent}"
+
+        for i, row in enumerate(targets, 1):
             rel = row["path"].replace("\\", "/")
             p = self.root / rel
             if not p.is_file():
@@ -538,6 +601,8 @@ class Migration:
                                         f"{rd.plain_size} != {row['size']}")
             except Exception as exc:
                 problems.append(f"解密失败: {rel}: {exc}")
+            if progress and (i % 200 == 0 or i == len(targets)):
+                progress(i, len(targets), "verify")
         c.close()
 
         for (trel,) in conn.execute("SELECT path FROM thumbs WHERE state='COMMITTED'"):
@@ -553,7 +618,8 @@ class Migration:
                     problems.append(f"缩略图 magic 异常: {trel}")
             except Exception as exc:
                 problems.append(f"缩略图解密失败: {trel}: {exc}")
-        return {"ok": not problems, "checked_files": len(rows), "problems": problems}
+        return {"ok": not problems, "checked_files": len(targets),
+                "total_files": total_rows, "mode": mode, "problems": problems}
 
 
 def rollback_report(root: Path) -> dict:
@@ -567,5 +633,178 @@ def rollback_report(root: Path) -> dict:
         "WHERE state='COMMITTED'").fetchall()
     thumbs = conn.execute(
         "SELECT COUNT(*) FROM thumbs WHERE state='COMMITTED'").fetchone()[0]
+    total_bytes = conn.execute(
+        "SELECT COALESCE(SUM(plain_size),0) FROM groups "
+        "WHERE state='COMMITTED'").fetchone()[0]
     conn.close()
-    return {"available": True, "groups": groups, "thumbs": thumbs}
+    return {"available": True, "groups": groups, "thumbs": thumbs,
+            "bytes_to_restore": total_bytes}
+
+
+class Rollback:
+    """按 migration.sqlite 的 COMMITTED 记录把库反向解密回明文（方案 §2.3）。
+
+    这是回滚的**唯一**实现：设计前提是「不做整库副本」，所以密文一旦损坏
+    就没有第二条路——因此每组解密后都要用迁移时记录的 verified_sha 校验，
+    校验不过立即中止（此时仍停在密文状态，可继续排查，不会二次破坏）。
+    """
+
+    def __init__(self, root: Path, store: VaultStore):
+        self.root = Path(root)
+        self.store = store
+        self.mig_dir = store.vault_dir / "migration"
+        self.mig_db = self.mig_dir / "migration.sqlite"
+
+    def run(self, *, progress=None, keep_vault: bool = False) -> dict:
+        if not self.store.unlocked:
+            raise VaultLocked("vault must be unlocked before rollback")
+        if not self.mig_db.is_file():
+            raise MigrationError(f"没有迁移记录，无法回滚: {self.mig_db}")
+
+        self.store.set_state(STATE_ROLLING_BACK,
+                             started_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        conn = sqlite3.connect(str(self.mig_db))
+        stats = {"groups_restored": 0, "thumbs_restored": 0, "db_restored": False,
+                 "bytes": 0}
+        try:
+            self._restore_db(conn, stats)
+            self._restore_groups(conn, stats, progress)
+            self._restore_thumbs(conn, stats, progress)
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('rolled_back_at',?)",
+                         (time.strftime("%Y-%m-%dT%H:%M:%S"),))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 回滚完成后 .vault 必须消失，否则服务仍会当成加密库而拒绝起明文读取。
+        # 改名归档而不是删除：万一还要再迁一次，vault.header 里的 salt 还能复用；
+        # 也更方便事后审计。
+        if not keep_vault:
+            archived = self.store.vault_dir.with_name(
+                f"{self.store.vault_dir.name}.rolledback-"
+                f"{time.strftime('%Y%m%d-%H%M%S')}")
+            os.replace(self.store.vault_dir, archived)
+            stats["vault_archived_to"] = str(archived)
+        return stats
+
+    # ------------------------------------------------------------------ B 库
+    def _restore_db(self, conn: sqlite3.Connection, stats: dict) -> None:
+        from . import database
+        db_path = self.root / DB_NAME
+        if not db_path.is_file():
+            return
+        if not database.is_vault_db(db_path):
+            return  # 迁移没走到 B 库转换这一步，保持原样
+        # 优先用迁移时的明文快照（最省事、最可信）；快照丢了才走 sqlcipher_export
+        snapshot = self.mig_dir / "backup" / "media.sqlite.bak"
+        if snapshot.is_file():
+            self._verify_plain_db(snapshot)
+            replace_with_retry(snapshot, db_path)
+        else:
+            tmp = db_path.with_name(DB_NAME + TMP_SUFFIX)
+            tmp.unlink(missing_ok=True)
+            database.export_plain(db_path, self.store.db_key_hex(), tmp)
+            self._verify_plain_db(tmp)
+            replace_with_retry(tmp, db_path)
+        for suffix in ("-wal", "-shm"):
+            Path(str(db_path) + suffix).unlink(missing_ok=True)
+        stats["db_restored"] = True
+
+    @staticmethod
+    def _verify_plain_db(path: Path) -> None:
+        conn = sqlite3.connect(str(path))
+        try:
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise MigrationError(f"回滚出的明文库 integrity_check 失败: {path}")
+            conn.execute("SELECT COUNT(*) FROM files").fetchone()
+        finally:
+            conn.close()
+
+    # --------------------------------------------------------------- 媒体
+    def _restore_groups(self, conn: sqlite3.Connection, stats: dict,
+                        progress) -> None:
+        rows = conn.execute(
+            "SELECT id, repr_path, verified_sha, state FROM groups "
+            "WHERE state='COMMITTED' ORDER BY id").fetchall()
+        for i, (gid, rel, sha, state) in enumerate(rows, 1):
+            paths = [self.root / r[0] for r in conn.execute(
+                "SELECT path FROM paths WHERE group_id=? ORDER BY path", (gid,))]
+            repr_path = self.root / rel
+            if not repr_path.is_file():
+                raise MigrationError(f"回滚中止：代表文件丢失 {rel}")
+            if not looks_like_vault_file(repr_path):
+                # 已是明文（上次回滚中断）→ 只要 sha 对就继续重建链接
+                back = _sha256_file(repr_path)
+                if sha and back != sha:
+                    raise MigrationError(
+                        f"回滚中止：{rel} 已是明文但 sha 不符（{back} != {sha}）")
+            else:
+                tmp = repr_path.with_name(repr_path.name + TMP_SUFFIX)
+                tmp.unlink(missing_ok=True)
+                mtime = repr_path.stat().st_mtime
+                back = decrypt_path(repr_path, tmp, self.store)
+                if sha and back != sha:
+                    tmp.unlink(missing_ok=True)
+                    raise MigrationError(
+                        f"回滚中止：{rel} 解密后 sha 与迁移记录不符"
+                        f"（{back} != {sha}）")
+                replace_with_retry(tmp, repr_path)
+                os.utime(repr_path, (time.time(), mtime))
+                stats["bytes"] += repr_path.stat().st_size
+            # 重建硬链接（与迁移对称：先落代表文件，再从它链接其余路径）
+            target_ino = repr_path.stat().st_ino
+            for p in paths:
+                if p == repr_path:
+                    continue
+                try:
+                    if p.stat().st_ino == target_ino:
+                        continue
+                except OSError:
+                    pass
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                os.link(repr_path, p)
+            conn.execute("UPDATE groups SET state='RESTORED' WHERE id=?", (gid,))
+            conn.commit()
+            stats["groups_restored"] += 1
+            if progress:
+                progress(i, len(rows), rel)
+
+    # -------------------------------------------------------------- 缩略图
+    def _restore_thumbs(self, conn: sqlite3.Connection, stats: dict,
+                        progress) -> None:
+        rows = conn.execute(
+            "SELECT path, plain_sha FROM thumbs WHERE state='COMMITTED' "
+            "ORDER BY path").fetchall()
+        for i, (rel, sha) in enumerate(rows, 1):
+            p = self.root / rel
+            if not p.is_file():
+                continue
+            if not looks_like_vault_file(p):
+                stats["thumbs_restored"] += 1
+                continue
+            tmp = p.with_name(p.name + TMP_SUFFIX)
+            tmp.unlink(missing_ok=True)
+            mtime = p.stat().st_mtime
+            back = decrypt_path(p, tmp, self.store)
+            if sha and back != sha:
+                tmp.unlink(missing_ok=True)
+                raise MigrationError(
+                    f"回滚中止：缩略图 {rel} 解密后 sha 不符")
+            replace_with_retry(tmp, p)
+            os.utime(p, (time.time(), mtime))
+            conn.execute("UPDATE thumbs SET state='RESTORED' WHERE path=?", (rel,))
+            conn.commit()
+            stats["thumbs_restored"] += 1
+            if progress:
+                progress(i, len(rows), rel)
+
+
+def _sha256_file(path: Path) -> str:
+    d = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            d.update(chunk)
+    return d.hexdigest()
