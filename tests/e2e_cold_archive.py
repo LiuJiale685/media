@@ -385,9 +385,11 @@ def main() -> int:
             if not made:  # 没有 ffmpeg 时退化成假视频（抽帧必然失败，正好测降级）
                 vpath.write_bytes(b"not-a-real-video" * 50)
             vsha = hashlib.sha256(vpath.read_bytes()).hexdigest()
-            drel = "media/2026/05/d1.pdf"
+            drel = "media/2026/05/d1.docx"
             dpath = lib2 / drel
-            dpath.write_bytes(b"%PDF-1.4 no thumb")
+            # 用非 PDF 的文档类型验证 not_visual 分支：装了 pypdfium2 时 .pdf 会真的
+            # 进入 L2 渲染，失败原因变成 decode_failed，掩盖了「不可抽帧」这条语义。
+            dpath.write_bytes(b"PK\x03\x04 fake docx, no thumb")
             dsha = hashlib.sha256(dpath.read_bytes()).hexdigest()
             conn2.execute(
                 "INSERT INTO files (path, sha256, name, size, kind, msg_id, duration, date) "
@@ -397,7 +399,7 @@ def main() -> int:
             conn2.execute(
                 "INSERT INTO files (path, sha256, name, size, kind, msg_id, date) "
                 "VALUES (?,?,?,?,?,?,?)",
-                (drel, dsha, "d1.pdf", dpath.stat().st_size, "document", 2,
+                (drel, dsha, "d1.docx", dpath.stat().st_size, "document", 2,
                  f"{MONTH}-01T10:00:00"))
             conn2.commit()
             check("视频初始没有缩略图", not mstore.has_thumb(lib2, vsha), "待门禁补图")

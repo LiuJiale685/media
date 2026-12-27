@@ -7,7 +7,7 @@
 
 ## 统计
 
-- `sqlite3.connect`：18 处
+- `sqlite3.connect`：17 处
 - `_connect(`：13 处
 - `connect_db(`：2 处
 - `open_b_db(`：3 处
@@ -18,7 +18,7 @@
 
 - A 库 / 迁移状态库（CLI 查询，明文）：2 处
 - A 库（只读，明文）：1 处
-- A/B 库（排障）：2 处
+- A/B 库（排障）：1 处
 - B 库：11 处
 - B 库 / 会话：14 处
 - B 库（SQLCipher 工厂）：3 处
@@ -32,13 +32,12 @@
 
 | 文件 | 行 | 类型 | 归属 | 代码 |
 | --- | --- | --- | --- | --- |
-| `archive.py` | 1093 | `sqlite3.connect` | B 库 | `src = sqlite3.connect(str(a_path))` |
+| `archive.py` | 1139 | `sqlite3.connect` | B 库 | `src = sqlite3.connect(str(a_path))` |
 | `contracts_media.py` | 127 | `connect_db(` | 契约（冻结，不改） | `def connect_db(db_path: Path) -> sqlite3.Connection:` |
 | `contracts_media.py` | 128 | `row_factory` | 契约（冻结，不改） | `"""只读/通用连接（row_factory=Row，5 秒忙等）。两端浏览查询统一走这里。"""` |
 | `contracts_media.py` | 129 | `sqlite3.connect` | 契约（冻结，不改） | `conn = sqlite3.connect(db_path, timeout=5)` |
 | `contracts_media.py` | 130 | `row_factory` | 契约（冻结，不改） | `conn.row_factory = sqlite3.Row` |
-| `db_check.py` | 89 | `sqlite3.connect` | A/B 库（排障） | `conn = sqlite3.connect(db_path)` |
-| `db_check.py` | 160 | `sqlite3.connect` | A/B 库（排障） | `conn = sqlite3.connect(db_path)` |
+| `db_check.py` | 48 | `sqlite3.connect` | A/B 库（排障） | `return sqlite3.connect(db_path), False` |
 | `export_media.py` | 49 | `row_factory` | B 库（只读） | `conn.row_factory = sqlite3.Row` |
 | `media_service.py` | 85 | `row_factory` | B 库 / 会话 | `conn.row_factory = sqlite3.Row` |
 | `media_service.py` | 269 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
@@ -51,9 +50,9 @@
 | `media_service.py` | 1052 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
 | `media_service.py` | 1188 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
 | `media_service.py` | 1213 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
-| `media_service.py` | 2573 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
-| `media_service.py` | 2921 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
-| `media_service.py` | 3080 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
+| `media_service.py` | 2576 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
+| `media_service.py` | 2924 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
+| `media_service.py` | 3083 | `_connect(` | B 库 / 会话 | `conn = _connect(db_path)` |
 | `media_store.py` | 1029 | `sqlite3.connect` | B 库 | `conn = sqlite3.connect(path, timeout=10)` |
 | `media_store.py` | 1054 | `open_b_db(` | B 库 | `return open_b_db(path)` |
 | `media_store.py` | 1057 | `open_b_db(` | B 库 | `def open_b_db(path: Path) -> sqlite3.Connection:` |
@@ -61,8 +60,8 @@
 | `media_store.py` | 1074 | `sqlite3.connect` | B 库 | `conn = sqlite3.connect(path, timeout=10)` |
 | `media_store.py` | 1105 | `runtime.open_db(` | B 库 | `return vault_runtime.open_db(db_path, timeout=5)` |
 | `media_store.py` | 1106 | `connect_db(` | B 库 | `return connect_db(db_path)` |
-| `migrate_library.py` | 389 | `sqlite3.connect` | B 库 | `sconn = sqlite3.connect(f"file:{src / 'index.sqlite'}?mode=ro", uri=True)` |
-| `migrate_library.py` | 392 | `open_b_db(` | B 库 | `b_conn = open_b_db(dst / "media.sqlite")  # 不存在则按 B schema 创建` |
+| `migrate_library.py` | 428 | `sqlite3.connect` | B 库 | `sconn = sqlite3.connect(f"file:{src / 'index.sqlite'}?mode=ro", uri=True)` |
+| `migrate_library.py` | 431 | `open_b_db(` | B 库 | `b_conn = open_b_db(dst / "media.sqlite")  # 不存在则按 B schema 创建` |
 | `sync_to_media.py` | 374 | `sqlite3.connect` | A 库（只读，明文） | `a_conn = sqlite3.connect(f"file:{a_path.as_posix()}?mode=ro", uri=True, timeout=10)` |
 | `transfer_media.py` | 48 | `row_factory` | B 库（源+目标） | `conn.row_factory = sqlite3.Row` |
 | `vault/database.py` | 80 | `row_factory` | B 库（SQLCipher 工厂） | `conn.row_factory = _sc.Row` |

@@ -1820,8 +1820,9 @@ class LedgerBackupTest(unittest.TestCase):
         self.assertTrue(zp.name.startswith("ledger_demo_"))
         self.assertEqual(zp.parent.name, cold_archive.ARCHIVES_DIR_NAME)
         self.assertEqual(sorted(result["members"]),
-                         ["config.json", "media.sqlite", "messages.jsonl",
-                          "raw_messages.jsonl.gz"])
+                         ["LEDGER_README.txt", "config.json", "media.sqlite",
+                          "messages.jsonl", "raw_messages.jsonl.gz"])
+        self.assertFalse(result["from_cipher"])     # 明文库：直接 VACUUM INTO
         with zipfile.ZipFile(zp) as zf:
             self.assertEqual(sorted(zf.namelist()), sorted(result["members"]))
             cfg = json.loads(zf.read("config.json").decode("utf-8"))

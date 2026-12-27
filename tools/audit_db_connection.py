@@ -14,7 +14,6 @@ OWNER = {
     "contracts_dl.py": "契约（冻结，不改）",
     "vault/database.py": "B 库（SQLCipher 工厂）",
     "vault/runtime.py": "B 库（按文件头分流：明文走 sqlite3）",
-    "vault_serve.py": "B 库（只读试用服务）",
     "vault_migrate.py": "A 库 / 迁移状态库（CLI 查询，明文）",
     "visual_dedup.py": "B 库",
     "media_store.py": "B 库",

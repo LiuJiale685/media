@@ -1049,6 +1049,50 @@ def rebuild_from_package(conn: sqlite3.Connection, library_root: Path,
 # --------------------------------------------------------------------------- #
 
 LEDGER_PREFIX = "ledger_"
+LEDGER_README = "LEDGER_README.txt"
+
+# 账本包里的说明文件：明确写清「这是明文账本、不含媒体、不含密码」，
+# 避免用户以为是加密包而随手放到不安全的地方。
+LEDGER_NOTE = """账本备份（明文）
+================
+
+本包用于数据库损坏/丢失后的冷启动恢复，内容全部是**明文**：
+  media.sqlite          B 库快照（文件名、sha256、标签、合集、归档账本）
+  index.sqlite          A 库下载流水快照（若原库存在）
+  messages.jsonl        消息流水
+  raw_messages.jsonl.gz 原始消息快照（若原库存在）
+  config.json           配置视图（已剔除明文归档密码）
+
+不含媒体内容，不含任何密码，但**包含文件名与标签文字**。
+请把它当作隐私数据保管，上传网盘时使用自己的加密空间。
+
+加密库说明：本快照已从 SQLCipher 解开为明文，因此即使 .vault/ 丢失，
+也能直接用 sqlite3 打开恢复；代价是它不再具备静态加密保护。
+"""
+
+
+def _ledger_plain_snapshot(conn, library_root: Path, dest: Path) -> bool:
+    """把 B 库拍成**明文**快照（加密库先解密）。返回源库是否为加密库。
+
+    为什么不用 VACUUM INTO：在 sqlcipher 连接上 VACUUM INTO 会继承密钥，
+    产出的快照仍是密文 —— 而账本包里不含 .vault/，冷启动时根本解不开，
+    备份在最需要它的场景下等于废纸（实测见 docs/plans 业务链路复核）。
+    """
+    try:
+        from vault import database as vault_db
+        from vault import runtime as vault_runtime
+    except Exception:                                    # pragma: no cover
+        vault_db = vault_runtime = None
+    root = vault_runtime.root_of(library_root) if vault_runtime else None
+    if root is None or not vault_db.is_vault_db(library_root / MEDIA_DB_NAME):
+        conn.execute("VACUUM INTO ?", (str(dest),))       # 明文库：原路径最快
+        return False
+    store = vault_runtime.store(root)
+    if not store.unlocked:
+        from vault.vaultstore import VaultLocked
+        raise VaultLocked(f"保险箱未解锁，无法导出账本备份: {root}")
+    vault_db.export_plain(library_root / MEDIA_DB_NAME, store.db_key_hex(), dest)
+    return True
 
 
 def _safe_name_part(text: str) -> str:
@@ -1063,13 +1107,15 @@ def export_ledger_backup(library_root: Path, conn: sqlite3.Connection, cfg: dict
     """导出账本为 ledger_<库ID>_<日期>.zip，放入 staging（archives/）。
 
     成员：
-      - media.sqlite          B 库 VACUUM INTO 一致性快照（conn 即 B；state/标签/账本全在此）
+      - media.sqlite          B 库一致性快照（**明文**；加密库在此处解密）
       - index.sqlite          A 库（下载流水）快照，若库目录存在（冷启动重下判重要用）
       - messages.jsonl        消息流水（扫描记录）
       - raw_messages.jsonl.gz 原始消息快照（若存在）
       - config.json           剔除明文归档密码后的配置视图（config.json + libraries.json 合并，冷启动还原要用库注册信息）
+      - LEDGER_README.txt     说明本包是明文账本、不含媒体与密码
 
     不加密：账本不含媒体内容，也不含明文密码；包本身要用户自己上传网盘。
+    加密库必须导出为明文快照，否则包里缺 .vault/ 时无法恢复（见 _ledger_plain_snapshot）。
     同名（同一天重复导出）直接覆盖——备份只保留最新一份。
     """
     library_root = Path(library_root).resolve()
@@ -1084,7 +1130,7 @@ def export_ledger_backup(library_root: Path, conn: sqlite3.Connection, cfg: dict
         tmp = Path(td)
         # B：业务库是账本核心，必须独立备份（不可从 A 重建，方案 §325）
         snap_b = tmp / MEDIA_DB_NAME
-        conn.execute("VACUUM INTO ?", (str(snap_b),))
+        from_cipher = _ledger_plain_snapshot(conn, library_root, snap_b)
         members.append(MEDIA_DB_NAME)
         # A：下载流水（若存在）一并快照，便于冷启动后下载端判重不重下
         a_path = library_root / DB_NAME
@@ -1108,6 +1154,9 @@ def export_ledger_backup(library_root: Path, conn: sqlite3.Connection, cfg: dict
             "utf-8")
         members.append("config.json")
 
+        (tmp / LEDGER_README).write_text(LEDGER_NOTE, "utf-8")
+        members.append(LEDGER_README)
+
         tmp_zip = tmp / name
         with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             for m in members:
@@ -1123,4 +1172,5 @@ def export_ledger_backup(library_root: Path, conn: sqlite3.Connection, cfg: dict
         "size": zip_path.stat().st_size,
         "sha256": digest,
         "members": members,
+        "from_cipher": from_cipher,
     }

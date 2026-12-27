@@ -13,7 +13,7 @@
 | `vault/encrypted_io.py` | 流式加密（stat 预定 plain_size）、随机读解密、read/seek/tell 文件对象接口 | §5.1 |
 | `vault/migrate.py` | 硬链接整组事务 + 断点恢复 + 库外链接检测 + 空间门禁 + SQLCipher B 库转换 + 全量校验 | §4.3 / §2.2 / §2.3 |
 | `vault_migrate.py` | CLI：preflight / run / verify / status / rollback-report（密码仅 getpass/stdin） | §6 Runbook |
-| `vault_serve.py` | 127.0.0.1 试用服务：画廊 / Range 播放 / 423 锁定 / unlock API | §5.6 M3-lite |
+| ~~`vault_serve.py`~~ | 127.0.0.1 试用服务（M3-lite）——**已删除**：正式服务 `media_service` 已完整覆盖 §5.6 接口面 | §5.6 |
 | `tests/test_vault_crypto.py` | 11 个用例：篡改/截断/换块/改头/错密码/跨库 + 迁移/恢复/库外链接中止 | §7 |
 
 ## 2. 验收结果（对照方案 §7）
@@ -56,5 +56,5 @@
 python vault_migrate.py preflight "H:\Sky Mirror\test"
 python vault_migrate.py run "H:\Sky Mirror\test"          :: 密码终端无回显输入
 python vault_migrate.py verify "H:\Sky Mirror\test"
-python vault_serve.py "H:\Sky Mirror\test"                :: 试用 http://127.0.0.1:8767/
+python media_service.py --library "H:\Sky Mirror\test"    :: 正式服务（解锁走网页）
 ```

@@ -8,7 +8,7 @@
 - 迁移引擎（vault.migrate，硬链接整组事务 + 断点恢复 + SQLCipher B 库转换）
 
 依赖：PyNaCl（>=1.5，argon2id + XChaCha20-Poly1305-IETF）、cryptography（HKDF）、
-sqlcipher3-wheels（仅 B 库加密与 vault_serve 需要）。
+sqlcipher3-wheels（仅 B 库加密需要）。
 """
 
 from .format import HEADER_LEN, CHUNK_SIZE, MAGIC, VaultFormatError

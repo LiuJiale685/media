@@ -19,10 +19,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from vault import database, runtime
+from vault import database as vault_db, runtime
 from vault.encrypted_io import EncryptedFileReader
 from vault.format import HEADER_LEN, looks_like_vault_file, unpack_header
 from vault.vaultstore import VaultLocked, VaultStore, WrongPassword
@@ -136,7 +137,7 @@ class DatabaseLayer(VaultRuntimeBase):
         conn.commit()
         conn.close()
 
-        self.assertTrue(database.is_vault_db(db))
+        self.assertTrue(vault_db.is_vault_db(db))
         rconn = runtime.open_db(db)
         try:
             self.assertIsInstance(rconn.row_factory, type(sc.Row))
@@ -683,6 +684,211 @@ class Workflows(VaultRuntimeBase):
             self.assertEqual(svc.stats("L1")["files"], 1)
         finally:
             svc.ml.get_library, svc.ml.library_db_path = orig_get, orig_db
+
+
+class Tooling(VaultRuntimeBase):
+    """加密库上的运维工具：库迁移 / 账本备份 / 排障 / 明文专用工具拒绝。"""
+
+    def test_migrate_cipher_to_cipher(self):
+        """加密库 → 加密库：目标仍是密文，sha256 按明文比对不再误报失败。"""
+        import migrate_library as mlib
+        self._unlock()
+        data = b"JPEG" + b"\x00" * 8000
+        sha = _sha(data)
+        src_rel = "media/2026/01/a.jpg"
+        self._mk_library_file(src_rel, data, sha)
+        dst_root = self.tmp / "dst"
+        dst_root.mkdir()
+        dst_store = runtime.store(dst_root)
+        dst_store.create(PW)
+        dst_store.unlock(PW)
+
+        mlib.run_migration(str(self.root), str(dst_root), copy=True,
+                           update_cfg=False, verify_hash=True,
+                           log_cb=lambda m: None)
+        tgt = dst_root / src_rel
+        self.assertTrue(looks_like_vault_file(tgt))
+        self.assertEqual(runtime.read_bytes(tgt), data)
+        conn = ml.open_b_db(dst_root / ml.MEDIA_DB_NAME)
+        try:
+            row = conn.execute("SELECT sha256, size FROM files").fetchone()
+            self.assertEqual(row[0], sha)          # 明文 sha
+            self.assertEqual(row[1], len(data))    # 明文 size
+        finally:
+            conn.close()
+
+    def test_migrate_cipher_to_plain_writes_plain(self):
+        """加密库 → 明文库：必须落明文（旧实现会把密文搬过去，静默污染）。"""
+        import migrate_library as mlib
+        self._unlock()
+        data = b"JPEG" + b"\x00" * 4000
+        sha = _sha(data)
+        rel = "media/2026/01/b.jpg"
+        self._mk_library_file(rel, data, sha)
+        dst_root = self.tmp / "plain_dst"
+        dst_root.mkdir()
+
+        mlib.run_migration(str(self.root), str(dst_root), copy=True,
+                           update_cfg=False, verify_hash=True,
+                           log_cb=lambda m: None)
+        tgt = dst_root / rel
+        self.assertTrue(tgt.is_file())
+        self.assertFalse(looks_like_vault_file(tgt), "明文库里不能出现密文")
+        self.assertEqual(tgt.read_bytes(), data)
+
+    def test_migrate_thumb_stays_sealed(self):
+        import migrate_library as mlib
+        self._unlock()
+        data = b"JPEG" + b"\x00" * 2000
+        sha = _sha(data)
+        rel = "media/2026/01/c.jpg"
+        self._mk_library_file(rel, data, sha)
+        tp = ml.thumb_path(self.root, sha)
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_bytes(b"THUMB" * 40)
+        runtime.encrypt_if_vaulted(tp)
+
+        dst_root = self.tmp / "thumb_dst"
+        dst_root.mkdir()
+        dst_store = runtime.store(dst_root)
+        dst_store.create(PW)
+        dst_store.unlock(PW)
+        mlib.run_migration(str(self.root), str(dst_root), copy=True,
+                           update_cfg=False, log_cb=lambda m: None)
+        t2 = ml.thumb_path(dst_root, sha)
+        self.assertTrue(t2.is_file())
+        self.assertTrue(looks_like_vault_file(t2))
+        self.assertEqual(runtime.read_bytes(t2), b"THUMB" * 40)
+
+    def test_ledger_backup_plain_snapshot(self):
+        """账本备份必须是可离线打开的明文快照（包里没有 .vault/）。"""
+        import archive as arc
+        self._unlock()
+        self._mk_library_file("media/2026/01/a.jpg", b"JPEG" * 100, _sha(b"JPEG" * 100))
+        self._cipherize_b_db()
+        conn = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
+        try:
+            res = arc.export_ledger_backup(self.root, conn, {}, library_id="L1")
+        finally:
+            conn.close()
+        self.assertTrue(res["from_cipher"])
+        self.assertIn(arc.LEDGER_README, res["members"])
+        import zipfile
+        with zipfile.ZipFile(Path(res["path"])) as zf:
+            snap = zf.read(ml.MEDIA_DB_NAME)
+            self.assertTrue(zf.read(arc.LEDGER_README).decode("utf-8"))
+        self.assertTrue(snap.startswith(b"SQLite format 3\x00"), "快照必须明文")
+        out = self.tmp / "restored.db"
+        out.write_bytes(snap)
+        raw = sqlite3.connect(out)     # 裸 sqlite3 能开 → 冷启动可恢复
+        try:
+            self.assertEqual(raw.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        finally:
+            raw.close()
+
+    def test_db_check_opens_cipher_db(self):
+        """排障工具必须能检查加密 B 库（旧实现裸 sqlite3 → not a database）。"""
+        import db_check
+        self._unlock()
+        self._mk_library_file("media/2026/01/a.jpg", b"JPEG" * 100, _sha(b"JPEG" * 100))
+        self._cipherize_b_db()
+        self.assertTrue(vault_db.is_vault_db(self.root / ml.MEDIA_DB_NAME))
+
+        db_check._pw_cache = PW
+        errors, warns = db_check.check(self.root / ml.MEDIA_DB_NAME, "B")
+        self.assertEqual(errors, [])
+
+    def test_db_check_refuses_when_locked(self):
+        import db_check
+        self._unlock()
+        self._cipherize_b_db()
+
+        runtime.lock(self.root)
+        runtime._stores.clear()
+        runtime._roots.clear()
+        db_check._pw_cache = None       # 无密码可用
+        with mock.patch.object(db_check, "_read_password", lambda: None):
+            with self.assertRaises(RuntimeError) as ctx:
+                db_check.check(self.root / ml.MEDIA_DB_NAME, "B")
+        self.assertIn("锁定", str(ctx.exception))
+
+    def test_mp4_ts_fix_refuses_sealed(self):
+        import mp4_ts_fix
+        self._unlock()
+        v = self.root / "media" / "v.mp4"
+        v.parent.mkdir(parents=True, exist_ok=True)
+        v.write_bytes(b"\x00\x00\x00\x08ftypisom" + b"\x00" * 400)
+        runtime.encrypt_if_vaulted(v)
+
+        class Args:
+            check = False
+            inplace = False
+            output_dir = None
+            suffix = "_fixed"
+
+        status, _, msg, _ = mp4_ts_fix.process_one(v, Args())
+        self.assertEqual(status, "SKIP")
+        self.assertIn("加密保险箱", msg)
+
+    def test_reveal_refuses_sealed(self):
+        import media_service as svc
+        self._unlock()
+        rel = "media/2026/01/a.jpg"
+        self._mk_library_file(rel, b"JPEG" * 100, _sha(b"JPEG" * 100))
+        with self.assertRaises(ValueError) as ctx:
+            svc.reveal_file({"id": "L1", "name": "L1", "path": str(self.root)}, rel)
+        self.assertIn("加密", str(ctx.exception))
+
+    # --- helpers ---
+    def _cipherize_b_db(self):
+        """把库内 B 库真转成 SQLCipher（与迁移同路径：明文直连 + ATTACH 带 KEY）。"""
+        import sqlcipher3.dbapi2 as sc
+        db = self.root / ml.MEDIA_DB_NAME
+        if vault_db.is_vault_db(db):
+            return
+        conn = ml.open_b_db(db)
+        conn.close()
+        enc = self.root / "_enc.sqlite"
+        enc.unlink(missing_ok=True)
+        key = self.store.db_key_hex()
+        raw = sc.connect(str(db))
+        try:
+            raw.execute(f"ATTACH DATABASE '{enc.as_posix()}' AS enc KEY \"x'{key}'\"")
+            raw.execute("SELECT sqlcipher_export('enc')")
+            raw.execute("DETACH DATABASE enc")
+            raw.commit()
+        finally:
+            raw.close()
+        for x in self.root.glob("media.sqlite-*"):
+            x.unlink(missing_ok=True)
+        enc.replace(db)
+
+    def _mk_library_file(self, rel, data, sha):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        a = sqlite3.connect(self.root / ml.DB_NAME)
+        try:
+            a.executescript(ml._A_FILES_TABLE_DDL)
+            a.execute(
+                "INSERT OR REPLACE INTO files(path,sha256,name,size,kind,msg_id,"
+                "caption,date,mime) VALUES(?,?,?,?,?,?,?,?,?)",
+                (rel, sha, Path(rel).name, len(data), "photo", 1, "",
+                 "2026-01-01T00:00:00+00:00", "image/jpeg"))
+            a.commit()
+        finally:
+            a.close()
+        b = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
+        try:
+            b.execute("INSERT OR REPLACE INTO files "
+                      "(path, sha256, name, size, kind, msg_id, date) "
+                      "VALUES (?,?,?,?,?,?,?)",
+                      (rel, sha, Path(rel).name, len(data), "photo", 1,
+                       "2026-01-01T00:00:00"))
+            b.commit()
+        finally:
+            b.close()
+        runtime.encrypt_if_vaulted(p)
 
 
 if __name__ == "__main__":

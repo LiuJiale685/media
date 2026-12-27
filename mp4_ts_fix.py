@@ -30,6 +30,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+try:  # 加密保险箱：本工具只处理明文 MP4，加密库里的文件必须显式拒绝
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover - 未装 vault 依赖时按纯明文库处理
+    vault_runtime = None
+
 CONTAINERS = frozenset({
     'moov', 'trak', 'mdia', 'minf', 'stbl', 'edts',
     'mvex', 'moof', 'traf', 'mfra', 'sinf', 'schi',
@@ -249,6 +254,24 @@ def analyze_video_track(f, tbl, timescale, mdhd_duration):
     return True, info, {stts_box['off']: new_stts_bytes, tbl['ctts']['off']: new_ctts_bytes}
 
 
+def _sealed_reason(src) -> str | None:
+    """加密库里的文件返回拒绝理由；可处理时返回 None。
+
+    本工具直接读写 MP4 容器字节（解析 moov、重写 stts/ctts、os.replace 原地覆盖），
+    整条链路都假设明文。对密文操作只会得到「未找到 moov」，而一旦真的处理成功，
+    修好的明文会被 os.replace 写回加密库 —— 静默把内容变成明文。
+    因此这里显式拒绝，而不是让它在密文上猜。
+    """
+    if vault_runtime is None:
+        return None
+    try:
+        if vault_runtime.is_vault_file(src):
+            return "该文件在加密保险箱内，本工具只支持明文 MP4（请先导出为明文再修复）"
+    except Exception:
+        return None
+    return None
+
+
 def inspect_file(path):
     """解析文件，返回 (moov 节点, 顶层节点列表, 诊断结果列表, 替换表)。"""
     size = os.path.getsize(path)
@@ -356,6 +379,9 @@ def copy_range(f, g, start, end):
 
 def process_one(src, args):
     src = Path(src)
+    sealed = _sealed_reason(src)
+    if sealed:
+        return 'SKIP', str(src), sealed, None
     try:
         moov, top, results, replacements = inspect_file(str(src))
     except Exception as e:
@@ -396,6 +422,8 @@ def process_one(src, args):
         if shift:
             msg += f', moov 变化 {shift:+d} 字节'
         if args.inplace:
+            if vault_runtime is not None and vault_runtime.root_of(src) is not None:
+                raise RuntimeError('加密库内不支持原地修复（会把明文写回加密目录）')
             os.replace(dst, str(src))
             dst = str(src)
             msg += '（原地替换）'

@@ -49,7 +49,26 @@ from pathlib import Path
 from media_store import (load_media_config, save_media_config, open_a_db, open_b_db,
                          sha256_file)
 
+try:  # 加密保险箱（方案 §5.2 / §5.8）：库迁移必须按明文语义搬运
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover - 未装 vault 依赖时退回纯明文库行为
+    vault_runtime = None
+
 TEXT_PREFIX = "@text/"
+
+
+def _plain_size(path: Path) -> int:
+    """明文大小（加密文件读头）。进度统计与重入判断都用它。"""
+    if vault_runtime is not None:
+        return vault_runtime.plain_size(path)
+    return path.stat().st_size
+
+
+def _plain_sha(path: Path) -> str:
+    """明文 sha256（加密文件先解密再算，绝不对密文求哈希）。"""
+    if vault_runtime is not None:
+        return vault_runtime.sha256_plain_file(path)
+    return sha256_file(path)
 
 
 def log(msg: str) -> None:
@@ -151,7 +170,7 @@ def build_plan(src: Path, dst: Path, sconn, dconn) -> Plan:
         else:
             batch_main[sha] = new_rel
             plan.copies.append((rel, new_rel))
-            plan.copy_bytes += src_file.stat().st_size
+            plan.copy_bytes += _plain_size(src_file)
 
     plan.db_rows.extend(plan.text_rows)
 
@@ -168,18 +187,31 @@ def build_plan(src: Path, dst: Path, sconn, dconn) -> Plan:
 
 
 def copy_file(src: Path, dst: Path, verify_hash: str | None = None) -> None:
+    """按明文语义复制：源加密则解密，目标加密则重新加密（方案 §5.8）。
+
+    不走 shutil.copy2 —— 那会把密文当字节流搬进明文库（静默污染），
+    或在两个加密库之间做密文比对导致 sha256 校验必然失败。
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() and dst.stat().st_size == src.stat().st_size:
-        return  # 重入：已复制过且大小一致
-    shutil.copy2(src, dst)
-    if dst.stat().st_size != src.stat().st_size:
+    src_size, dst_size = _plain_size(src), (_plain_size(dst) if dst.exists() else -1)
+    if dst.exists() and dst_size == src_size:
+        return  # 重入：已复制过且明文大小一致
+    if vault_runtime is not None:
+        vault_runtime.copy_file(src, dst)
+    else:
+        shutil.copy2(src, dst)
+    if _plain_size(dst) != src_size:
         raise RuntimeError(f"复制校验失败（大小不符）：{dst}")
-    if verify_hash and sha256_file(dst) != verify_hash:
+    if verify_hash and _plain_sha(dst) != verify_hash:
         raise RuntimeError(f"复制校验失败（sha256 不符）：{dst}")
 
 
 def make_link(target: Path, existing: Path) -> None:
-    """把 target 建成 existing 的硬链接；target 已存在时先比 inode。"""
+    """把 target 建成 existing 的硬链接；target 已存在时先比 inode。
+
+    加密库内硬链接直接把密文 inode 链过去（同一把密钥，无需重加密）；
+    跨加密/明文库边界时硬链接无意义，退化为 copy_file 的明文语义复制。
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         try:
@@ -188,13 +220,20 @@ def make_link(target: Path, existing: Path) -> None:
         except OSError:
             pass
         target.unlink()
+    if vault_runtime is not None:
+        sealed_target = (vault_runtime.root_of(target) is not None
+                         and not vault_runtime.is_exempt(target))
+        sealed_existing = vault_runtime.is_vault_file(existing)
+        if sealed_target != sealed_existing:
+            copy_file(existing, target)   # 跨边界：本质是格式转换，不能硬链接
+            return
     tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex[:6]}.link")
     try:
         os.link(existing, tmp)
         tmp.replace(target)
     except OSError:
         tmp.unlink(missing_ok=True)
-        shutil.copy2(existing, target)  # 非 NTFS 等不支持硬链接时退化为副本
+        copy_file(existing, target)  # 非 NTFS 等不支持硬链接时退化为副本
 
 
 def merge_db(a_conn, b_conn, plan: Plan, sconn) -> None:
@@ -422,7 +461,7 @@ def run_migration(source: str, target: str, *, copy: bool = False, preview: bool
     for i, (srel, drel) in enumerate(plan.copies, 1):
         copy_file(src / srel, dst / drel,
                   verify_hash=sha_by_rel.get(drel) if verify_hash else None)
-        done_bytes += (dst / drel).stat().st_size
+        done_bytes += _plain_size(dst / drel)
         if i % 20 == 0 or i == len(plan.copies):
             pct = done_bytes / plan.copy_bytes * 100 if plan.copy_bytes else 100
             log(f"    {i}/{len(plan.copies)} 个，{done_bytes/1048576/1024:.2f} GB"
@@ -450,7 +489,11 @@ def run_migration(source: str, target: str, *, copy: bool = False, preview: bool
                 tp = dst / rel
                 if not tp.exists():
                     tp.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(p, tp)
+                    # 缩略图同样按明文语义搬运（加密库的缩略图也是密文）
+                    if vault_runtime is not None:
+                        vault_runtime.copy_file(p, tp)
+                    else:
+                        shutil.copy2(p, tp)
                     n_thumb += 1
     log(f"    新增缩略图 {n_thumb} 个")
     result["thumbs_added"] = n_thumb

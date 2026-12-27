@@ -1644,6 +1644,9 @@ def reveal_file(lib: dict, rel_path: str) -> dict:
             raise ValueError("目录不存在")
         os.startfile(str(parent))
         return {"path": str(parent), "selected": False}
+    # 加密库里的文件是密文：在资源管理器里双击打不开，只会让用户以为文件坏了
+    if vault is not None and vault.is_vault_file(target):
+        raise ValueError("该文件已加密，资源管理器无法打开；请在网页中查看，或先导出为明文")
     # explorer /select 会打开父目录并选中文件（Windows 专用）
     import subprocess
     subprocess.Popen(["explorer", "/select,", str(target)])

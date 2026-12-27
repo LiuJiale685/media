@@ -27,6 +27,62 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import media_store as ml  # noqa: E402
 
+try:  # 加密保险箱（方案 §2.2）：B 库可能是 SQLCipher，裸 sqlite3 会报 not a database
+    from vault import database as vault_db
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover - 未装 vault 依赖时按纯明文库处理
+    vault_db = vault_runtime = None
+
+
+def open_for_check(db_path: Path, kind: str = "B"):
+    """按库类型打开用于检查的连接。
+
+    A 库 index.sqlite 在加密库里仍保持明文（方案 §5.8），走裸 sqlite3；
+    B 库若是 SQLCipher，必须用 .vault 里的 DbKey 解密——这里复用已解锁的
+    runtime store；未解锁且给了密码时现场解锁，否则明确报错而不是
+    「file is not a database」。
+    """
+    db_path = Path(db_path)
+    is_enc = vault_db is not None and vault_db.is_vault_db(db_path)
+    if not is_enc:
+        return sqlite3.connect(db_path), False
+    if vault_runtime is None:
+        raise RuntimeError(
+            "该库是加密库，但当前环境缺少 vault 依赖（pip install -r requirements-vault.txt）")
+    root = vault_runtime.root_of(db_path)
+    if root is None:
+        raise RuntimeError(f"加密库不在任何保险箱内：{db_path}")
+    store = vault_runtime.store(root)
+    if not store.unlocked:
+        pwd = _read_password()
+        if pwd is None:
+            raise RuntimeError(
+                f"保险箱已锁定，无法检查加密库：{root}\n"
+                "请加 --password-stdin（或直接在终端运行以交互输入密码）")
+        store.unlock(pwd)
+    return vault_db.connect(db_path, store.db_key_hex(), timeout=5), True
+
+
+_pw_cache: bytes | None = None
+
+
+def _read_password() -> bytes | None:
+    """按 vault_migrate 的约定取密码：--password-stdin 或交互 getpass。
+
+    命令行参数不带密码（会进进程列表和 shell 历史）。同一进程内只问一次。
+    """
+    global _pw_cache
+    if _pw_cache is not None:
+        return _pw_cache
+    if "--password-stdin" in sys.argv:
+        _pw_cache = sys.stdin.readline().rstrip("\r\n").encode("utf-8")
+        return _pw_cache
+    if not sys.stdin.isatty():
+        return None
+    import getpass
+    _pw_cache = getpass.getpass("保险箱解锁密码: ").encode("utf-8")
+    return _pw_cache
+
 # 历史列名 → 现约定列名。老库建表早于改名，而建表语句是 CREATE TABLE IF NOT EXISTS，
 # 不会修正已存在的表；不重命名就会在查询处报 no such column（如 dup_tag_merges 的 from_sha）。
 RENAMES: dict[str, dict[str, str]] = {
@@ -86,7 +142,7 @@ def check(db_path: Path, kind: str = "B") -> tuple[list[tuple[str, str]], list[t
     errors: list[tuple[str, str]] = []
     warns: list[tuple[str, str]] = []
     ref_tables, ref_cols, ref_indexes = _reference(kind)
-    conn = sqlite3.connect(db_path)
+    conn, _ = open_for_check(Path(db_path), kind)
     try:
         ok = conn.execute("PRAGMA quick_check").fetchone()
         if not ok or ok[0] != "ok":
@@ -157,7 +213,7 @@ def check(db_path: Path, kind: str = "B") -> tuple[list[tuple[str, str]], list[t
 def fix(db_path: Path, kind: str = "B") -> list[str]:
     """只做安全的结构修复：重命名老列名 → 交给 open_b_db/open_a_db 补表/补列/补索引。"""
     applied: list[str] = []
-    conn = sqlite3.connect(db_path)
+    conn, _ = open_for_check(Path(db_path), kind)
     try:
         for table, mapping in RENAMES.items():
             if table not in _tables(conn):
@@ -208,6 +264,8 @@ def main() -> int:
     ap.add_argument("paths", nargs="*", help="库目录或 sqlite 文件路径，默认读 libraries.json")
     ap.add_argument("--fix", action="store_true", help="执行安全修复（默认只检查）")
     ap.add_argument("--a", action="store_true", help="同时检查 A 库（index.sqlite）")
+    ap.add_argument("--password-stdin", action="store_true",
+                    help="从 stdin 读保险箱密码（加密库必需；密码不进命令行）")
     args = ap.parse_args()
 
     remaining = 0
