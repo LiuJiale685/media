@@ -44,5 +44,6 @@ tasks.json
 .demo_lib/
 .tmp_ledger_lib/
 .tmp_web_lib/
+.tmp-drill/
 .shots/
 tmp/
