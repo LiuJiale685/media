@@ -30,6 +30,11 @@ __pycache__/
 *.db
 .screenshots/
 
+# 加密保险箱：vault.header 是密钥封装体，落盘即等同泄露；迁移中间件同样不入库
+.vault/
+*.pvlt.tmp
+*.plain.tmp
+
 # 本地操作状态
 tag_suggestions_dismissed.json
 tasks.json

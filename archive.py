@@ -37,6 +37,11 @@ from pathlib import Path
 import thumbs  # 缩略图兜底：归档门禁与还原后补图（docs/plans/缩略图兜底方案.md）
 from contracts_media import DB_NAME, MEDIA_DB_NAME  # A/B 库文件名（纯契约，无 Telegram 依赖）
 
+try:  # 保险箱（方案 §5.5）：bz.exe 只认路径，归档前必须解密到受控临时目录
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover
+    vault_runtime = None
+
 ARCHIVE_PASSWORD_KEY = "archive_password"
 THUMB_POLICY_KEY = "archive_no_thumb_policy"  # warn（默认）/ block，见缩略图兜底方案
 PASSWORD_MIN_LEN = 6
@@ -300,7 +305,20 @@ def pack_archive(bz_exe: Path, plan: dict, library_root: Path,
 
     _emit("pack_start", {"archive_id": plan["archive_id"],
                          "files": len(plan["entries"]), "bytes": plan["total_size"]})
+    # 方案 §5.5：bz.exe 只接受路径，加密库必须先把待归档成员解密到受控临时目录，
+    # 打包结束后临时目录随 TemporaryDirectory 一并删除（不长期落明文）。
+    vaulted = vault_runtime is not None and vault_runtime.is_vaulted(library_root)
     with tempfile.TemporaryDirectory(prefix="tg_archive_") as td:
+        pack_root = library_root
+        if vaulted:
+            pack_root = Path(td) / "plain"
+            for e in plan["entries"]:
+                src = library_root / e["member_path"]
+                if not vault_runtime.is_vault_file(src):
+                    continue
+                dst = pack_root / e["member_path"]
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                vault_runtime.copy_plain_to(src, dst)
         manifest_file = Path(td) / "manifest.json"
         manifest_file.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=1), "utf-8")
@@ -309,7 +327,7 @@ def pack_archive(bz_exe: Path, plan: dict, library_root: Path,
         for i in range(0, len(plan["entries"]), PACK_BATCH_FILES):
             batch = plan["entries"][i:i + PACK_BATCH_FILES]
             _run_bz(_base_bz_args("a", bz_exe, zip_path, password)
-                    + [e["member_path"] for e in batch], library_root)
+                    + [e["member_path"] for e in batch], pack_root)
             _emit("pack_progress", {"done": min(i + len(batch), len(plan["entries"])),
                                     "total": len(plan["entries"])})
 
@@ -935,6 +953,12 @@ def execute_restore(conn: sqlite3.Connection, library_root: Path, bz_exe: Path,
                     raise ArchiveError(
                         f"解包后缺少成员 {e['member_path']}，包内容与 manifest 不符")
                 _relink_copies(library_root, e)
+            # 方案 §5.5：bz 只能解出明文，落到加密库后必须就地加密（整组同 inode）
+            if vault_runtime is not None and vault_runtime.is_vaulted(library_root):
+                for e in pkg["entries"]:
+                    vault_runtime.seal_group(
+                        [library_root / rel for rel in e["restore_paths"]],
+                        sha_hint=e["sha256"])
             for e in pkg["entries"]:
                 emarks = ",".join("?" * len(e["restore_paths"]))
                 conn.execute(

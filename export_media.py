@@ -23,6 +23,11 @@ from pathlib import Path
 
 import media_store as ml
 
+try:  # 保险箱（方案 §5.8）：库内是密文，导出到库外必须还原成明文
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover
+    vault_runtime = None
+
 TEXT_KIND = "text"
 UNTAGGED_DIR_NAME = "未分类"   # 按选中内容导出时，无标签内容的兜底目录
 PREVIEW_DETAIL_LIMIT = 200   # preview 明细上限（总量另算，避免大库把响应撑爆）
@@ -34,6 +39,14 @@ class ExportError(Exception):
 
 class Cancelled(Exception):
     """调用方取消（cancel() 为真或 emit 返回 False）。已复制的文件保留不回滚。"""
+
+
+def _ensure_row_factory(conn) -> None:
+    """按连接类型设 Row（方案 §2.2）：sqlcipher 连接不能挂 sqlite3.Row（TypeError）。"""
+    if vault_runtime is not None:
+        vault_runtime.ensure_row_factory(conn)
+    else:
+        conn.row_factory = sqlite3.Row
 
 
 # --------------------------------------------------------------------------- #
@@ -154,7 +167,7 @@ def build_export_plan(conn, lib_root, tags, target, shas=None) -> dict:
     """
     lib_root = Path(lib_root)
     target = Path(target) if str(target or "").strip() else None
-    conn.row_factory = sqlite3.Row
+    _ensure_row_factory(conn)
     selected: list[str] = []
     for raw in tags or []:
         tag = ml.normalize_tag(raw)
@@ -273,7 +286,16 @@ def build_export_plan(conn, lib_root, tags, target, shas=None) -> dict:
 # 导出执行
 # --------------------------------------------------------------------------- #
 def _move_file(src: Path, dst: Path) -> None:
-    """同卷直接 rename（零拷贝、原子，保留 inode/mtime）；跨卷回退 copy2 + unlink。"""
+    """同卷直接 rename（零拷贝、原子，保留 inode/mtime）；跨卷回退 copy2 + unlink。
+
+    加密库（方案 §5.8）：源是密文时不能整文件搬出去，必须解密落盘为明文。
+    """
+    if vault_runtime is not None and vault_runtime.is_vault_file(src):
+        mtime = src.stat().st_mtime
+        vault_runtime.copy_plain_to(src, dst)
+        os.utime(dst, (mtime, mtime))
+        src.unlink()
+        return
     try:
         os.replace(src, dst)
     except OSError:
@@ -288,8 +310,13 @@ def _needs_copy_bytes(entries: list[dict], lib_root: Path, target: Path) -> int:
         return sum(int(e.get("size") or 0) for e in entries)
     need = 0
     for entry in entries:
+        src = lib_root / entry["src_rel"]
+        if vault_runtime is not None and vault_runtime.is_vault_file(src):
+            # 密文即使同卷也不能 rename：导出必须解密成明文，等于要占一份新空间
+            need += int(entry.get("size") or 0)
+            continue
         try:
-            same_vol = (lib_root / entry["src_rel"]).stat().st_dev == target_dev
+            same_vol = src.stat().st_dev == target_dev
         except OSError:
             same_vol = False
         if not same_vol:
@@ -348,6 +375,11 @@ def run_export(plan: dict, *, mode: str = "cp", target=None,
             dst.parent.mkdir(parents=True, exist_ok=True)
             if move:
                 _move_file(src, dst)
+            elif vault_runtime is not None and vault_runtime.is_vault_file(src):
+                # cp + 加密源：解密写到目标，源保留
+                mtime = src.stat().st_mtime
+                vault_runtime.copy_plain_to(src, dst)
+                os.utime(dst, (mtime, mtime))
             else:
                 shutil.copy2(src, dst)
         except OSError as exc:
@@ -397,7 +429,7 @@ def build_delete_plan(conn, lib_root, *, items=None, tags=None,
     返回 {shas, groups, cold_items, totals:{contents,paths,bytes,cold,text}}。
     """
     lib_root = Path(lib_root)
-    conn.row_factory = sqlite3.Row
+    _ensure_row_factory(conn)
     shas: set[str] = set()
     for item in items or []:
         sha = str((item or {}).get("sha256") or "").strip().lower()

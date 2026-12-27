@@ -12,7 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vault import crypto
-from vault.encrypted_io import EncryptedFileReader, encrypt_path
+from vault.encrypted_io import (EncryptedFileReader, encrypt_path,
+                                replace_with_retry)
 from vault.format import (CHUNK_SIZE, HEADER_LEN, VaultFormatError,
                           chunk_cipher_offset, looks_like_vault_file, unpack_header)
 from vault.vaultstore import VaultStore, WrongPassword
@@ -251,7 +252,7 @@ class MigrationFlowTest(unittest.TestCase):
         repr_path = b_dir / "b1.jpg"
         tmp = repr_path.with_name(repr_path.name + ".pvlt.tmp")
         result = encrypt_path(repr_path, tmp, self.store)
-        os.replace(tmp, repr_path)
+        replace_with_retry(tmp, repr_path)   # Windows 上 os.replace 偶发 WinError 5
         # b2/b3 仍指向旧明文 inode
         # 手工造 migration.sqlite：ENCRYPTING 状态
         mig = Migration(self.root, self.store)

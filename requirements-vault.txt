@@ -1,0 +1,17 @@
+# 媒体库加密保险箱（vault）运行时依赖。
+#
+# 方案见 docs/plans/媒体库加密保险箱方案.md。不装也不影响明文库：
+# vault/* 只有库根存在 .vault 时才会被业务侧调用。
+#
+# PyNaCl 提供 XChaCha20-Poly1305-IETF（IETF 变体）+ Argon2id；
+# cryptography 只用来做 HKDF-SHA256（41.0.7 有 CVE-2024-26130，要求 >=43）。
+PyNaCl>=1.5
+cryptography>=43
+
+# B 库 SQLCipher 加密（media.sqlite）。cp311/cp313 均有 win_amd64 wheel，免编译。
+# 缺失时：明文库照常工作，加密库打开报 SqlCipherUnavailable。
+sqlcipher3-wheels>=0.5.7
+
+# 加密媒体的抽帧 / 时长宽高探测（不落明文，PyAV 直接吃解密流）。
+# 缺失时：无缩略图（与现状 no_ffmpeg 等价）。
+av>=14

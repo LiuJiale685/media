@@ -23,6 +23,11 @@ from pathlib import Path
 
 import media_store as ml
 
+try:  # 保险箱（方案 §5.8）：跨库搬运要按「源明文 / 目标密文」各自处理
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover
+    vault_runtime = None
+
 TEXT_KIND = "text"
 PREVIEW_DETAIL_LIMIT = 200   # preview 明细上限（总量另算）
 
@@ -33,6 +38,14 @@ class TransferError(Exception):
 
 class Cancelled(Exception):
     """调用方取消（cancel() 为真或 emit 返回 False）。已复制的文件保留不回滚。"""
+
+
+def _ensure_row_factory(conn) -> None:
+    """按连接类型设 Row（方案 §2.2）：sqlcipher 连接不能挂 sqlite3.Row（TypeError）。"""
+    if vault_runtime is not None:
+        vault_runtime.ensure_row_factory(conn)
+    else:
+        conn.row_factory = sqlite3.Row
 
 
 # --------------------------------------------------------------------------- #
@@ -56,7 +69,7 @@ def _unique_rel(dst_conn: sqlite3.Connection, dst_root: Path, rel: str,
             return cand
         if exists and not row:
             try:
-                if ml.sha256_file(dst_root / cand) == sha:
+                if _plain_sha(dst_root / cand) == sha:
                     return cand
             except OSError:
                 pass
@@ -126,9 +139,8 @@ def build_transfer_plan(src_conn: sqlite3.Connection, src_root, tags,
     if not names and not wanted:
         raise TransferError("请至少选择一个标签或内容")
 
-    src_conn.row_factory = sqlite3.Row
-    dst_conn.row_factory = sqlite3.Row
-
+    _ensure_row_factory(src_conn)
+    _ensure_row_factory(dst_conn)
     match: dict[str, list[str]] = {}
     if wanted:
         for sha in wanted:
@@ -201,11 +213,34 @@ def build_transfer_plan(src_conn: sqlite3.Connection, src_root, tags,
 # 转移执行
 # --------------------------------------------------------------------------- #
 def _move_file(src: Path, dst: Path) -> None:
-    """同卷直接 rename（零拷贝、原子，保留 inode/mtime）；跨卷回退 copy2 + unlink。"""
+    """同卷直接 rename（零拷贝、原子，保留 inode/mtime）；跨卷回退 copy2 + unlink。
+
+    保险箱（方案 §5.8）：任一侧是加密库时不能整文件搬运，必须按明文语义重写。
+    """
+    if vault_runtime is not None and (vault_runtime.is_vaulted(src)
+                                      or vault_runtime.is_vaulted(dst)):
+        vault_runtime.move_file(src, dst)
+        return
     try:
         os.replace(src, dst)
     except OSError:
         shutil.move(str(src), str(dst))
+
+
+def _copy_file(src: Path, dst: Path) -> None:
+    """复制单个文件；加密库参与时按明文语义（目标在加密库则落密文）。"""
+    if vault_runtime is not None and (vault_runtime.is_vaulted(src)
+                                      or vault_runtime.is_vaulted(dst)):
+        vault_runtime.copy_file(src, dst)
+        return
+    shutil.copy2(src, dst)
+
+
+def _plain_sha(path: Path) -> str:
+    """目标已有文件的内容 sha：加密库按明文语义求（密文 sha 无法与内容 sha 比较）。"""
+    if vault_runtime is not None and vault_runtime.is_vault_file(path):
+        return vault_runtime.sha256_plain_file(path)
+    return ml.sha256_file(path)
 
 
 def _insert_row(dst_conn: sqlite3.Connection, src_row: dict, dst_rel: str,
@@ -299,13 +334,13 @@ def run_transfer(plan: dict, *, mode: str = "cp", emit=None, cancel=None) -> dic
             else:
                 src = src_root / entry["src_rel"]
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists() and ml.sha256_file(dst) == sha:
+                if dst.exists() and _plain_sha(dst) == sha:
                     if move:
                         src.unlink()   # 目标盘已有同内容实体，源侧这份直接去掉
                 elif move:
                     _move_file(src, dst)
                 else:
-                    shutil.copy2(src, dst)
+                    _copy_file(src, dst)
                 row = src_conn.execute(
                     "SELECT sha256, name, size, duration, mime, kind, msg_id, grouped_id,"
                     " caption, date, mtime, indexed_at, width, height, forward_from,"
@@ -326,7 +361,7 @@ def run_transfer(plan: dict, *, mode: str = "cp", emit=None, cancel=None) -> dic
                         if move:
                             _move_file(thumb_src, thumb_dst)
                         else:
-                            shutil.copy2(thumb_src, thumb_dst)
+                            _copy_file(thumb_src, thumb_dst)
                 copied.append(entry)
             _merge_tags(dst_conn, sha, entry["tags"])
             dst_conn.commit()

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -22,6 +23,184 @@ import time
 from pathlib import Path
 
 from contracts_media import THUMBS_DIR_NAME, THUMB_SUFFIX, thumb_file
+
+try:  # 保险箱（方案 §5.3）：加密库的源文件必须先解密成内存流再解码
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover - 缺依赖时纯明文库照常工作
+    vault_runtime = None
+
+
+# --------------------------------------------------------------------------- #
+# 源文件读取：加密库 → 内存/解密流（不落明文盘）
+# --------------------------------------------------------------------------- #
+def _is_sealed(src: Path) -> bool:
+    return vault_runtime is not None and vault_runtime.is_vault_file(src)
+
+
+def _read_source_bytes(src: Path) -> bytes | None:
+    """整块读取源内容：加密文件解密到内存，明文文件直接读。失败返回 None。"""
+    if not _is_sealed(src):
+        try:
+            return Path(src).read_bytes()
+        except OSError:
+            return None
+    try:
+        return vault_runtime.read_bytes(src)
+    except Exception:
+        return None
+
+
+def _open_source_stream(src: Path):
+    """可 seek 的读取流（PyAV 用）；加密文件返回解密流，明文文件返回文件对象。"""
+    if not _is_sealed(src):
+        return open(src, "rb")
+    return vault_runtime.open_media(src)
+
+
+def _seal_dest(dest: Path) -> None:
+    """缩略图落盘收口：dest 在加密库内则加密（方案 §5.3，不留明文 tmp）。"""
+    if vault_runtime is None:
+        return
+    vault_runtime.encrypt_if_vaulted(dest)
+
+
+def _av_open(src: Path):
+    """PyAV 打开（加密源走解密流）。av 缺失返回 (None, None)。
+
+    打开失败时立刻关掉刚建的文件流，避免 verify/批量抽帧时叠句柄。
+    """
+    try:
+        import av
+    except Exception:
+        return None, None
+    stream = None
+    try:
+        stream = _open_source_stream(src)
+        return av.open(stream, mode="r"), stream
+    except Exception:
+        _close_quietly(stream)
+        return None, None
+
+
+def _close_quietly(obj) -> None:
+    try:
+        obj.close()
+    except Exception:
+        pass
+
+
+def _av_extract(src: Path, dest: Path, seek: float,
+                seal: bool = True) -> tuple[bool, str]:
+    """PyAV 抽帧 → JPEG（方案 §2.1：让 ffmpeg 子进程彻底退场）。
+
+    seal=False 用于候选取帧点写到临时文件（还没决定要不要落盘）。
+    """
+    container, stream = _av_open(src)
+    if container is None:
+        return False, "no_pyav"
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        try:
+            from PIL import Image
+        except Exception:
+            return False, "no_pillow"
+        vstream = container.streams.video[0]
+        if seek > 0:
+            try:
+                container.seek(int(seek / (vstream.time_base or 1)), stream=vstream)
+            except Exception:
+                pass  # 不支持 seek 就取首帧
+        frame = next(container.decode(vstream), None)
+        if frame is None:
+            return False, "decode_failed"
+        im = frame.to_image()
+        im.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        im.save(tmp, "JPEG", quality=THUMB_JPEG_QUALITY)
+    except Exception:
+        _unlink_quietly(tmp)
+        return False, "decode_failed"
+    finally:
+        try:
+            container.close()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+    if not _looks_like_image(tmp):
+        _unlink_quietly(tmp)
+        return False, "decode_failed"
+    os.replace(tmp, dest)
+    if seal:
+        _seal_dest(dest)
+    return True, ""
+
+
+def _av_probe(src: Path) -> tuple[float | None, int | None, int | None]:
+    """PyAV 探测时长/宽高（替代 ffmpeg -i 解析 stderr）。"""
+    container, stream = _av_open(src)
+    if container is None:
+        return None, None, None
+    try:
+        v = container.streams.video[0]
+        duration = None
+        try:
+            if v.duration is not None and v.time_base is not None:
+                duration = float(v.duration * v.time_base)
+        except Exception:
+            duration = None
+        if duration is None:
+            try:
+                duration = float(container.duration / 1_000_000)
+            except Exception:
+                duration = None
+        return duration, v.codec_context.width, v.codec_context.height
+    except Exception:
+        return None, None, None
+    finally:
+        try:
+            container.close()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _av_luma(src: Path) -> tuple[float, float] | None:
+    """PyAV 取 32×32 灰度 → (mean, std)，替代 ffmpeg rawvideo 管道。"""
+    container, stream = _av_open(src)
+    if container is None:
+        return None
+    try:
+        vstream = container.streams.video[0]
+        frame = next(container.decode(vstream), None)
+        if frame is None:
+            return None
+        small = frame.reformat(width=LUMA_EDGE, height=LUMA_EDGE, format="gray")
+        pixels = bytes(small.planes[0])
+        n = LUMA_EDGE * LUMA_EDGE
+        if len(pixels) < n:
+            return None
+        pixels = pixels[:n]
+        mean = sum(pixels) / n
+        var = sum((p - mean) ** 2 for p in pixels) / n
+        return mean, var ** 0.5
+    except Exception:
+        return None
+    finally:
+        try:
+            container.close()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
 
 # files.thumb_state
 THUMB_OK = "ok"            # 有图（磁盘上确实有文件）
@@ -111,6 +290,30 @@ def ffmpeg_available(cfg: dict | None = None) -> bool:
     return find_ffmpeg(cfg) is not None
 
 
+def pyav_available() -> bool:
+    """PyAV 是否可用。方案 §2.1：抽帧/探测/亮度的首选后端，可直接吃解密流。"""
+    try:
+        import av  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def video_backend(cfg: dict | None = None) -> str | None:
+    """视频解码后端：'av' > 'ffmpeg' > None。调用方据此决定能否抽帧/判重。"""
+    if pyav_available():
+        return "av"
+    return "ffmpeg" if find_ffmpeg(cfg) is not None else None
+
+
+def decoder_available(cfg: dict | None = None) -> bool:
+    """是否有任何可用的视频解码后盾（av 或 ffmpeg）。
+
+    方案 §M4：判重/补图的能力判定不能再绑死 ffmpeg —— 装了 PyAV 就完全不需要它。
+    """
+    return video_backend(cfg) is not None
+
+
 def pillow_available() -> bool:
     """静态图片走 Pillow；没装只是回落到 ffmpeg，不影响启动。"""
     try:
@@ -160,8 +363,13 @@ def _luma_cmd(exe: Path, src: Path) -> list[str]:
             "-f", "rawvideo", "-"]
 
 
-def luma_stats(path: Path, *, ffmpeg: Path) -> tuple[float, float] | None:
-    """ffmpeg 缩 32x32 灰度取裸像素 → (mean, std)。解码失败返回 None。"""
+def luma_stats(path: Path, *, ffmpeg: Path | None = None) -> tuple[float, float] | None:
+    """32×32 灰度 → (mean, std)。优先 PyAV（能读加密源），缺 av 时回落 ffmpeg。"""
+    av_stats = _av_luma(Path(path))
+    if av_stats is not None:
+        return av_stats
+    if ffmpeg is None:
+        return None
     try:
         proc = _run_process(_luma_cmd(Path(ffmpeg), Path(path)),
                             capture_output=True, timeout=EXTRACT_TIMEOUT)
@@ -179,7 +387,7 @@ def luma_stats(path: Path, *, ffmpeg: Path) -> tuple[float, float] | None:
     return mean, var ** 0.5
 
 
-def judge_thumb(path: Path, *, ffmpeg: Path) -> tuple[str, float | None, str]:
+def judge_thumb(path: Path, *, ffmpeg: Path | None = None) -> tuple[str, float | None, str]:
     """判缩略图是否趋近纯色 → (state, mean, diag)。state ∈ {"solid","ok","na"}。
 
     只按标准差判：32x32 灰度没有起伏（std < SOLID_STD_MAX）即纯色，mean 任意值都算，
@@ -278,6 +486,7 @@ def _pdf_extract(src: Path, dest: Path) -> tuple[bool, str]:
 
     只取第一页：相册里的 PDF 多是扫描件/单据，首页足够辨识；渲染整本既慢又无意义。
     后端可选 pypdfium2 / PyMuPDF，都缺则返回 no_pdf_backend（不阻塞导入）。
+    加密库的 PDF 先整块解密到内存再喂后端（方案 §5.3，不落明文）。
     """
     backend = pdf_backend()
     if backend is None:
@@ -286,11 +495,15 @@ def _pdf_extract(src: Path, dest: Path) -> tuple[bool, str]:
         from PIL import Image  # 渲染出来的位图统一用 Pillow 缩放与编码
     except Exception:
         return False, "no_pillow"
+    sealed = _is_sealed(src)
+    raw = _read_source_bytes(src) if sealed else None
+    if sealed and raw is None:
+        return False, "decode_failed"
     tmp = dest.with_name(dest.name + ".tmp")
     try:
         if backend == "pypdfium2":
             import pypdfium2 as pdfium
-            doc = pdfium.PdfDocument(str(src))
+            doc = pdfium.PdfDocument(raw) if sealed else pdfium.PdfDocument(str(src))
             try:
                 if len(doc) < 1:
                     return False, "empty_pdf"
@@ -330,6 +543,7 @@ def _pdf_extract(src: Path, dest: Path) -> tuple[bool, str]:
         _unlink_quietly(tmp)
         return False, "decode_failed"
     os.replace(tmp, dest)
+    _seal_dest(dest)
     return True, ""
 
 
@@ -339,6 +553,7 @@ def _pillow_extract(src: Path, dest: Path) -> tuple[bool, str]:
     draft() 让 JPEG 在解码阶段就按比例降采样：超过 ffmpeg MJPEG 尺寸上限的大图
     （如 13913×19575）也能出图，且比全尺寸解码快得多。
     方向统一用 exif_transpose 校正，避免同一张图两种缩略图朝向。
+    加密库的图片先解密到内存再解码（Image.open 接受类文件对象）。
     """
     try:
         from PIL import Image, ImageOps  # 可选依赖：没装就交回 ffmpeg
@@ -347,8 +562,12 @@ def _pillow_extract(src: Path, dest: Path) -> tuple[bool, str]:
     tmp = dest.with_name(dest.name + ".tmp")
     if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS < PILLOW_MAX_PIXELS:
         Image.MAX_IMAGE_PIXELS = PILLOW_MAX_PIXELS  # 进程级设置，见常量注释
+    sealed = _is_sealed(src)
+    source = _read_source_bytes(src) if sealed else src
+    if sealed and source is None:
+        return False, "decode_failed"
     try:
-        with Image.open(src) as im:
+        with Image.open(io.BytesIO(source) if sealed else source) as im:
             try:
                 im.draft("RGB", (THUMB_MAX_EDGE, THUMB_MAX_EDGE))
             except Exception:
@@ -365,6 +584,7 @@ def _pillow_extract(src: Path, dest: Path) -> tuple[bool, str]:
         _unlink_quietly(tmp)
         return False, "decode_failed"
     os.replace(tmp, dest)
+    _seal_dest(dest)
     return True, ""
 
 
@@ -374,15 +594,14 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
                   reject_solid: bool = False) -> tuple[bool, str]:
     """从 src 抽一帧存成 dest（JPEG）。返回 (成功, 失败原因)。
 
-    失败原因取值：no_ffmpeg / no_pillow / no_pdf_backend / file_missing / decode_failed / timeout / solid。
-    先写 .tmp 再原子替换，避免留下半张图。
+    失败原因取值：no_pyav / no_ffmpeg / no_pillow / no_pdf_backend / file_missing /
+    decode_failed / timeout / solid。先写 .tmp 再原子替换，避免留下半张图。
 
     分流：静态图片（STATIC_IMAGE_SUFFIXES）走 Pillow，PDF 走首页渲染（pypdfium2/PyMuPDF），
-    视频/动图走 ffmpeg。Pillow 只是可选依赖，缺了就整条回落到 ffmpeg，不至于图片全没图。
+    视频/动图优先 PyAV（方案 §2.1：直接吃解密流，加密库也能抽帧），
+    av 缺失时回落 ffmpeg 子进程（仅明文源可用）。
 
-    reject_solid=True：候选取帧点扩为 10%/25%/50% 时长 + 首帧，逐点抽到同一个 tmp
-    文件再判纯色，通过才落盘；全部候选点都趋近纯色 → 返回 (False, "solid:<diag>")，
-    磁盘不新增文件。判据与体检共用 judge_thumb，保证「体检判纯色、重抽也拒纯色」同一把尺。
+    dest 落在加密库时最终文件以密文落盘（方案 §5.3）。
     """
     src = Path(src)
     dest = Path(dest)
@@ -399,12 +618,8 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
         ok, reason = _pillow_extract(src, dest)
         if ok or reason != "no_pillow":
             return ok, reason
-        # 没装 Pillow：继续往下用 ffmpeg 兜底
-        if exe is None:
-            return False, "no_pillow"
+        # 没装 Pillow：继续往下用 PyAV / ffmpeg 兜底
 
-    if exe is None:
-        return False, "no_ffmpeg"
     tmp = dest.with_name(dest.name + ".tmp")
     if reject_solid:
         seeks = _dark_seeks(duration)
@@ -413,7 +628,23 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
         if seeks[0] > 0:
             seeks.append(0.0)  # 指定时间点取不到（短视频/关键帧问题）就退回首帧
     last = "decode_failed"
+    sealed = _is_sealed(src)
     for seek in seeks:
+        # 1) PyAV：加密源也能直读（解密流）；明文源同样走它，省掉子进程
+        ok, reason = _av_extract(src, tmp, seek, seal=False)
+        if ok:
+            if reject_solid:
+                state, _mean, diag = judge_thumb(tmp)
+                if state == "solid":
+                    last = f"solid:{diag}"
+                    continue
+            os.replace(tmp, dest)
+            _seal_dest(dest)
+            return True, ""
+        last = reason if reason != "no_pyav" else last
+        # 2) ffmpeg 兜底：只对明文源可用（ffmpeg 不认识密文）
+        if exe is None or sealed:
+            continue
         try:
             proc = _run_process(_ffmpeg_cmd(exe, src, tmp, seek),
                                 capture_output=True, timeout=timeout)
@@ -433,9 +664,18 @@ def extract_frame(src: Path, dest: Path, *, duration: float | None = None,
                     last = f"solid:{diag}"
                     continue  # 同一个 tmp 文件，下一个候选点直接覆盖
             os.replace(tmp, dest)
+            _seal_dest(dest)
             return True, ""
         last = "decode_failed"
     _unlink_quietly(tmp)
+    if last == "decode_failed" and exe is None:
+        try:
+            import av  # noqa: F401
+        except Exception:
+            return False, "no_pyav"
+        if sealed:
+            return False, "decode_failed"
+        return False, "no_ffmpeg"
     return False, last
 
 
@@ -542,19 +782,24 @@ def missing_shas(conn, *, limit: int | None = None,
 def repair_missing_thumbs(library_root, conn, cfg: dict | None = None, *,
                           limit: int | None = None,
                           kinds: tuple[str, ...] = REPAIR_KINDS,
-                          emit=None) -> dict:
+                          emit=None, cancel=None) -> dict:
     """把磁盘上缺缩略图的内容按类型重抽一遍，返回统计。
 
-    抽帧分流完全复用 extract_frame：图片走 Pillow、PDF 走首页渲染、视频走 ffmpeg。
+    抽帧分流完全复用 extract_frame：图片走 Pillow、PDF 走首页渲染、视频走 PyAV。
     只处理 kinds（默认图片 + 视频 + PDF 文档）；thumb_state='failed' 的历史记录由
     missing_shas 排除，避免每次都对确认补不上的文件白跑。
+
+    cancel：vault.runtime.CancelToken。保险箱锁定时置位，逐条检查后立即停下
+    （方案 §5.6：锁定不只拒绝新请求，还要终止在飞的长任务）。
     """
     emit = emit or (lambda name, payload: None)
     root = Path(library_root)
     ffmpeg = find_ffmpeg(cfg)
     summary = {"checked": 0, "ok": 0, "failed": 0, "file_missing": 0,
-               "by_kind": {}, "samples": [], "ffmpeg": bool(ffmpeg),
-               "pillow": pillow_available(), "pdf": pdf_backend() is not None}
+               "by_kind": {}, "samples": [], "ffmpeg": decoder_available(cfg),
+               "decoder": video_backend(cfg),
+               "pillow": pillow_available(), "pdf": pdf_backend() is not None,
+               "cancelled": False}
 
     todo = missing_shas(conn, limit=limit, kinds=kinds)
     total = len(todo)
@@ -564,6 +809,10 @@ def repair_missing_thumbs(library_root, conn, cfg: dict | None = None, *,
         return summary
 
     for done, row in enumerate(todo, 1):
+        if cancel is not None and cancel.should_stop():
+            summary["cancelled"] = True
+            emit("cancelled", {"done": done - 1, "total": total})
+            break
         sha, kind = row["sha256"], row["kind"] or ""
         dest = thumb_file(root / THUMBS_DIR_NAME, sha)
         if dest.is_file():  # 排队期间已被别处补齐（导入/归档门禁）
@@ -823,11 +1072,13 @@ def find_solid_thumbs(library_root, conn, cfg: dict | None = None, *, since=None
     """
     emit = emit or (lambda name, payload: None)
     root = Path(library_root)
-    ffmpeg = find_ffmpeg(cfg)
-    summary = {"ffmpeg": bool(ffmpeg), "candidates": 0, "checked": 0, "solid": 0,
+    ffmpeg = find_ffmpeg(cfg)      # 仅在 av 缺失时作为判色兜底
+    has_decoder = decoder_available(cfg)
+    summary = {"ffmpeg": has_decoder, "decoder": video_backend(cfg),
+               "candidates": 0, "checked": 0, "solid": 0,
                "dark": 0, "bright": 0, "skipped_cached": 0, "judged": 0,
                "buckets": {}, "samples": [], "items": []}
-    if ffmpeg is None:
+    if not has_decoder:
         return summary
 
     rows = _dark_candidate_rows(conn, since, until)
@@ -913,12 +1164,13 @@ def repair_solid_thumbs(library_root, conn, cfg: dict | None = None, *, since=No
     """
     emit = emit or (lambda name, payload: None)
     root = Path(library_root)
-    ffmpeg = find_ffmpeg(cfg)
+    ffmpeg = find_ffmpeg(cfg)      # 仅在 av 缺失时作为抽帧兜底
+    has_decoder = decoder_available(cfg)
     summary = {"checked": 0, "solid": 0, "dark": 0, "bright": 0, "fixed": 0,
                "failed": 0, "no_source": 0, "skipped_cached": 0, "judged": 0,
                "skipped_known": 0, "by_kind": {}, "buckets": {}, "samples": [],
-               "ffmpeg": bool(ffmpeg)}
-    if ffmpeg is None:
+               "ffmpeg": has_decoder, "decoder": video_backend(cfg)}
+    if not has_decoder:
         emit("done", summary)
         return summary
 

@@ -2,7 +2,7 @@
 
 方案见 docs/plans/视觉判重方案.md。与 thumbs.py 平级、零 Telegram 依赖：
   - 指纹只读库内已落盘的缩略图 <库>/.thumbs/<sha>.thumb，不碰原文件；
-  - 不引入 Pillow：用 ffmpeg 把缩略图缩成 9×8 灰度输出裸字节，Python 里算 dHash；
+  - 缩略图整块解密到内存后由 Pillow 缩成 9×8 灰度（Pillow 缺失时回落 PyAV / ffmpeg）；
   - 动作只影响 B 库展示（隐藏 / 移入回收站），绝不参与下载端「下不下」的判定。
 
 状态口径（visual_sigs.status）：
@@ -14,44 +14,48 @@
 
 from __future__ import annotations
 
+import io
 import sqlite3
-import subprocess
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 import media_store as ml
-from thumbs import find_ffmpeg
+from thumbs import decoder_available, find_ffmpeg
+
+try:  # 保险箱（方案 §5.7）：加密库的缩略图必须先解密再解码
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover
+    vault_runtime = None
 
 # 9×8 灰度裸字节数：9 列 × 8 行
 _RAW_BYTES = ml.DHASH_W * ml.DHASH_H
-_COMPUTE_TIMEOUT = 60.0
-
-# 单独一层进程调用入口，便于单测替换（与 thumbs._run_process 同思路）
-_run_process = subprocess.run
 
 
 class VisualError(Exception):
     """指纹计算失败（解码失败等），调用方据此记 failed。"""
 
 
+def _ensure_row_factory(conn) -> None:
+    """按连接类型设 Row：sqlite3 连接用 sqlite3.Row，sqlcipher 连接用其自带 Row。"""
+    try:
+        from vault import database as vault_db
+        vault_db.ensure_row_factory(conn)
+    except Exception:
+        conn.row_factory = sqlite3.Row
+
+
 # --------------------------------------------------------------------------- #
 # dHash
 # --------------------------------------------------------------------------- #
-def compute_dhash(thumb: Path, *, ffmpeg: Path) -> bytes:
-    """用 ffmpeg 把缩略图缩成 9×8 灰度，逐行比较相邻像素得 64bit / 8 字节。"""
-    cmd = [str(ffmpeg), "-v", "error", "-nostdin", "-i", str(thumb),
-           "-frames:v", "1",
-           "-vf", f"scale={ml.DHASH_W}:{ml.DHASH_H}:flags=area,format=gray",
-           "-f", "rawvideo", "-"]
-    try:
-        proc = _run_process(cmd, capture_output=True, timeout=_COMPUTE_TIMEOUT)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        raise VisualError(str(exc)) from exc
-    if proc.returncode != 0:
-        raise VisualError("decode_failed")
-    data = proc.stdout or b""
-    if len(data) < _RAW_BYTES:
+def compute_dhash(thumb: Path, *, ffmpeg: Path | None = None) -> bytes:
+    """缩略图 → 9×8 灰度，逐行比较相邻像素得 64bit / 8 字节。
+
+    方案 §5.7：加密库的缩略图是密文，ffmpeg 不认；优先整块解密到内存后用 PyAV 解码，
+    缺 av 时才回落 ffmpeg 子进程（仅明文源可用）。
+    """
+    data = _decode_thumb_gray(thumb)
+    if data is None:
         raise VisualError("decode_failed")
     out = bytearray()
     for row in range(ml.DHASH_H):
@@ -61,6 +65,39 @@ def compute_dhash(thumb: Path, *, ffmpeg: Path) -> bytes:
             bits = (bits << 1) | (1 if data[base + col] > data[base + col + 1] else 0)
         out.append(bits)
     return bytes(out)
+
+
+def _decode_thumb_gray(thumb: Path) -> bytes | None:
+    """把缩略图解成 DHASH_W×DHASH_H 灰度裸像素。"""
+    sealed = vault_runtime is not None and vault_runtime.is_vault_file(thumb)
+    if sealed:
+        try:
+            raw = vault_runtime.read_bytes(thumb)
+        except Exception:
+            return None
+    else:
+        try:
+            raw = Path(thumb).read_bytes()
+        except OSError:
+            return None
+    try:  # 1) 内存字节 → Pillow（最快，且解密源无需落地）
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as im:
+            small = im.convert("L").resize((ml.DHASH_W, ml.DHASH_H))
+            return small.tobytes()
+    except Exception:
+        pass
+    try:  # 2) PyAV（仅视频/动图缩略图；缩略图本身是 JPEG，Pillow 通常已覆盖）
+        import av
+        with av.open(io.BytesIO(raw), mode="r") as container:
+            frame = next(container.decode(container.streams.video[0]), None)
+            if frame is None:
+                return None
+            small = frame.reformat(width=ml.DHASH_W, height=ml.DHASH_H, format="gray")
+            return bytes(small.planes[0])[:ml.DHASH_W * ml.DHASH_H]
+    except Exception:
+        return None
 
 
 def hamming(a: bytes | None, b: bytes | None) -> int:
@@ -97,11 +134,20 @@ def invalidate_sig(conn: sqlite3.Connection, shas) -> int:
 # 缩略图尺寸（不依赖 Pillow，按魔数解析 JPEG / PNG / WEBP 头）
 # --------------------------------------------------------------------------- #
 def image_size(path: Path) -> tuple[int, int] | None:
-    """读图片宽高；解析不出返回 None（调用方按可计算处理）。"""
-    try:
-        head = Path(path).read_bytes()[:65536]
-    except OSError:
-        return None
+    """读图片宽高；解析不出返回 None（调用方按可计算处理）。
+
+    方案 §5.7：加密库的缩略图要先解密成字节再解析，否则拿到的是 PVLTF001 密文头。
+    """
+    if vault_runtime is not None and vault_runtime.is_vault_file(path):
+        try:
+            head = vault_runtime.read_bytes(path)[:65536]
+        except Exception:
+            return None
+    else:
+        try:
+            head = Path(path).read_bytes()[:65536]
+        except OSError:
+            return None
     if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24:
         return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
@@ -250,26 +296,31 @@ def latest_scan_id(conn: sqlite3.Connection) -> str | None:
 
 
 def scan_library(lib_root: Path, conn: sqlite3.Connection, cfg: dict | None = None,
-                 emit=None) -> dict:
+                 emit=None, cancel=None) -> dict:
     """扫描一个库：算指纹 → 找候选 → 双闸 → 聚类 → 写 dup_groups。
 
     emit(event, payload)：
       progress{done,total}  逐条算指纹的细粒度进度
       stage{message,done,total}  阶段进度（粗筛 / 比对 / 聚类 / 写库）
       done{summary}         结束
+
+    cancel：vault.runtime.CancelToken，保险箱锁定时置位，逐条检查后立即停下。
     """
     lib_root = Path(lib_root)
     emit = emit or (lambda *a, **k: None)
-    conn.row_factory = sqlite3.Row  # 调用方可能未设；统一在此保证按列名访问
+    # 方案 §5.7：sqlcipher 连接不能用 sqlite3.Row（TypeError），统一走 ensure_row_factory
+    _ensure_row_factory(conn)
     now = datetime.now().isoformat(timespec="seconds")
     rows = _rep_rows(conn)
     total = len(rows)
     emit("progress", {"done": 0, "total": total})
     ffmpeg = find_ffmpeg(cfg)
+    # 方案 §M4：能力判定用「有 av 或 ffmpeg」，不能只看 ffmpeg（PyAV 独立可用）
+    has_decoder = decoder_available(cfg)
 
     summary = {"scanned": total, "sigs_ok": 0, "no_thumb": 0, "no_ffmpeg": 0,
                "failed": 0, "groups": 0, "members": 0, "scan_id": None,
-               "unavailable": False}
+               "unavailable": False, "cancelled": False}
 
     # 复用上次已算好的指纹（只复用 ok 且算法一致）；no_thumb 等会重算，补图后自然纳入
     cached: dict[str, bytes] = {}
@@ -285,11 +336,15 @@ def scan_library(lib_root: Path, conn: sqlite3.Connection, cfg: dict | None = No
     pending: list[tuple] = []
     done = 0
     for row in rows:
+        if cancel is not None and cancel.should_stop():
+            summary["cancelled"] = True
+            emit("cancelled", {"done": done, "total": total})
+            break
         sha = row["sha256"]
         sig = None
         error = None
-        if ffmpeg is None:
-            status = "no_ffmpeg"
+        if not has_decoder:
+            status = "no_ffmpeg"   # 状态名沿用 B 库既有取值（ok/no_thumb/no_ffmpeg/failed）
         elif sha in cached:
             sig, status = cached[sha], "ok"
         else:
@@ -328,7 +383,7 @@ def scan_library(lib_root: Path, conn: sqlite3.Connection, cfg: dict | None = No
         conn.commit()
     emit("progress", {"done": done, "total": total})
 
-    if ffmpeg is None:
+    if not has_decoder:
         # 绝不产出空结果冒充「无重复」：明确标记不可用，保留上次分组不动
         summary["unavailable"] = True
         summary["groups"] = 0

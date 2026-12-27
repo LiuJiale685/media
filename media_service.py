@@ -41,6 +41,21 @@ import migrate_library
 import media_store as ml
 import visual_dedup
 
+try:  # 保险箱（方案 docs/plans/媒体库加密保险箱方案.md）是可选能力
+    from vault import runtime as vault
+    from vault.vaultstore import VaultError, VaultLocked, WrongPassword
+except Exception:  # pragma: no cover - 缺依赖时纯明文库照常工作
+    vault = None
+
+    class VaultLocked(Exception):
+        pass
+
+    class VaultError(Exception):
+        pass
+
+    class WrongPassword(VaultError):
+        pass
+
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 
@@ -58,8 +73,16 @@ resolve_library = ml.resolve_library
 online_libraries = ml.online_libraries
 library_snapshot = ml.library_snapshot
 date_bounds = ml.date_bounds
-_connect = ml.connect_db
+_connect = ml.connect_read   # 按库判定：加密库走 SQLCipher，明文库等价于 connect_db
 _has_deleted_table = ml.has_deleted_table
+
+
+def _ensure_row_factory(conn) -> None:
+    """按连接类型设 Row（方案 §2.2）：sqlcipher 连接挂 sqlite3.Row 会抛 TypeError。"""
+    if vault is not None:
+        vault.ensure_row_factory(conn)
+    else:
+        conn.row_factory = sqlite3.Row
 
 
 def load_records(path: Path) -> dict:
@@ -768,7 +791,7 @@ def update_tags(targets: list[dict], add: list[str], remove: list[str]) -> dict:
             db_path = ml.library_db_path(lib)
             if not db_path.exists():
                 raise ValueError(f"媒体库索引不存在：{lib['name']}")
-            conn = sqlite3.connect(db_path, timeout=6)
+            conn = ml.open_b_db(db_path)   # 加密库走 SQLCipher（裸 sqlite3 会报 not a database）
             try:
                 with conn:
                     _ensure_tag_versions(conn)
@@ -812,7 +835,7 @@ def delete_tag(library: str | None, tag: str) -> dict:
             db_path = ml.library_db_path(l)
             if not db_path.exists():
                 continue
-            conn = sqlite3.connect(db_path, timeout=6)
+            conn = ml.open_b_db(db_path)   # 加密库走 SQLCipher（裸 sqlite3 会报 not a database）
             try:
                 with conn:
                     _ensure_tag_versions(conn)
@@ -895,7 +918,7 @@ def reparent_tag(library: str | None, tag: str, parent: str,
             db_path = ml.library_db_path(l)
             if not db_path.exists():
                 continue
-            conn = sqlite3.connect(db_path, timeout=6)
+            conn = ml.open_b_db(db_path)   # 加密库走 SQLCipher（裸 sqlite3 会报 not a database）
             try:
                 with conn:
                     _ensure_tag_versions(conn)
@@ -988,7 +1011,7 @@ def restore_tag_version(library_id: str, version_id: int) -> dict:
         raise ValueError(f"媒体库索引不存在：{lib['name']}")
 
     with _TAG_LOCK:
-        conn = sqlite3.connect(db_path, timeout=6)
+        conn = ml.open_b_db(db_path)   # 加密库走 SQLCipher（裸 sqlite3 会报 not a database）
         try:
             with conn:
                 _ensure_tag_versions(conn)
@@ -1057,7 +1080,7 @@ def create_collection(library: str | None, name: str) -> dict:
     if not db_path.exists():
         raise ValueError(f"媒体库索引不存在：{lib['name']}")
     with _TAG_LOCK:
-        conn = sqlite3.connect(db_path, timeout=6)
+        conn = ml.open_b_db(db_path)   # 加密库走 SQLCipher（裸 sqlite3 会报 not a database）
         try:
             with conn:
                 conn.executescript(ml.COLLECTIONS_DDL)
@@ -1085,7 +1108,7 @@ def delete_collection(library: str | None, collection_id: int) -> dict:
     if not db_path.exists():
         raise ValueError(f"媒体库索引不存在：{lib['name']}")
     with _TAG_LOCK:
-        conn = sqlite3.connect(db_path, timeout=6)
+        conn = ml.open_b_db(db_path)   # 加密库走 SQLCipher（裸 sqlite3 会报 not a database）
         try:
             with conn:
                 conn.executescript(ml.COLLECTIONS_DDL)
@@ -1125,7 +1148,7 @@ def update_collection(targets: list[dict], add: list[int], remove: list[int]) ->
             db_path = ml.library_db_path(lib)
             if not db_path.exists():
                 raise ValueError(f"媒体库索引不存在：{lib['name']}")
-            conn = sqlite3.connect(db_path, timeout=6)
+            conn = ml.open_b_db(db_path)   # 加密库走 SQLCipher（裸 sqlite3 会报 not a database）
             try:
                 with conn:
                     conn.executescript(ml.COLLECTIONS_DDL)
@@ -1681,7 +1704,7 @@ class VisualJob(ArchiveJob):
                 self.progress = {}
                 self.summary = payload
                 if payload.get("unavailable"):
-                    self.message = "未检测到 ffmpeg，视觉判重不可用"
+                    self.message = "未检测到可用的视频解码后端（PyAV/ffmpeg），视觉判重不可用"
                 else:
                     self.message = (f"扫描完成：{payload.get('groups', 0)} 组疑似重复"
                                     f"（{payload.get('members', 0)} 个内容）")
@@ -1721,7 +1744,7 @@ class DarkThumbJob(ArchiveJob):
                 self.progress = {}
                 self.summary = payload
                 if not payload.get("ffmpeg"):
-                    self.message = "未检测到 ffmpeg，无法重抽纯色缩略图"
+                    self.message = "未检测到可用的视频解码后端（PyAV/ffmpeg），无法重抽纯色缩略图"
                 else:
                     self.message = (f"重抽完成：检查 {payload.get('checked', 0)} 个，"
                                     f"纯色 {payload.get('solid', 0)} 个，"
@@ -1755,7 +1778,7 @@ class ThumbRepairJob(ArchiveJob):
                 self.progress = {}
                 self.summary = payload
                 if not payload.get("ffmpeg") and not payload.get("pillow"):
-                    self.message = "未检测到 ffmpeg 与 Pillow，无法补缩略图"
+                    self.message = "未检测到视频解码后端（PyAV/ffmpeg）与 Pillow，无法补缩略图"
                 else:
                     self.message = (f"补图完成：待补 {payload.get('checked', 0)} 个，"
                                     f"成功 {payload.get('ok', 0)} 个，"
@@ -2181,14 +2204,27 @@ def run_thumb_repair(lib: dict) -> None:
     THUMB_REPAIR_JOB.begin()
 
     def worker():
-        cfg = ml.service_config()
-        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
         try:
-            summary = thumbs.repair_missing_thumbs(
-                lib_root, conn, cfg, emit=THUMB_REPAIR_JOB.update)
+            cfg = ml.service_config()
+            conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        except VaultLocked:
+            THUMB_REPAIR_JOB.finish("保险箱已锁定，请先解锁")
+            return
+        try:
+            cancel = vault.CancelToken() if vault else None
+            try:
+                summary = thumbs.repair_missing_thumbs(
+                    lib_root, conn, cfg, emit=THUMB_REPAIR_JOB.update,
+                    cancel=cancel)
+            finally:
+                if cancel:
+                    cancel.close()
             with THUMB_REPAIR_JOB.lock:
                 THUMB_REPAIR_JOB.summary = summary
-            THUMB_REPAIR_JOB.finish()
+            if summary.get("cancelled"):
+                THUMB_REPAIR_JOB.finish(message="保险箱已锁定，补图已中止")
+            else:
+                THUMB_REPAIR_JOB.finish()
         except Exception as exc:
             THUMB_REPAIR_JOB.finish(str(exc))
         finally:
@@ -2212,7 +2248,11 @@ def run_orphan_purge(lib: dict, dry_run: bool = False) -> None:
     THUMB_ORPHAN_JOB.begin()
 
     def worker():
-        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        try:
+            conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        except VaultLocked:
+            THUMB_ORPHAN_JOB.finish("保险箱已锁定，请先解锁")
+            return
         try:
             summary = thumbs.purge_orphan_thumbs(lib_root, conn,
                                                  emit=THUMB_ORPHAN_JOB.update)
@@ -2233,14 +2273,26 @@ def run_visual_scan(lib: dict) -> None:
     VISUAL_JOB.begin()
 
     def worker():
-        cfg = ml.service_config()
-        conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
         try:
-            summary = visual_dedup.scan_library(lib_root, conn, cfg,
-                                                emit=VISUAL_JOB.update)
+            cfg = ml.service_config()
+            conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
+        except VaultLocked:
+            VISUAL_JOB.finish("保险箱已锁定，请先解锁")
+            return
+        try:
+            cancel = vault.CancelToken() if vault else None
+            try:
+                summary = visual_dedup.scan_library(
+                    lib_root, conn, cfg, emit=VISUAL_JOB.update, cancel=cancel)
+            finally:
+                if cancel:
+                    cancel.close()
             with VISUAL_JOB.lock:
                 VISUAL_JOB.summary = summary
-            VISUAL_JOB.finish()
+            if summary.get("cancelled"):
+                VISUAL_JOB.finish(message="保险箱已锁定，扫描已中止")
+            else:
+                VISUAL_JOB.finish()
         except Exception as exc:
             VISUAL_JOB.finish(str(exc))
         finally:
@@ -3127,7 +3179,7 @@ def visual_recover(library: str | None, shas: list[str] | None = None) -> dict:
     if not uniq:
         return result
     conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
-    conn.row_factory = sqlite3.Row
+    _ensure_row_factory(conn)
     try:
         marks = ",".join("?" * len(uniq))
         decisions = {r["sha256"]: r["action"] for r in conn.execute(
@@ -3211,7 +3263,7 @@ def visual_trash(library: str | None, groups: list[dict] | None = None,
             targets.setdefault(sha, None)
 
     conn = ml.open_b_db(lib_root / ml.MEDIA_DB_NAME)
-    conn.row_factory = sqlite3.Row
+    _ensure_row_factory(conn)
     try:
         if status == "done" and not targets:
             # 已处置组：保留项仍是组内唯一未决定成员，其余 hidden 成员即清理目标
@@ -3374,30 +3426,100 @@ def run_archive_job(params: dict, lib: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# 保险箱（方案 §5.6：启动即 LOCKED，解锁/锁定只走最小接口面）
+# --------------------------------------------------------------------------- #
+def _lib_root_or_active(library_id: str | None) -> Path:
+    lib = ml.get_library(library_id) if library_id else None
+    lib = lib or ml.active_library()
+    return Path(ml.library_out_dir(lib))
+
+
+def vault_status(library_id: str | None) -> dict:
+    """列出该库（及全部已注册库）的保险箱状态；密码永不返回。"""
+    root = _lib_root_or_active(library_id)
+    if vault is None:
+        return {"vaulted": False, "locked": False, "state": None,
+                "supported": False, "libraries": []}
+    exists = vault.root_of(root) is not None
+    st = vault.store(root) if exists else None
+    libs = []
+    for lib in ml.load_libraries()[0]:
+        lroot = Path(ml.library_out_dir(lib))
+        vroot = vault.root_of(lroot)
+        libs.append({
+            "id": lib.get("id"), "name": lib.get("name"),
+            "vaulted": vroot is not None,
+            "locked": bool(vroot is not None and not vault.store(vroot).unlocked),
+            "state": vault.store(vroot).state if vroot is not None else None,
+        })
+    return {
+        "vaulted": exists,
+        "locked": bool(st is not None and not st.unlocked),
+        "state": st.state if st is not None else None,
+        "supported": True,
+        "libraries": libs,
+    }
+
+
+def _vault_unlock(library_id: str | None, password: str) -> tuple[dict, int]:
+    """解锁。已解锁状态下同样走完整密码验证（错密码 401，不得短路通过）。"""
+    if vault is None:
+        return {"ok": False, "error": "当前环境未安装保险箱依赖"}, 501
+    root = _lib_root_or_active(library_id)
+    if vault.root_of(root) is None:
+        return {"ok": False, "error": "该库不是加密库"}, 400
+    if not password:
+        return {"ok": False, "error": "密码不能为空"}, 400
+    try:
+        vault.unlock(root, password.encode("utf-8"))
+    except WrongPassword:
+        return {"ok": False, "error": "密码错误"}, 401
+    except VaultError as exc:
+        return {"ok": False, "error": str(exc)}, 400
+    return {"ok": True, "locked": False}, 200
+
+
+def _vault_lock(library_id: str | None) -> None:
+    if vault is None:
+        return
+    root = _lib_root_or_active(library_id)
+    if vault.root_of(root) is not None:
+        vault.lock(root)
+
+
+def _vault_brief() -> dict:
+    """/api/status 用的精简保险箱状态（不列每库明细，只给当前库 + 是否有加密库）。"""
+    if vault is None:
+        return {"vaulted": False, "locked": False, "supported": False}
+    try:
+        root = _lib_root_or_active(None)
+    except Exception:
+        return {"vaulted": False, "locked": False, "supported": True}
+    vroot = vault.root_of(root)
+    if vroot is None:
+        return {"vaulted": False, "locked": False, "supported": True}
+    return {"vaulted": True, "locked": not vault.store(vroot).unlocked,
+            "supported": True}
+
+
+# --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
 # 免鉴权模式下 current_user() 的返回值，仅用于界面展示当前账号。
 NO_AUTH_USER = "(免鉴权)"
 
 # ===========================================================================
-# 【临时开关 · 默认关闭登录门禁】AUTH_DISABLED_BY_DEFAULT = True
+# 【登录门禁开关】AUTH_DISABLED_BY_DEFAULT = False
 #
-# 现在服务默认「无鉴权」：不带任何参数启动即可直接访问，登录页形同虚设。
-# 只保留一处真相，改回来只有一步：把下面这个常量改成 False，即恢复
-# 「全站必须登录（密码 + TOTP）」的默认行为。
+# 默认要求登录（密码 + TOTP）。方案 §5.6（媒体库加密保险箱）要求：一旦存在加密库，
+# 「锁定」必须真正生效，因此不能默认免鉴权——否则同网段任何人都能直接调解锁后的接口。
 #
-# 顺带一起清理（可选，删掉即彻底移除漏洞入口）：
-#   1. 删除本常量与该常量的引用；
-#   2. 删除 Handler.AUTH_DISABLED 类属性，以及 current_user() / _deny() 里
-#      两处以 AUTH_DISABLED 提前返回的分支；
-#   3. 删除 /api/auth/session 响应里的 "no_auth" 字段；
-#   4. 删除 main() 里的 --no-auth / --auth 两个参数与启动日志里的免鉴权分支；
-#   5. 删除 web/app-media.js 中 initUserBadge() 里 `if(d.no_auth)` 那行；
-#   6. 删除 README「免鉴权默认值与恢复登录门禁」小节，start_media.bat 的第 3 个参数透传。
+# 仍然保留 --no-auth 供本地自用临时关闭；但**库里存在 .vault 时 --no-auth 会被强制
+# 忽略**（main() 里检查），避免把加密库暴露在免鉴权端口上。
 #
 # 定位方法：全仓搜索 "AUTH_DISABLED" 与 "no_auth" 即可找全所有点。
 # ===========================================================================
-AUTH_DISABLED_BY_DEFAULT = True
+AUTH_DISABLED_BY_DEFAULT = False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3498,6 +3620,19 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 路由 ------------------------------------------------------------ #
     def do_GET(self):
+        try:
+            self._handle_get()
+        except VaultLocked:
+            # 方案 §5.1：库已加密但未解锁 → 423，绝不回落到明文数据
+            self.send_error_json("保险箱已锁定，请先解锁", 423)
+
+    def do_POST(self):
+        try:
+            self._handle_post()
+        except VaultLocked:
+            self.send_error_json("保险箱已锁定，请先解锁", 423)
+
+    def _handle_get(self):
         parsed = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
@@ -3531,6 +3666,7 @@ class Handler(BaseHTTPRequestHandler):
                 "migrate": _brief_job(MIGRATE.snapshot()),
                 "libraries_online": [
                     {"id": l["id"], "name": l["name"]} for l in online_libraries()],
+                "vault": _vault_brief(),
             })
             return
         if path == "/api/archive/password":
@@ -3643,6 +3779,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/libraries":
             self.send_json({"ok": True, **library_snapshot()})
+            return
+        if path == "/api/vault/status":
+            self.send_json({"ok": True, **vault_status(
+                query.get("library", [""])[0] or None)})
             return
         if path == "/api/migrate/status":
             self.send_json({"ok": True, "migrate": MIGRATE.snapshot()})
@@ -3798,7 +3938,7 @@ class Handler(BaseHTTPRequestHandler):
 
         self.send_error(404)
 
-    def do_POST(self):
+    def _handle_post(self):
         path = urllib.parse.urlparse(self.path).path
 
         if path == "/api/auth/login":
@@ -3821,6 +3961,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/auth/logout":
             self.send_json({"ok": True}, headers=self._clear_session_cookie())
+            return
+        if path == "/api/vault/unlock":
+            body = self.read_json()
+            data, status = _vault_unlock(body.get("library_id"),
+                                         str(body.get("password") or ""))
+            self.send_json(data, status)
+            return
+        if path == "/api/vault/lock":
+            body = self.read_json()
+            _vault_lock(body.get("library_id"))
+            self.send_json({"ok": True, "locked": True})
             return
 
         if self._deny(path):
@@ -4619,7 +4770,15 @@ class Handler(BaseHTTPRequestHandler):
     # -- 缩略图输出（小文件，按魔数判类型，长缓存） ------------------------ #
     def serve_thumb(self, path: Path) -> None:
         try:
-            data = path.read_bytes()
+            # 方案 §5.1：缩略图 ≤ 数百 KB，整块解密后再嗅探魔数
+            if vault:
+                vault.require_unlocked(path)   # 锁定 → 423，不泄漏任何字节
+                data = vault.read_bytes(path)
+            else:
+                data = path.read_bytes()
+        except VaultLocked:
+            self.send_error_json("保险箱已锁定", 423)
+            return
         except OSError:
             self.send_error(404)
             return
@@ -4646,8 +4805,17 @@ class Handler(BaseHTTPRequestHandler):
     # -- 文件输出（支持 Range，视频可拖动进度） --------------------------- #
     def serve_file(self, path: Path) -> None:
         try:
-            size = path.stat().st_size
-        except OSError:
+            # 方案 §5.1/§5.4：Content-Length 与 Content-Range 一律用明文大小
+            if vault:
+                vault.require_unlocked(path)   # 锁定 → 423，绝不回落到明文
+                size = vault.plain_size(path)
+            else:
+                size = path.stat().st_size
+        except VaultLocked:
+            self.send_error_json("保险箱已锁定", 423)
+            return
+        except Exception:
+            # 密文头不合法（VaultFormatError）或文件已不在，都按找不到处理
             self.send_error(404)
             return
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -4684,17 +4852,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
         try:
-            with path.open("rb") as fh:
-                fh.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = fh.read(min(256 * 1024, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+            fh = vault.open_media(path) if vault else path.open("rb")
+        except VaultLocked:
+            return          # 发头之后才被锁定：直接断流（不泄漏任何明文字节）
+        except OSError:
+            return
+        try:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        except VaultLocked:
+            pass            # 流式解密中途锁定：立即停止，已发部分不可撤回
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 # --------------------------------------------------------------------------- #
@@ -5026,10 +5206,10 @@ def main() -> None:
                         help="监听地址，默认 0.0.0.0（局域网可访问）；仅本机访问用 127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
-    # 鉴权开关：默认值来自 AUTH_DISABLED_BY_DEFAULT（当前为 True，即默认免鉴权）。
+    # 鉴权开关：默认值来自 AUTH_DISABLED_BY_DEFAULT（当前为 False，即默认需要登录）。
     auth_group = parser.add_mutually_exclusive_group()
     auth_group.add_argument("--no-auth", action="store_true", default=None,
-                            help="【默认】关闭全站登录门禁，无需登录直接访问")
+                            help="临时关闭全站登录门禁（库内有加密库时会被强制忽略）")
     auth_group.add_argument("--auth", action="store_true",
                             help="启用登录门禁（临时覆盖默认值，等同改回需要登录）")
     # 用户系统（登录 + 双因素）
@@ -5089,13 +5269,28 @@ def main() -> None:
         probe.close()
 
     # 启动时统一升级各库索引结构，避免浏览页读到旧表。
+    # 方案 §5.6：加密库（B 库已 SQLCipher 化）在未解锁时不得打开——此时跳过，
+    # 结构升级推迟到解锁后的第一次连接（open_b_db 内含同一套升级）。
     for lib in ml.load_libraries()[0]:
         db_path = ml.library_db_path(lib)
-        if db_path.exists():
-            try:
-                ml.open_b_db(db_path).close()
-            except Exception as exc:
-                print(f"  ! 库「{lib['name']}」索引升级失败：{exc}")
+        if not db_path.exists():
+            continue
+        if vault is not None and vault.is_vault_db(db_path):
+            print(f"  · 库「{lib['name']}」为加密库：启动即锁定，请先在页面解锁")
+            continue
+        try:
+            ml.open_b_db(db_path).close()
+        except Exception as exc:
+            print(f"  ! 库「{lib['name']}」索引升级失败：{exc}")
+
+    # 有加密库时强制登录门禁：锁定状态下免鉴权等于把解锁接口公开给同网段
+    vaulted_libs = [lib for lib in ml.load_libraries()[0]
+                    if vault is not None
+                    and vault.root_of(ml.library_out_dir(lib)) is not None]
+    if vaulted_libs and (args.no_auth or Handler.AUTH_DISABLED):
+        print("  ! 检测到加密库，已强制启用登录门禁（忽略 --no-auth）")
+        args.no_auth = False
+        args.auth = True
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     # 0.0.0.0 不能直接当浏览器地址，本机用 127.0.0.1，另列出局域网地址供其他设备访问。

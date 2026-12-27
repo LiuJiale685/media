@@ -26,9 +26,9 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from . import crypto
-from .encrypted_io import EncryptedFileReader, encrypt_path
+from .encrypted_io import EncryptedFileReader, encrypt_path, replace_with_retry
 from .format import looks_like_vault_file
-from .vaultstore import VAULT_DIR, VaultStore, VaultLocked
+from .vaultstore import (EXEMPT_DIR_NAMES, VAULT_DIR, VaultLocked, VaultStore)
 
 MEDIA_DIR = "media"
 THUMBS_DIR = ".thumbs"
@@ -59,6 +59,7 @@ class PreflightReport:
     db_path: Optional[Path] = None
     db_rows: dict = field(default_factory=dict)   # norm(rel) -> (sha, size, mtime)
     problems: list = field(default_factory=list)
+    exempt_dirs: list = field(default_factory=list)   # 豁免目录登记（§5.5）
 
     @property
     def ok(self) -> bool:
@@ -86,6 +87,18 @@ def preflight(root: Path, *, require_db: bool = True) -> PreflightReport:
     root = Path(root)
     report = PreflightReport(root=root)
     media_root = root / MEDIA_DIR
+
+    # --- 敏感/工具目录豁免登记（方案 §5.5）---
+    # 这些目录不在加密范围：archives/ 里的包本身已被 bz 加密，restore/ 是还原中转。
+    # 在这里先登记（早于任何提前 return），保证报告始终反映真实豁免范围。
+    for name in sorted(EXEMPT_DIR_NAMES):
+        d = root / name
+        if d.is_dir():
+            try:
+                n = sum(1 for _ in d.iterdir())
+            except OSError:
+                n = -1
+            report.exempt_dirs.append({"name": name, "entries": n})
 
     db_path = root / DB_NAME
     if db_path.is_file():
@@ -329,7 +342,7 @@ class Migration:
                 raise MigrationError(f"组 {rel}: 加密回读校验失败")
             cipher_size = tmp.stat().st_size
             # 原子替换（会打断硬链接组 → 后面整组重建）
-            os.replace(tmp, repr_path)
+            replace_with_retry(tmp, repr_path)
             # mtime 恢复（保持 B 库 (path,size,mtime) 语义尽量可判）
             os.utime(repr_path, (time.time(), mtime))
             stats["bytes_plain"] += plain_size
@@ -401,7 +414,7 @@ class Migration:
             if rd.sha256_plain() != result.sha256_hex:
                 tmp.unlink(missing_ok=True)
                 raise MigrationError(f"缩略图回读校验失败: {rel}")
-        os.replace(tmp, p)
+        replace_with_retry(tmp, p)
         os.utime(p, (time.time(), mtime))
         conn.execute("UPDATE thumbs SET state='COMMITTED', plain_sha=? WHERE path=?",
                      (sha, rel))
@@ -492,7 +505,7 @@ class Migration:
                 bad.close()
 
         # 4) 原子替换
-        os.replace(enc_tmp, db_path)
+        replace_with_retry(enc_tmp, db_path)
         # 清理可能残留的明文 WAL/SHM（服务已停，安全）
         for suffix in ("-wal", "-shm"):
             Path(str(db_path) + suffix).unlink(missing_ok=True)
@@ -533,7 +546,8 @@ class Migration:
                 problems.append(f"缩略图缺失: {trel}")
                 continue
             try:
-                data = EncryptedFileReader(p, self.store).read_at(0, 12)
+                with EncryptedFileReader(p, self.store) as rd:
+                    data = rd.read_at(0, 12)
                 if not (data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG")
                         or data[:4] == b"RIFF"):
                     problems.append(f"缩略图 magic 异常: {trel}")

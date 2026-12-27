@@ -41,12 +41,21 @@ def _open_unlocked(root: Path, args) -> VaultStore:
     return store
 
 
+def _print_exempt(report) -> None:
+    """方案 §5.5：豁免目录登记（不在加密范围，仅作可见性提示）。"""
+    if not report.exempt_dirs:
+        return
+    items = "、".join(f"{d['name']}/（{d['entries']} 项）" for d in report.exempt_dirs)
+    print(f"豁免目录（不加密）: {items}")
+
+
 def cmd_preflight(args) -> None:
     report = vm.preflight(Path(args.root))
     print(f"库根: {report.root}")
     print(f"物理对象组: {len(report.groups)}  缩略图: {len(report.thumbs)}  "
           f"媒体总量: {report.total_bytes / 1e6:.2f} MB")
     print(f"B 库行: {len(report.db_rows)}")
+    _print_exempt(report)
     if report.problems:
         print("\n问题（迁移将拒绝启动，直到解决）:")
         for p in report.problems:
@@ -76,6 +85,7 @@ def cmd_run(args) -> None:
     report = vm.preflight(root)
     print(f"  组 {len(report.groups)} / 缩略图 {len(report.thumbs)} / "
           f"{report.total_bytes / 1e6:.2f} MB")
+    _print_exempt(report)
     if report.problems:
         print("preflight 未通过:")
         for p in report.problems:

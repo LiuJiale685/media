@@ -27,6 +27,11 @@ from pathlib import Path
 
 import media_store as ml
 
+try:  # 保险箱（方案 §5.2）：搬进加密库必须落密文
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover
+    vault_runtime = None
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -152,8 +157,10 @@ def _read_messages(path: Path) -> dict[int, dict]:
 
 def _file_sha(path: Path) -> str | None:
     try:
+        if vault_runtime is not None and vault_runtime.is_vault_file(path):
+            return vault_runtime.sha256_plain_file(path)
         return ml.sha256_file(path)
-    except OSError:
+    except Exception:
         return None
 
 
@@ -207,7 +214,15 @@ def _write_b_row(b_conn: sqlite3.Connection, target_rel: str, row: dict,
 
 
 def _move_file(src: Path, dst: Path) -> None:
-    """同卷秒级移动；跨卷退化为复制后删除。失败向上抛 OSError。"""
+    """同卷秒级移动；跨卷退化为复制后删除。失败向上抛 OSError。
+
+    保险箱（方案 §5.2）：目标库是加密库时不能在移动后留下明文，
+    走 vault 的「解密→写→加密」搬运；同库内 rename 仍是零拷贝。
+    """
+    if vault_runtime is not None and (vault_runtime.is_vaulted(src)
+                                      or vault_runtime.is_vaulted(dst)):
+        vault_runtime.move_file(src, dst)
+        return
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.replace(src, dst)

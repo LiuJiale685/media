@@ -618,8 +618,10 @@ class DarkThumbTest(unittest.TestCase):
         self.assertEqual(summary2["checked"], 0)
 
     def test_scan_dark_thumbs_without_ffmpeg(self):
+        # 方案 §M4：能力判定看「有无 av 或 ffmpeg 解码后端」，两者都缺才算不可用
         self._add(1, "video", b"v1")
-        with mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: None):
+        with mock.patch.object(thumbs, "pyav_available", lambda: False), \
+                mock.patch.object(thumbs, "find_ffmpeg", lambda cfg=None: None):
             summary = thumbs.scan_dark_thumbs(self.lib, self.conn, {})
         self.assertFalse(summary["ffmpeg"])
         self.assertEqual(summary["checked"], 0)
@@ -2165,10 +2167,11 @@ class VisualDedupTest(unittest.TestCase):
         self.assertEqual(st, "no_thumb")
 
     def test_scan_no_ffmpeg_unavailable(self):
-        # 无 ffmpeg → unavailable，不产出空结果冒充「无重复」
+        # 无 av 且无 ffmpeg → unavailable，不产出空结果冒充「无重复」
         self._add("a" * 64, "media/x.jpg", "photo")
         self.vd.find_ffmpeg = lambda cfg=None: None
-        summary = self.vd.scan_library(self.tmp, self.conn, {})
+        with mock.patch.object(self.vd, "decoder_available", lambda cfg=None: False):
+            summary = self.vd.scan_library(self.tmp, self.conn, {})
         self.assertTrue(summary["unavailable"])
         self.assertEqual(summary["groups"], 0)
         st = self.conn.execute("SELECT status FROM visual_sigs WHERE sha256=?",

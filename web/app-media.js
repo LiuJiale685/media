@@ -4,16 +4,172 @@
  */
 
 /* ===================== 登录态 ===================== */
-/* 任何接口返回 401（未登录/会话过期）都整页跳回登录页，并记住来源页。 */
+/* 任何接口返回 401（未登录/会话过期）都整页跳回登录页，并记住来源页。
+ * 任何接口返回 423 表示「保险箱已锁定」：原地弹解锁框，解锁成功后**重试这次请求**，
+ * 不整页刷新（方案 §5.6：播放器与滚动位置原地复位）。 */
 const _rawFetch = window.fetch.bind(window);
 window.fetch = async function(input, init){
-  const r = await _rawFetch(input, init);
+  let r = await _rawFetch(input, init);
   if(r.status === 401 && !location.pathname.endsWith("/login.html")){
     const next = encodeURIComponent(location.pathname + location.search);
     location.replace("/login.html?next=" + next);
+    return r;
+  }
+  if(r.status === 423){
+    const retried = init && init._vaultRetried;
+    const ok = await showUnlockDialog();
+    if(ok && !retried){
+      // 解锁成功：只重试这一个请求，页面状态（播放进度/滚动/筛选）原地保留
+      const next = Object.assign({}, init || {}, {_vaultRetried: true});
+      r = await _rawFetch(input, next);
+      resetVaultState();
+    }
   }
   return r;
 };
+
+/* ===================== 保险箱（加密库） ===================== */
+/* 方案 §5.6：服务启动即 LOCKED；密码只走 POST /api/vault/unlock，
+ * 不写 localStorage、不进 URL。锁定后页面上的播放会立即失败 → 触发 423。 */
+let _unlockPromise = null;
+
+async function fetchVaultStatus(libraryId){
+  const q = libraryId ? "?library=" + encodeURIComponent(libraryId) : "";
+  try {
+    const r = await fetch("/api/vault/status" + q);
+    const d = await r.json();
+    return d.ok ? d : null;
+  } catch(e){ return null; }
+}
+
+async function unlockVault(libraryId, password){
+  const r = await fetch("/api/vault/unlock", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({library_id: libraryId || null, password})});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "解锁失败");
+  return d;
+}
+
+async function lockVault(libraryId){
+  const r = await fetch("/api/vault/lock", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({library_id: libraryId || null})});
+  return r.json();
+}
+
+/* 解锁后的原地复位：<video>/<audio> 重新挂回原 src 并回到原进度，
+ * 图片与背景图重设同一 URL（服务端已可读明文，浏览器会重新取）。
+ * 不刷新整页 —— 列表筛选、滚动位置、弹层都保留。 */
+function resetVaultState(){
+  document.querySelectorAll("video, audio").forEach(el => {
+    const src = el.dataset.vaultSrc || el.currentSrc || el.src;
+    if(!src) return;
+    const t = el.currentTime || 0;
+    const wasPlaying = !el.paused;
+    el.dataset.vaultSrc = src;
+    el.pause();
+    el.src = src;
+    el.load();
+    const seek = () => { try { el.currentTime = t; } catch(e){} };
+    el.addEventListener("loadedmetadata", seek, {once:true});
+    if(wasPlaying) el.play().catch(() => {});
+  });
+  document.querySelectorAll("img").forEach(img => {
+    const src = img.dataset.vaultSrc || img.currentSrc || img.src;
+    if(!src) return;
+    img.dataset.vaultSrc = src;
+    img.src = src;
+  });
+  if(typeof refreshVaultBadge === "function") refreshVaultBadge();
+}
+
+/* 媒体元素原生加载失败（<video src> 不经过 fetch，拿不到 423）：
+ * 若此时保险箱确实锁定，就弹解锁框，成功后原地复位播放器。 */
+document.addEventListener("error", async ev => {
+  const el = ev.target;
+  if(!el || (el.tagName !== "VIDEO" && el.tagName !== "AUDIO")) return;
+  if(!el.src || el.dataset.vaultRetried === "1") return;
+  const st = await fetchVaultStatus();
+  const locked = st && st.supported &&
+    (st.libraries || []).some(l => l.vaulted && l.locked);
+  if(!locked) return;
+  el.dataset.vaultRetried = "1";
+  el.dataset.vaultSrc = el.src;
+  const ok = await showUnlockDialog();
+  if(ok) resetVaultState();
+  else setTimeout(() => { delete el.dataset.vaultRetried; }, 1000);
+}, true);
+
+/* 解锁弹窗：同一时刻只允许一个，多次 423 共用同一个 Promise。 */
+function showUnlockDialog(libraryId){
+  if(_unlockPromise) return _unlockPromise;
+  _unlockPromise = new Promise(resolve => {
+    const mask = document.createElement("div");
+    mask.className = "login-body";
+    mask.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;" +
+      "align-items:center;justify-content:center;background:rgba(0,0,0,.55)";
+    mask.innerHTML = `
+      <div class="login-card" style="margin:0">
+        <div class="login-logo">保险箱已锁定</div>
+        <p class="login-tip">该媒体库已加密，输入保险箱密码后才能浏览与播放。</p>
+        <form id="vaultForm" autocomplete="off">
+          <div class="field"><label for="vaultPwd">保险箱密码</label>
+            <input id="vaultPwd" type="password" autocomplete="current-password" required autofocus></div>
+          <button class="primary login-submit" type="submit">解锁</button>
+        </form>
+        <div class="login-err" id="vaultErr"></div>
+      </div>`;
+    document.body.appendChild(mask);
+    const done = ok => { mask.remove(); _unlockPromise = null; resolve(ok); };
+    mask.querySelector("#vaultForm").onsubmit = async ev => {
+      ev.preventDefault();
+      const btn = mask.querySelector("button");
+      btn.disabled = true;
+      try {
+        await unlockVault(libraryId, mask.querySelector("#vaultPwd").value);
+        done(true);
+      } catch(err){
+        mask.querySelector("#vaultErr").textContent = err.message;
+        btn.disabled = false;
+      }
+    };
+  });
+  return _unlockPromise;
+}
+
+async function refreshVaultBadge(){
+  const box = $("sideVault");
+  if(!box) return;
+  const st = await fetchVaultStatus();
+  if(!st || !st.supported){ box.style.display = "none"; return; }
+  const vaulted = (st.libraries || []).filter(l => l.vaulted);
+  if(!vaulted.length){ box.style.display = "none"; return; }
+  box.style.display = "";
+  const locked = vaulted.filter(l => l.locked).length;
+  box.innerHTML = locked
+    ? `<span style="color:#e0b24a">🔒 保险箱已锁定 ${locked}/${vaulted.length}</span> ` +
+      `<a href="#" id="btnVaultUnlock">解锁</a>`
+    : `<span>🔓 保险箱已解锁</span> <a href="#" id="btnVaultLock">锁定</a>`;
+  const btn = $("btnVaultUnlock") || $("btnVaultLock");
+  if(btn) btn.onclick = async ev => {
+    ev.preventDefault();
+    if($("btnVaultUnlock")){
+      const ok = await showUnlockDialog();
+      if(ok) resetVaultState();          // 原地复位，不刷新
+    } else {
+      await lockVault();
+      resetVaultState();                 // 锁定后立刻把播放器置为不可用
+      refreshVaultBadge();
+    }
+  };
+}
+
+/* 侧边栏显示锁定状态 + 手动锁定按钮（加密库才有）。 */
+async function initVaultBadge(){
+  await refreshVaultBadge();
+}
+document.addEventListener("DOMContentLoaded", initVaultBadge);
 
 async function logout(){
   try { await fetch("/api/auth/logout", {method:"POST"}); } catch(e){}
@@ -184,4 +340,25 @@ function renderSidebarLive(st){
   if($("liveState")) $("liveState").textContent = label;
   const n = (st.libraries_online || []).length;
   if($("liveLibs")) $("liveLibs").textContent = `在线库 ${n}`;
+  // 保险箱状态随状态轮询刷新（解锁/锁定在别的标签页操作时也能同步显示）
+  const v = st.vault || {};
+  const vb = $("sideVault");
+  if(vb && v.vaulted){
+    vb.style.display = "";
+    vb.innerHTML = v.locked
+      ? `<span style="color:#e0b24a">🔒 保险箱已锁定</span> <a href="#" id="btnVaultUnlock">解锁</a>`
+      : `<span>🔓 保险箱已解锁</span> <a href="#" id="btnVaultLock">锁定</a>`;
+    const btn = $("btnVaultUnlock") || $("btnVaultLock");
+    if(btn) btn.onclick = async ev => {
+      ev.preventDefault();
+      if($("btnVaultUnlock")){
+        const ok = await showUnlockDialog();
+        if(ok) resetVaultState();        // 原地复位，不整页刷新
+      } else {
+        await lockVault();
+        resetVaultState();
+        refreshVaultBadge();
+      }
+    };
+  }
 }

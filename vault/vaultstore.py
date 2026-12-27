@@ -45,6 +45,20 @@ _PURPOSE_HDR_NONCE = b"pvlt-hdr-nonce"
 _HEADER_FMT = ">8sH16sII16s72s"  # magic, ver, salt, ops, mem_mib, uuid, wrapped_vmk
 assert struct.calcsize(_HEADER_FMT) == HEADER_FILE_LEN
 
+# 方案 §5.5：库根下**不参与加密**的目录（免登记即豁免）。
+#
+# 判据：这些目录里的字节流不是媒体内容，加密它们只会让工具链（bz.exe 归档、
+# 网盘同步、用户手动拷包）无法工作，且本身不含隐私：
+#   media/      媒体正文 —— 必须加密
+#   .thumbs/    缩略图 —— 必须加密（会泄露内容）
+#   .vault/     保险箱自身元数据 —— 本身不加密（header 是密钥封装体）
+#   archives/   待上传的归档包（已由 bz 加密过）+ .sha256 —— 无需再加密
+#   restore/    用户从网盘下载的包（已加密），还原中转 —— 无需再加密
+#   .tmp/       迁移/打包中间件 —— 不入库
+EXEMPT_DIR_NAMES = frozenset({
+    "archives", "restore", ".tmp", ".cache", "logs",
+})
+
 
 class VaultError(Exception):
     pass
@@ -93,6 +107,10 @@ class VaultStore:
         self.vault_dir = self.root / VAULT_DIR
         self._keys: Optional[VaultKeys] = None
         self._header: Optional[dict] = None  # salt/ops/mem/uuid（解锁后可用）
+        # 会话纪元：每次 lock()/unlock() 递增。已打开的 EncryptedFileReader 记录自己的
+        # 纪元，锁定时下一块就抛 VaultLocked —— 方案 §5.6「锁定时取消在飞请求」。
+        # 没有它，已经 unwrap 过 DEK 的 reader 在锁定后仍能继续吐明文。
+        self._epoch = 0
 
     # ------------------------------------------------------------------ 状态
     @property
@@ -102,6 +120,18 @@ class VaultStore:
     @property
     def unlocked(self) -> bool:
         return self._keys is not None
+
+    @property
+    def epoch(self) -> int:
+        """会话纪元：lock/unlock 都会 +1，供在飞读取判断自己是否已过期。"""
+        return self._epoch
+
+    def assert_epoch(self, epoch: int) -> None:
+        """读取流每块调用：纪元变了（锁定或重新解锁）→ 立刻中止，不再吐明文。"""
+        if self._keys is None:
+            raise VaultLocked("vault is locked")
+        if epoch != self._epoch:
+            raise VaultLocked("vault was re-keyed mid-stream")
 
     @property
     def state(self) -> Optional[str]:
@@ -190,11 +220,13 @@ class VaultStore:
                 "vault_uuid": vault_uuid, "wrapped_vmk": blob}
 
     def unlock(self, password: bytes) -> None:
-        """Argon2id + 解包 VMK → 派生密钥。密码错误抛 WrongPassword。"""
+        """Argon2id + 解包 VMK → 派生密钥。密码错误抛 WrongPassword。
+
+        已解锁状态下再次解锁也走完整验证（方案 §5.6：错密码不得短路通过）。
+        验证失败时保持原状态不变（已解锁则维持解锁），成功才替换密钥。
+        """
         if not self.exists:
             raise VaultError(f"no vault at {self.vault_dir}")
-        if self.unlocked:
-            return
         header = self._read_header_file()
         kek = crypto.derive_kek(password, header["salt"], header["ops"],
                                 header["mem_mib"])
@@ -205,8 +237,12 @@ class VaultStore:
                                       HEADER_MAGIC + header["vault_uuid"])
         except crypto.CryptoFailure as exc:
             raise WrongPassword("unlock failed: wrong password or corrupt header") from exc
+        # 验证通过才替换：先把旧密钥清零，避免两套密钥同时在内存
+        if self._keys is not None:
+            self._keys._zero()
         self._header = header
         self._keys = self._derive_keys(vmk)
+        self._epoch += 1     # 新会话：旧的在飞读取立即失效
 
     def lock(self) -> None:
         """清零内存密钥（VMK 已在 unlock 后丢弃，这里清派生密钥）。"""
@@ -214,6 +250,7 @@ class VaultStore:
             self._keys._zero()
         self._keys = None
         self._header = None
+        self._epoch += 1     # 方案 §5.6：锁定即让在飞读取流下一块就抛 VaultLocked
 
     def _derive_keys(self, vmk: bytes) -> VaultKeys:
         uuid = self._header["vault_uuid"]

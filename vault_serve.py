@@ -27,6 +27,7 @@ from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from vault import database
 from vault.encrypted_io import EncryptedFileReader
 from vault.vaultstore import VaultStore
 
@@ -48,8 +49,8 @@ class VaultRuntime:
         self._db_lock = threading.Lock()
 
     def unlock(self, password: bytes) -> bool:
-        if self.store.unlocked:  # 已解锁时重新验证：先锁再试，密码始终过 Argon2
-            self.lock()
+        # VaultStore.unlock 永远执行完整 Argon2 验证（方案 §5.6），
+        # 已解锁时输入错密码同样失败且保持原状态，不需要先 lock 绕路。
         try:
             self.store.unlock(password)
         except Exception:
@@ -78,11 +79,9 @@ class VaultRuntime:
             return None
         with self._db_lock:
             if self.db is None:
-                from sqlcipher3 import dbapi2 as sc
-                conn = sc.connect(str(self.root / "media.sqlite"),
-                                  check_same_thread=False)
-                conn.execute(f"PRAGMA key = \"x'{self.store.db_key_hex()}'\"")
-                conn.row_factory = sc.Row
+                conn = database.connect(self.root / "media.sqlite",
+                                        self.store.db_key_hex(), timeout=5)
+                conn.execute("PRAGMA query_only=1")   # 试用服务只读，防误改生产库
                 self.db = conn
             return self.db
 

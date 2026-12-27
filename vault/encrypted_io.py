@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
@@ -22,6 +23,23 @@ from .format import (
 from .vaultstore import VaultStore
 
 _READ_BUF = 1024 * 1024
+
+
+def replace_with_retry(src, dst, attempts: int = 6, delay: float = 0.05) -> None:
+    """os.replace，但对 Windows 上瞬时占用（杀软扫描/索引器/别的进程刚读完）做重试。
+
+    实测：全量迁移时偶发 PermissionError [WinError 5]，稍等即成功，不能视为数据问题。
+    """
+    src, dst = Path(src), Path(dst)
+    last = None
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:   # WinError 5/32：目标或源被短暂占用
+            last = exc
+            time.sleep(delay * (i + 1))
+    raise last
 
 
 @dataclass(frozen=True)
@@ -122,6 +140,7 @@ class EncryptedFileReader:
             self._dek = store.unwrap_dek(h.object_uuid, h.wrapped_dek)
             self._pos = 0
             self._keys = keys
+            self._epoch = store.epoch   # 方案 §5.6：锁定/重解锁后本流立即失效
         except Exception:
             self._fh.close()
             raise
@@ -164,6 +183,8 @@ class EncryptedFileReader:
         while remaining > 0:
             if idx >= h.n_chunks:
                 break
+            # 每块校验纪元：锁定时立即中止（已发出的字节无法收回，但不会再吐新的）
+            self.store.assert_epoch(self._epoch)
             cipher_len = chunk_plain_len(h, idx)
             self._fh.seek(chunk_cipher_offset(h, idx))
             ct = self._fh.read(cipher_len + 16)
@@ -199,6 +220,16 @@ class EncryptedFileReader:
             data = self.read_at(self._pos, size)
         self._pos += len(data)
         return data
+
+    def readinto(self, buffer) -> int:
+        """PyAV / Pillow 走缓冲式读取时会调这个（方案 §2.1 要求的四个方法之一）。"""
+        data = self.read(len(buffer))
+        n = len(data)
+        buffer[:n] = data
+        return n
+
+    def readall(self) -> bytes:
+        return self.read()
 
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
         if whence == os.SEEK_SET:

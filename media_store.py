@@ -35,6 +35,11 @@ from contracts_media import (  # 拆仓冻结规则（与 contracts_dl 逐字一
     _check_schema_version, _stamp_schema_version,
 )
 
+try:  # 保险箱是可选能力：缺 PyNaCl 等依赖时明文库照常工作
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover - 依赖缺失时的明文降级
+    vault_runtime = None
+
 
 BASE_DIR = Path(__file__).resolve().parent
 # 拆仓边界（方案 §10.2 #3）：下载端运行配置与媒体端库/密码分文件保存。
@@ -1051,7 +1056,21 @@ def open_db(path: Path) -> sqlite3.Connection:
 
 def open_b_db(path: Path) -> sqlite3.Connection:
     """打开 B 库（media.sqlite）：files 全量列 + 业务表（file_tags/archives/tag_versions/
-    deleted_messages）。媒体端独占维护。"""
+    deleted_messages）。媒体端独占维护。
+
+    加密库（库根有 .vault 且文件已 SQLCipher 化）自动走 vault 连接；未解锁抛 VaultLocked，
+    绝不回落到明文读取（方案 §6 不可自动降级）。
+    """
+    if vault_runtime is not None and vault_runtime.root_of(path) is not None:
+        # 方案 §5.8：库内 B 库必须先解锁；锁定状态下绝不打开（含迁移中的半状态），
+        # 避免「.vault 存在但服务回落明文读」的降级路径。
+        conn = vault_runtime.open_db(path, timeout=10)
+        try:
+            _upgrade_b_schema(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
     conn = sqlite3.connect(path, timeout=10)
     try:  # WAL：多进程读时不互相等锁
         conn.execute("PRAGMA journal_mode=WAL")
@@ -1059,17 +1078,32 @@ def open_b_db(path: Path) -> sqlite3.Connection:
     except sqlite3.DatabaseError:
         pass  # 网络盘 / 只读介质不支持 WAL，退回默认模式
     try:
-        _check_schema_version(conn, "media.sqlite(B)")
-        conn.executescript(B_SCHEMA)
-        _migrate_files_table(conn, full=True)
-        _migrate_dup_tag_merges(conn)
-        conn.executescript(_FILES_DEDUP_INDEX_DDL)  # 补列后再建判重索引
-        _stamp_schema_version(conn)
-        conn.commit()
+        _upgrade_b_schema(conn)
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def _upgrade_b_schema(conn) -> None:
+    """B 库结构升级（明文/加密连接共用；sqlcipher 连接同样支持 executescript）。"""
+    _check_schema_version(conn, "media.sqlite(B)")
+    conn.executescript(B_SCHEMA)
+    _migrate_files_table(conn, full=True)
+    _migrate_dup_tag_merges(conn)
+    conn.executescript(_FILES_DEDUP_INDEX_DDL)  # 补列后再建判重索引
+    _stamp_schema_version(conn)
+    conn.commit()
+
+
+def connect_read(db_path: Path) -> sqlite3.Connection:
+    """浏览/查询用的轻连接：加密库走 SQLCipher，明文库与 connect_db 完全等价。
+
+    media_service 里的 `_connect` 指向本函数（连接层按库判定，方案 §2.2）。
+    """
+    if vault_runtime.is_vault_db(db_path):
+        return vault_runtime.open_db(db_path, timeout=5)
+    return connect_db(db_path)
 
 
 
@@ -1091,13 +1125,16 @@ def _files_columns(conn: sqlite3.Connection) -> set[str]:
 
 
 def _link_duplicate(conn: sqlite3.Connection, out_dir: Path, target: Path,
-                    rel: str, sha: str) -> bool:
+                    rel: str, sha: str, require_sealed: bool = False) -> bool:
     """库内已有同哈希文件时，把 target 换成指向它的硬链接，磁盘只保留一份数据。
 
     保留规则（借鉴 compress_archive/dedup_clean 的“保留一份”思路）：保留最早入库的
     那条消息路径（msg_id 最小），当前文件改建成它的硬链接。
     先建临时链接再删原文件，任何一步失败都保持独立副本，不会丢数据。
     硬链接只支持同卷（NTFS/ReFS），FAT32/exFAT/网络盘会失败并退化为保留副本。
+
+    require_sealed=True（加密库）：源文件必须已是密文，否则会把明文链进加密库
+    （方案 §5.2）。此时拒绝该源，交回调用方走「就地加密」。
     """
     rows = conn.execute(
         "SELECT path FROM files WHERE sha256=? AND path<>? ORDER BY msg_id LIMIT 20",
@@ -1109,6 +1146,8 @@ def _link_duplicate(conn: sqlite3.Connection, out_dir: Path, target: Path,
         try:
             if not source.is_file():
                 continue  # 源文件被手工删掉了，换下一条记录
+            if require_sealed and not vault_runtime.is_vault_file(source):
+                continue  # 加密库内不可链到明文源
             if target.stat().st_ino == source.stat().st_ino:
                 return False  # 已经是同一份数据的硬链接
             os.link(source, tmp)
@@ -1145,25 +1184,36 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
     file_tags/tags/state。下载端连 A，归档/导入端连 B。
     """
     full = _files_has(conn, "state")
+    vaulted = vault_runtime is not None and vault_runtime.is_vaulted(target)
     try:
-        stat = target.stat()
+        if vaulted:
+            # 方案 §5.4：加密库的 size/mtime 一律按明文语义取（密文 stat 与 B 库列永不相等，
+            # 幂等快路径会永远不命中，进而每次重导都全量重算哈希）
+            plain_bytes, plain_mtime = vault_runtime.plain_stat(target)
+        else:
+            stat = target.stat()
+            plain_bytes, plain_mtime = stat.st_size, stat.st_mtime
     except OSError:
         return None
 
     if full and _files_has(conn, "archive_id"):
         row = conn.execute(
             "SELECT sha256, archive_id FROM files WHERE path=? AND size=? AND mtime=?",
-            (rel, stat.st_size, stat.st_mtime),
+            (rel, plain_bytes, plain_mtime),
         ).fetchone()
     else:
         row = conn.execute(
             "SELECT sha256 FROM files WHERE path=? AND size=? AND mtime=?",
-            (rel, stat.st_size, stat.st_mtime),
+            (rel, plain_bytes, plain_mtime),
         ).fetchone()
     if row:
         sha = row[0]
     elif sha_hint:
         sha = sha_hint
+    elif vaulted:
+        # 方案 §5.2：绝不对密文求哈希（会污染 sha256 列 → 判重失效、缩略图找不到、
+        # 按组删除误判）。没有 sha_hint 时走「解密流求明文 sha」。
+        sha = await asyncio.to_thread(vault_runtime.sha256_plain_file, target)
     else:
         sha = await asyncio.to_thread(sha256_file, target)
     # 重新入库意味着本地已有完整文件，状态回归 local；归档包归属保留以便追溯
@@ -1180,11 +1230,25 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
             ).fetchone() is not None
 
     async def write() -> bool:
-        _link_duplicate(conn, out_dir, target, rel, sha)
+        # 加密库的 ingest 收口（方案 §4.2、§5.2）：判重命中就链到已有密文对象，
+        # 否则就地加密。绝不让明文留在库内，也绝不对密文求哈希。
+        # 注意：查库与建链留在当前线程（SQLCipher 连接有线程亲和），只有加密进线程。
+        if vaulted:
+            linked = _link_duplicate(conn, out_dir, target, rel, sha, True)
+            if not linked:
+                await asyncio.to_thread(
+                    vault_runtime.encrypt_if_vaulted, target, sha_hint=sha)
+        else:
+            _link_duplicate(conn, out_dir, target, rel, sha)
         try:  # 硬链接后 mtime 变成源文件的，重新取一次用于下次复用哈希
             final = target.stat()
         except OSError:
             return False
+        if vaulted:
+            # 方案 §5.4：size/mtime 两列写明文语义值
+            size, mtime = vault_runtime.plain_stat(target)
+        else:
+            size, mtime = final.st_size, final.st_mtime
         # 重试/补缩略图等场景条目可能没带时长，保留索引里已有的值
         duration = item.get("duration")
         if duration is None:
@@ -1197,10 +1261,10 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
                 "forward_from_id,forward_date,performer,title,remote_unique_id) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    sha, rel, item["file_name"], final.st_size, duration,
+                    sha, rel, item["file_name"], size, duration,
                     item["mime"], item["kind"],
                     item["id"], item["grouped_id"], item["caption"],
-                    item["date"], final.st_mtime, datetime.now(timezone.utc).isoformat(),
+                    item["date"], mtime, datetime.now(timezone.utc).isoformat(),
                     item.get("width"), item.get("height"),
                     item.get("forward_from"), item.get("forward_from_id"),
                     item.get("forward_date"), item.get("performer"), item.get("title"),
@@ -1220,10 +1284,10 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
             "forward_date,performer,title,state,archive_id,source,remote_unique_id) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                sha, rel, item["file_name"], final.st_size, duration,
+                sha, rel, item["file_name"], size, duration,
                 item["mime"], item["kind"],
                 item["id"], item["grouped_id"], item["caption"], ",".join(tags),
-                item["date"], final.st_mtime, datetime.now(timezone.utc).isoformat(),
+                item["date"], mtime, datetime.now(timezone.utc).isoformat(),
                 item.get("width"), item.get("height"),
                 item.get("forward_from"), item.get("forward_from_id"),
                 item.get("forward_date"), item.get("performer"), item.get("title"),

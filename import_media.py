@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import mimetypes
 import os
 import struct
@@ -36,6 +37,11 @@ from pathlib import Path
 
 import media_store as ml
 import thumbs
+
+try:  # 保险箱（方案 §5.2 ingest 边界）：加密库的源文件解密后再探测/抽帧
+    from vault import runtime as vault_runtime
+except Exception:  # pragma: no cover
+    vault_runtime = None
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -114,7 +120,11 @@ def _unique_target(out_dir: Path, rel: str, src_sha: str) -> str:
         if not fp.exists():
             return candidate
         try:
-            if ml.sha256_file(fp) == src_sha:
+            # 目标可能已是密文（加密库重导）：按明文语义比对，否则永远不等 → 反复加序号
+            existing = (vault_runtime.sha256_plain_file(fp)
+                        if vault_runtime is not None and vault_runtime.is_vault_file(fp)
+                        else ml.sha256_file(fp))
+            if existing == src_sha:
                 return candidate  # 同名同内容：直接复用（幂等重导）
         except OSError:
             pass
@@ -266,14 +276,22 @@ def import_plan(root: Path | list, *, recursive: bool = True) -> dict:
 # --------------------------------------------------------------------------- #
 def _probe_image_size(path: Path) -> tuple[int | None, int | None]:
     """图片分辨率：优先 Pillow，其次手写 PNG/JPEG/GIF/BMP 头解析，失败返回 (None,None)。"""
+    sealed = vault_runtime is not None and vault_runtime.is_vault_file(path)
+    data = None
+    if sealed:
+        try:
+            data = vault_runtime.read_bytes(path)
+        except Exception:
+            return None, None
     try:
         from PIL import Image  # 可选依赖
-        with Image.open(path) as im:
+        src = io.BytesIO(data) if sealed else path
+        with Image.open(src) as im:
             return int(im.width), int(im.height)
     except Exception:
         pass
     try:
-        head = path.read_bytes()[:64 * 1024]
+        head = (data or path.read_bytes())[:64 * 1024]
     except OSError:
         return None, None
     # PNG: 8字节签名 + IHDR
@@ -310,9 +328,12 @@ def _probe_image_size(path: Path) -> tuple[int | None, int | None]:
 
 
 def _probe_video(path: Path, cfg: dict | None = None) -> tuple[float | None, int | None, int | None]:
-    """视频 duration/width/height：用 ffmpeg -i 解析 stderr（无 ffprobe 依赖）。"""
+    """视频 duration/width/height：优先 PyAV（加密源也能读），缺 av 回落 ffmpeg -i。"""
+    duration, width, height = thumbs._av_probe(path)
+    if duration is not None or width is not None:
+        return duration, width, height
     exe = thumbs.find_ffmpeg(cfg)
-    if exe is None:
+    if exe is None or (vault_runtime is not None and vault_runtime.is_vault_file(path)):
         return None, None, None
     try:
         proc = subprocess.run([str(exe), "-i", str(path)], capture_output=True,
@@ -448,8 +469,12 @@ async def _import_one(conn, out_dir: Path, src: Path, *, source_action: str,
     target = out_dir / rel
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    # 先算源文件 sha，供同名去重与入库复用
-    sha = await asyncio.to_thread(ml.sha256_file, src)
+    # 先算源文件 sha，供同名去重与入库复用（源在加密库内时按明文语义求）
+    src_sealed = vault_runtime is not None and vault_runtime.is_vault_file(src)
+    if src_sealed:
+        sha = await asyncio.to_thread(vault_runtime.sha256_plain_file, src)
+    else:
+        sha = await asyncio.to_thread(ml.sha256_file, src)
     rel = _unique_target(out_dir, rel, sha)
     target = out_dir / rel
 
@@ -460,15 +485,24 @@ async def _import_one(conn, out_dir: Path, src: Path, *, source_action: str,
         # 先落地到库内：delete 同盘可直接 replace（省一次拷贝），否则 copy2
         try:
             if source_action == "delete":
-                try:
-                    src.replace(target)
+                if src_sealed:
+                    # 加密源不能整文件搬（会搬进密文）：解密流写目标
+                    vault_runtime.copy_plain_to(src, target)
+                    src.unlink(missing_ok=True)
                     already_in_place = True
-                except OSError:
-                    import shutil
-                    shutil.copy2(src, target)
+                else:
+                    try:
+                        src.replace(target)
+                        already_in_place = True
+                    except OSError:
+                        import shutil
+                        shutil.copy2(src, target)
             else:
                 import shutil
-                shutil.copy2(src, target)
+                if src_sealed:
+                    vault_runtime.copy_plain_to(src, target)
+                else:
+                    shutil.copy2(src, target)
         except OSError as exc:
             raise RuntimeError(f"落盘失败：{exc}") from exc
 

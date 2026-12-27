@@ -61,26 +61,20 @@ python media_service.py --del-user bob      :: 删除账号
 把打印出的密钥粘进 Google Authenticator / 1Password / Aegis 等验证器即可；
 绑定时可先用 `--show-totp` 显示的当前动态码验证是否同步。
 
-### 免鉴权默认值与恢复登录门禁
+### 登录门禁
 
 ```bat
-python media_service.py                  :: 默认：免鉴权，直接进 viewer.html
-python media_service.py --auth           :: 临时启用登录门禁（本次启动有效）
-python media_service.py --no-auth        :: 显式声明免鉴权（与默认一致）
+python media_service.py                  :: 默认：需要登录（密码 + TOTP）
+python media_service.py --no-auth        :: 临时关闭登录门禁（本次启动有效）
 ```
 
 免鉴权时所有页面、`/api/*`、`/thumb/*`、`/media/*` 无需会话即可访问，等于把媒体库对
 监听范围内的任何人完全公开（默认监听 `0.0.0.0`，同网段设备都能直连）。
 
-**永久改回需要登录**，只有一步：把 [media_service.py](media_service.py) 里的
-
-```python
-AUTH_DISABLED_BY_DEFAULT = True    # 改成 False
-```
-
-改成 `False` 即可。该常量上方注释完整列出了彻底移除这个漏洞入口要清理的 6 处位置；
-全仓搜索 `AUTH_DISABLED` 和 `no_auth` 也能找全所有引用的地方。
-详细说明见 [docs/免鉴权开关与恢复登录说明.md](docs/免鉴权开关与恢复登录说明.md)。
+**特别注意**：库里一旦存在加密保险箱（`.vault/`），`--no-auth` 会被强制忽略并在启动
+日志里提示 —— 否则「保险箱锁定」形同虚设。开关定义在 [media_service.py](media_service.py)
+的 `AUTH_DISABLED_BY_DEFAULT`（当前 `False`），全仓搜索 `AUTH_DISABLED` 与 `no_auth`
+即可找全所有引用点。
 
 ## 目录
 
@@ -95,8 +89,31 @@ AUTH_DISABLED_BY_DEFAULT = True    # 改成 False
 | `import_media.py` / `sync_to_media.py` / `visual_dedup.py` / `migrate_library.py` | 导入文件夹、下载目录增量回灌（导入下载：仅处理下载目录现存文件）、视觉判重、旧库迁移 |
 | `export_media.py`                                                                 | 导出/删除内核：标签树映射、导出计划与执行、删除计划（只依赖 `media_store`）         |
 | `db_check.py`                                                                     | 库结构检查 / 修复的固定入口（生产排障用，一次性的库排查代码统一写这里）              |
+| `vault/`                                                                          | 加密保险箱内核：文件格式、XChaCha20-Poly1305、SQLCipher 连接、迁移器、服务集成层 |
+| `vault_migrate.py`                                                                | 保险箱迁移 CLI：`preflight` / `run` / `verify` / `status` / `rollback-report` |
 | `web/`                                                                            | 浏览/归档/登录前端（`app.css`、`app-common.js` 为共用资产，**以本仓为准**） |
 | `tests/`                                                                          | 单测、契约黄金样本、冷归档端到端脚本                                    |
+
+## 加密保险箱
+
+方案与实测结论见 [docs/plans/媒体库加密保险箱方案.md](docs/plans/媒体库加密保险箱方案.md)。
+媒体文件以 PVLT-FILE-V1 逐块加密，B 库（`media.sqlite`）转 SQLCipher，A 库保持明文。
+
+```bat
+pip install -r requirements-vault.txt        :: PyNaCl / cryptography / sqlcipher3 / av
+
+python vault_migrate.py preflight "H:\Sky Mirror\test"   :: 只体检，不改数据
+python vault_migrate.py run "H:\Sky Mirror\test"         :: 建保险箱并迁移（可断点续跑）
+python vault_migrate.py verify "H:\Sky Mirror\test"      :: 全量解密校验
+```
+
+迁移前必须先停媒体服务与下载端 ingest。迁移完成后：
+
+- 服务启动即 **LOCKED**，页面会弹出解锁框；`/api/vault/unlock|lock` 是唯一入口，
+  密码只走 POST body，不落命令行、不落日志、不落 `libraries.json`。
+- 锁定期间 `/media/*`、`/thumb/*`、`/api/*` 一律 423，**绝不回落明文**。
+- 加密库里的 `size` / `mtime` 两列仍是**明文语义**，`sha256` 永远是明文 sha。
+- 导出、转移、归档出库一律解密为明文；入库（导入 / 回灌 / 还原）一律落密文。
 
 ## 数据契约（与下载端共享）
 
@@ -150,7 +167,14 @@ python db_check.py --a                   :: 同时检查 A 库 index.sqlite
 ```bat
 python -m unittest discover -s tests -q
 python tests\e2e_cold_archive.py     :: 冷归档/还原端到端演练（自带临时库）
+python tests\e2e_vault_service.py    :: 加密库 HTTP 全链路（423/Range/缩略图/重新锁定）
 ```
 
-本机没有 ffmpeg 时，`ThumbFallbackTest` 中 2~3 个抽帧用例会以 `no_ffmpeg` 失败；装了
-`pip install -r requirements-thumbs.txt`（自带 ffmpeg 与 PDF 渲染后端 pypdfium2）后全绿。
+缩略图与视觉判重的视频解码首选 **PyAV**（`av`，进程内解码、可直接读加密流），
+装了 `pip install -r requirements-thumbs.txt` 后不再需要 ffmpeg；
+`av` 缺失时回落 `imageio-ffmpeg` 子进程，但那条路径只支持明文源（密文视频无缩略图）。
+`ThumbFallbackTest` 里两个「无解码后端」用例会 patch 掉 `pyav_available`，与本机安装情况无关。
+
+保险箱相关用例（`tests/test_vault_crypto.py`、`tests/test_vault_runtime.py`）需要
+`pip install -r requirements-vault.txt`；缺 `sqlcipher3-wheels` 时会 skip 加密库连接用例，
+缺 PyAV/Pillow 时缩略图链路用例会 skip 或退化为 `no_pyav` / `no_pillow`。
