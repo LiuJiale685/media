@@ -619,8 +619,13 @@ def normalize_lib_path(p: str | Path) -> Path:
     return Path(p).expanduser().resolve()
 
 
-def _seed_libraries(cfg: dict) -> None:
-    """首次使用时，把现有的 ./downloads 注册为默认库，已有数据无缝保留。"""
+def _seed_libraries(cfg: dict) -> bool:
+    """首次使用时，把现有的 ./downloads 注册为默认库，已有数据无缝保留。
+
+    返回是否新建了库——新建必须立刻落盘，否则每次调用都会重新生成一个随机库 id，
+    导致同一次运行里 /api/files 与 /thumb/<lib>/... 对不上（缩略图全部 404）。
+    """
+    seeded = False
     libs = cfg.get("libraries")
     if not libs:
         libs = [{
@@ -629,18 +634,19 @@ def _seed_libraries(cfg: dict) -> None:
             "path": str(default_library_path()),
         }]
         cfg["libraries"] = libs
+        seeded = True
     active = cfg.get("active_library")
     if not active or not any(l["id"] == active for l in libs):
         cfg["active_library"] = libs[0]["id"]
+    return seeded
 
 
 def load_libraries() -> tuple[list[dict], str]:
     """返回 (库列表, 活跃库 id)。首次调用自动种子默认库。"""
     with _LIB_LOCK:
         cfg = load_media_config()
-        _seed_libraries(cfg)
+        changed = _seed_libraries(cfg)
         # 归一化回写（路径可能是历史相对路径），只在需要时写盘
-        changed = False
         for lib in cfg["libraries"]:
             np = str(normalize_lib_path(lib["path"]))
             if lib["path"] != np:

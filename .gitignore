@@ -52,3 +52,7 @@ tasks.json
 .tmp-drill/
 .shots/
 tmp/
+
+# mpv 便携版二进制（约 120 MB，超出 GitHub 单文件限制）；
+# 由 tools/fetch_mpv.py 按锁定版本+sha256 拉取，见 docs/桌面播放器客户端方案.md
+tools/mpv/
