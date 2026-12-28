@@ -1,5 +1,6 @@
 @echo off
 setlocal
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 rem 媒体库桌面播放器客户端（PySide6 + mpv）。

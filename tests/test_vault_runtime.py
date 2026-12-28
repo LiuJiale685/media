@@ -42,6 +42,10 @@ class VaultRuntimeBase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="vault_rt_"))
         self.root = self.tmp / "lib"
         self.root.mkdir()
+        # 任何 save_libraries() 都必须打到临时配置，绝不覆盖仓库根的真实
+        # libraries.json（否则会让网页端只剩测试用的「库A/库B」）。
+        self._orig_libraries_path = ml.LIBRARIES_PATH
+        ml.LIBRARIES_PATH = self.tmp / "libraries.json"
         # 清空 runtime 的路径缓存与库缓存：前一用例的临时目录已删，
         # 残留的「祖先目录 → None」缓存会让新目录被误判成明文库。
         runtime._roots.clear()
@@ -55,6 +59,7 @@ class VaultRuntimeBase(unittest.TestCase):
         runtime.lock_all()
         runtime._stores.clear()
         runtime._roots.clear()
+        ml.LIBRARIES_PATH = self._orig_libraries_path
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write(self, rel: str, data: bytes) -> Path:

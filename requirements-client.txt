@@ -1,6 +1,9 @@
-# 桌面播放器客户端依赖（docs/桌面播放器客户端方案.md）
-# 播放内核不在这里：mpv 便携版解压到 tools/mpv/（见方案 §3 与 §8 阶段 0）。
+# Desktop player client dependencies (PySide6 + mpv)
+# ASCII-only comments: pip on Windows decodes requirement files with the
+# ANSI code page (GBK) unless UTF-8 mode is enabled.
+# Playback engine is not installed here: unpack portable mpv to tools/mpv/
+# (see the client design doc, section 3 and phase 0 of section 8).
 PySide6>=6.6
 
-# 复用 8766 服务 REST 接口与 Cookie 会话
+# Reuse the 8766 service REST API and Cookie session
 requests>=2.28

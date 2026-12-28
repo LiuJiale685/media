@@ -1,31 +1,38 @@
-# 视频抽帧 / 时长宽高探测 / 亮度判色（方案 §2.1）：PyAV 是**首选后端**，
-# 进程内解码、可直接吃解密流，因此加密保险箱里的视频也能出图。
-# 不装时回落到 imageio-ffmpeg 子进程，但那条路径只支持明文源（密文视频将无缩略图）。
+# Video frame extraction / duration and dimension probing / brightness checks.
+# PyAV is the preferred backend: in-process decoding, can read decrypted streams
+# so videos inside the encrypted vault also get thumbnails.
+# Without it, falls back to imageio-ffmpeg subprocess, which only handles
+# plaintext sources (encrypted videos get no thumbnails).
 av>=14
 
-# 缩略图兜底的可选依赖（方案见 docs/plans/缩略图兜底方案.md）。
+# Optional thumbnail fallback dependency (see docs/plans/).
 #
-# 不装也能跑：缺了它只是"没从 Telegram 拿到缩略图的视频无法本地抽帧"，
-# 归档门禁会按 archive_no_thumb_policy 记账（默认 warn 照常归档）。
-# wheel 自带 ffmpeg.exe（约 100MB），无需系统安装 ffmpeg。
-# 若本机已有 ffmpeg，也可以不装，改在 config.json 里写 "ffmpeg_path": "D:/path/to/ffmpeg.exe"
-# 或设置环境变量 FFMPEG_EXE。
+# Optional: without it, videos with no Telegram thumbnail cannot be extracted
+# locally; the archive gate records this per archive_no_thumb_policy (default warn).
+# The wheel bundles ffmpeg.exe (~100MB), no system ffmpeg install required.
+# If ffmpeg is already installed, skip this and set "ffmpeg_path" in config.json
+# or the FFMPEG_EXE environment variable instead.
 imageio-ffmpeg>=0.4.9
 
-# 静态图片缩略图（jpg/png/bmp/tiff）走 Pillow，在进程内解码，比逐张起 ffmpeg 快一个
-# 量级，且 draft() 能处理超过 ffmpeg MJPEG 尺寸上限的超大图（如 13913×19575）。
-# 不装也能跑：图片会回落到 ffmpeg 抽帧，只是慢、且超大图仍会失败。
+# Still image thumbnails (jpg/png/bmp/tiff) via Pillow, decoded in-process:
+# much faster than spawning ffmpeg per image, and draft() handles huge images
+# beyond the ffmpeg MJPEG size limit (e.g. 13913x19575).
+# Optional: images fall back to ffmpeg extraction (slower, huge images may fail).
 Pillow>=10.0
 
-# PDF 首页缩略图渲染（导入文件夹时 .pdf 会入库并出图，详情页可直接内嵌预览）。
-# ffmpeg 解不了 PDF，只能靠这两个后端之一；装了 pypdfium2 就用它（wheel 自带二进制）。
-# 不装也能跑：PDF 照常导入、可在详情页下载查看，只是没有缩略图（thumb_state=failed）。
+# PDF first-page thumbnail rendering (imported .pdf files get thumbnails and
+# inline preview on the detail page). ffmpeg cannot decode PDFs; pypdfium2 is
+# preferred (its wheel bundles the binary).
+# Optional: PDFs still import and can be downloaded, just without a thumbnail
+# (thumb_state=failed).
 pypdfium2>=4.30
 
-# 视觉判重「清理」的可选依赖（方案见 docs/plans/视觉判重方案.md §4.6）。
-# 缺失时清理接口直接报错并提示安装，绝不回退成永久删除；隐藏/分组不受影响。
+# Optional dependency for visual-dedup "cleanup" (send to Recycle Bin).
+# Missing: the cleanup API errors with an install hint, never falls back to
+# permanent deletion; hide/group are unaffected.
 Send2Trash>=1.8.2
 
-# 视觉判重「恢复」（从回收站还原已清理内容）的可选依赖。
-# 缺失时恢复接口直接报错并提示安装，已还原内容不受影响，只是文件需手动取回。
+# Optional dependency for visual-dedup "restore" (from Recycle Bin).
+# Missing: the restore API errors with an install hint; already restored
+# content is unaffected, only the files must be recovered manually.
 pywin32>=306

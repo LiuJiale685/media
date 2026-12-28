@@ -37,6 +37,8 @@ class ClientWindow(QMainWindow):
 
         self.images = ImageService(session, self)
         self._vaulted_libs: set[str] = set()
+        self._vault_names: dict[str, str] = {}
+        self._locked_ids: set[str] = set()
         self._locked = False
         self._unlock_prompting = False
 
@@ -118,22 +120,38 @@ class ClientWindow(QMainWindow):
             return self.session.vault_status()
 
         def ok(data: dict):
-            libs = [l for l in data.get("libraries") or [] if l.get("vaulted")]
-            self._vaulted_libs = {l.get("id") for l in libs}
-            locked = [l for l in libs if l.get("locked")]
-            self.lock_btn.setVisible(bool(libs))
+            locked = self._sync_vault_status(data.get("libraries") or [])
+            self.lock_btn.setVisible(bool(self._vaulted_libs))
+            # 库列表与保险箱状态无关：先加载，避免「取消解锁框」后左侧媒体库一直为空
+            self.browse.bootstrap()
             if locked:
                 self._enter_locked_state()
-                self.prompt_unlock(locked)
+                self.prompt_unlock(self._locked_libs())
                 return
             self._enter_unlocked_state()
-            self.browse.bootstrap()
             self._poll.start()
 
         run_async(work, on_ok=ok, on_err=self._on_error)
 
+    def _sync_vault_status(self, status_libs: list[dict]) -> list[dict]:
+        """同步加密库名称与锁定态，返回锁定库列表（带真实名称）。"""
+        for lib in self.browse.libraries:
+            if lib.get("id"):
+                self._vault_names[lib["id"]] = lib.get("name") or lib["id"]
+        vaulted = [l for l in status_libs if l.get("vaulted")]
+        self._vaulted_libs = {l.get("id") for l in vaulted}
+        for lib in vaulted:
+            if lib.get("id"):
+                self._vault_names[lib["id"]] = lib.get("name") or lib["id"]
+        locked = [l for l in vaulted if l.get("locked")]
+        self._locked_ids = {l.get("id") for l in locked}
+        self.browse.set_locked_libraries(self._locked_ids)
+        return locked
+
     def _locked_libs(self) -> list[dict]:
-        libs = [{"id": lib_id, "name": lib_id} for lib_id in self._vaulted_libs]
+        ids = self._locked_ids or self._vaulted_libs
+        libs = [{"id": lib_id, "name": self._vault_names.get(lib_id) or lib_id}
+                for lib_id in ids]
         return libs or [{"id": self.browse.library, "name": "当前库"}]
 
     def _enter_locked_state(self) -> None:
@@ -141,7 +159,9 @@ class ClientWindow(QMainWindow):
         self._locked = True
         self.immersive.shutdown()
         self.stack.setCurrentWidget(self.browse)
-        self.vault_label.setText("保险箱：已锁定")
+        self.vault_label.setText(
+            f"保险箱：{len(self._locked_ids)} 个库已锁定" if self._locked_ids
+            else "保险箱：已锁定")
         self.lock_btn.setVisible(False)
         self.unlock_btn.setVisible(True)
         # 锁定态下继续轮询：对端解锁后可以自动恢复，也用于避免重复弹框
@@ -167,6 +187,8 @@ class ClientWindow(QMainWindow):
             self.browse.bootstrap()
         finally:
             self._unlock_prompting = False
+            if not self.browse.libraries:
+                self.browse.bootstrap()
         if not self._poll.isActive():
             self._poll.start()
 
@@ -178,12 +200,11 @@ class ClientWindow(QMainWindow):
             return self.session.vault_status()
 
         def ok(data: dict):
-            libs = [l for l in data.get("libraries") or [] if l.get("vaulted")]
-            locked = [l for l in libs if l.get("locked")]
+            locked = self._sync_vault_status(data.get("libraries") or [])
             if locked and not self._locked:
                 # 轮询发现被锁定（本端其它入口或对端）：断流并弹一次解锁框
                 self._enter_locked_state()
-                self.prompt_unlock(locked)
+                self.prompt_unlock(self._locked_libs())
             elif not locked and self._locked:
                 # 对端已解锁：自动恢复
                 self._enter_unlocked_state()
@@ -211,6 +232,7 @@ class ClientWindow(QMainWindow):
 
         def ok(_):
             self._enter_locked_state()
+            self._check_vault()     # 立即同步锁定库标注，不必等下一次轮询
 
         run_async(work, on_ok=ok, on_err=self._on_error)
 

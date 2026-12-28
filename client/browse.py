@@ -45,6 +45,8 @@ class BrowseView(QWidget):
         self.total = 0
         self.items: list[dict] = []
         self.libraries: list[dict] = []
+        self._active_id = ""
+        self._locked_ids: set[str] = set()
         self._gen = 0
         self._tiles: list[MediaTile] = []
 
@@ -191,14 +193,31 @@ class BrowseView(QWidget):
 
     def _fill_libraries(self, data: dict) -> None:
         self.libraries = [l for l in data.get("libraries") or []]
-        cur = self.library or data.get("active") or ""
+        self._active_id = data.get("active") or ""
+        self._populate_combo()
+        self.refresh_side_lists()
+        self.goto_page(1)
+
+    def set_locked_libraries(self, locked_ids: set[str]) -> None:
+        """同步保险箱锁定状态：只给库下拉加「已锁定」标记，不打断当前浏览。"""
+        if set(locked_ids) == self._locked_ids:
+            return
+        self._locked_ids = set(locked_ids)
+        if self.libraries:
+            self._populate_combo()
+
+    def _populate_combo(self) -> None:
+        cur = self.library or self._active_id
         self.lib_combo.blockSignals(True)
         self.lib_combo.clear()
         # 首项聚合全部在线库（服务端 library=all 走聚合查询）
         self.lib_combo.addItem("全部库（聚合）", ALL_LIBRARIES)
         online = [l for l in self.libraries if l.get("exists", True)]
         for lib in online:
-            self.lib_combo.addItem(lib.get("name") or lib.get("id"), lib.get("id"))
+            label = lib.get("name") or lib.get("id")
+            if lib.get("id") in self._locked_ids:
+                label = f"{label}（已锁定）"
+            self.lib_combo.addItem(label, lib.get("id"))
         if cur:
             idx = self.lib_combo.findData(cur)
             if idx >= 0:
@@ -207,8 +226,6 @@ class BrowseView(QWidget):
             self.lib_combo.setCurrentIndex(1)   # 无活跃库时默认第一个具体库
         self.lib_combo.blockSignals(False)
         self.library = self.lib_combo.currentData() or ""
-        self.refresh_side_lists()
-        self.goto_page(1)
 
     def refresh_side_lists(self) -> None:
         lib = self.library

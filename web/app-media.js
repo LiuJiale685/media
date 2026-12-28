@@ -259,40 +259,69 @@ document.addEventListener("error", async ev => {
   else setTimeout(() => { delete el.dataset.vaultRetried; }, 1000);
 }, true);
 
-/* 解锁弹窗：同一时刻只允许一个，多次 423 共用同一个 Promise。 */
+/* 解锁弹窗：同一时刻只允许一个，多次 423 共用同一个 Promise。
+ * 服务端 /api/vault/unlock 在未传 library_id 时只解 active_library，
+ * 而 active_library 可能是明文库（会返回「该库不是加密库」）；因此这里
+ * 列出所有处于锁定态的加密库，始终按具体 library_id 提交解锁。 */
 function showUnlockDialog(libraryId){
   if(_unlockPromise) return _unlockPromise;
-  _unlockPromise = new Promise(resolve => {
-    const mask = document.createElement("div");
-    mask.className = "login-body";
-    mask.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;" +
-      "align-items:center;justify-content:center;background:rgba(0,0,0,.55)";
-    mask.innerHTML = `
-      <div class="login-card" style="margin:0">
-        <div class="login-logo">保险箱已锁定</div>
-        <p class="login-tip">该媒体库已加密，输入保险箱密码后才能浏览与播放。</p>
-        <form id="vaultForm" autocomplete="off">
-          <div class="field"><label for="vaultPwd">保险箱密码</label>
-            <input id="vaultPwd" type="password" autocomplete="current-password" required autofocus></div>
-          <button class="primary login-submit" type="submit">解锁</button>
-        </form>
-        <div class="login-err" id="vaultErr"></div>
-      </div>`;
-    document.body.appendChild(mask);
-    const done = ok => { mask.remove(); _unlockPromise = null; resolve(ok); };
-    mask.querySelector("#vaultForm").onsubmit = async ev => {
-      ev.preventDefault();
-      const btn = mask.querySelector("button");
-      btn.disabled = true;
-      try {
-        await unlockVault(libraryId, mask.querySelector("#vaultPwd").value);
-        done(true);
-      } catch(err){
-        mask.querySelector("#vaultErr").textContent = err.message;
-        btn.disabled = false;
-      }
-    };
-  });
+  _unlockPromise = (async () => {
+    let locked = [], active = null;
+    try {
+      const [vs, ls] = await Promise.all([
+        fetchVaultStatus().catch(() => null),
+        fetch("/api/libraries").then(r => r.json()).catch(() => null),
+      ]);
+      locked = ((vs && vs.libraries) || []).filter(l => l.vaulted && l.locked);
+      active = ls && ls.active;
+    } catch(e){}
+    if(libraryId && !locked.some(l => l.id === libraryId)){
+      locked = [{id: libraryId, name: libraryId}, ...locked];
+    }
+    if(!locked.length) locked = [{id: libraryId || null, name: "当前库"}];
+    const defId = libraryId || (locked.some(l => l.id === active) ? active : locked[0].id);
+    return await new Promise(resolve => {
+      const mask = document.createElement("div");
+      mask.className = "login-body";
+      mask.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;" +
+        "align-items:center;justify-content:center;background:rgba(0,0,0,.55)";
+      const selHtml = locked.length > 1
+        ? `<div class="field"><label for="vaultLib">加密库</label>
+             <select id="vaultLib" style="width:100%">${locked.map(l =>
+               `<option value="${escapeHtml(l.id)}"${l.id === defId ? " selected" : ""}>` +
+               `${escapeHtml(l.name || l.id)}</option>`).join("")}</select></div>`
+        : "";
+      mask.innerHTML = `
+        <div class="login-card" style="margin:0">
+          <div class="login-logo">保险箱已锁定</div>
+          <p class="login-tip">该媒体库已加密，输入保险箱密码后才能浏览与播放。</p>
+          <form id="vaultForm" autocomplete="off">
+            ${selHtml}
+            <div class="field"><label for="vaultPwd">保险箱密码</label>
+              <input id="vaultPwd" type="password" autocomplete="current-password" required autofocus></div>
+            <button class="primary login-submit" type="submit">解锁</button>
+          </form>
+          <div class="login-err" id="vaultErr"></div>
+        </div>`;
+      document.body.appendChild(mask);
+      const done = ok => { mask.remove(); resolve(ok); };
+      mask.querySelector("#vaultForm").onsubmit = async ev => {
+        ev.preventDefault();
+        const btn = mask.querySelector("button");
+        btn.disabled = true;
+        try {
+          const sel = mask.querySelector("#vaultLib");
+          const lid = sel ? sel.value : defId;
+          await unlockVault(lid, mask.querySelector("#vaultPwd").value);
+          await refreshVaultBadge();
+          done(true);
+        } catch(err){
+          mask.querySelector("#vaultErr").textContent = err.message;
+          btn.disabled = false;
+        }
+      };
+    });
+  })().finally(() => { _unlockPromise = null; });
   return _unlockPromise;
 }
 
