@@ -1,12 +1,11 @@
 @echo off
-chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-rem åª’ä½“åº“æ¡Œé¢æ’­æ”¾å™¨å®¢æˆ·ç«¯ï¼ˆPySide6 + mpvï¼‰ã€‚
-rem   start_client.bat            è¿æ¥ http://127.0.0.1:8766
-rem   start_client.bat ä¸»æœº ç«¯å£   è¿æ¥æŒ‡å®šæœåŠ¡
-rem éœ€è¦å…ˆå¯åŠ¨ start_media.batã€‚
+rem Ã½Ìå¿â×ÀÃæ²¥·ÅÆ÷¿Í»§¶Ë£¨PySide6 + mpv£©¡£
+rem   start_client.bat            Á¬½Ó http://127.0.0.1:8766
+rem   start_client.bat Ö÷»ú ¶Ë¿Ú   Á¬½ÓÖ¸¶¨·şÎñ
+rem ĞèÒªÏÈÆô¶¯ start_media.bat¡£
 
 if defined TG_PYTHON (set "PY=%TG_PYTHON%") else (set "PY=python")
 
@@ -15,10 +14,10 @@ if not "%~1"=="" set "SERVER=http://%~1:%~2"
 if "%~2"=="" if not "%~1"=="" set "SERVER=%~1"
 
 if not exist "tools\mpv\mpv.exe" (
-    echo [INFO] æœªæ‰¾åˆ° tools\mpv\mpv.exeï¼Œå‡†å¤‡ä¸‹è½½ mpv ä¾¿æºç‰ˆâ€¦
+    echo [INFO] Î´ÕÒµ½ tools\mpv\mpv.exe£¬×¼±¸ÏÂÔØ mpv ±ãĞ¯°æ¡­
     "%PY%" tools\fetch_mpv.py
     if errorlevel 1 (
-        echo [ERROR] mpv ä¸‹è½½å¤±è´¥ã€‚å¯æ‰‹åŠ¨æ‰§è¡Œï¼š%PY% tools\fetch_mpv.py --proxy http://127.0.0.1:31313
+        echo [ERROR] mpv ÏÂÔØÊ§°Ü¡£¿ÉÊÖ¶¯Ö´ĞĞ£º%PY% tools\fetch_mpv.py --proxy http://127.0.0.1:31313
         pause
         exit /b 1
     )
@@ -26,21 +25,21 @@ if not exist "tools\mpv\mpv.exe" (
 
 "%PY%" -c "import PySide6" 2>nul
 if errorlevel 1 (
-    echo [INFO] æœªå®‰è£… PySide6ï¼Œæ­£åœ¨å®‰è£…â€¦
+    echo [INFO] Î´°²×° PySide6£¬ÕıÔÚ°²×°¡­
     "%PY%" -m pip install -r requirements-client.txt
     if errorlevel 1 (
-        echo [ERROR] PySide6 å®‰è£…å¤±è´¥
+        echo [ERROR] PySide6 °²×°Ê§°Ü
         pause
         exit /b 1
     )
 )
 
-echo [START] åª’ä½“åº“æ¡Œé¢æ’­æ”¾å™¨å®¢æˆ·ç«¯ -> %SERVER%
+echo [START] Ã½Ìå¿â×ÀÃæ²¥·ÅÆ÷¿Í»§¶Ë -^> %SERVER%
 "%PY%" -u client_app.py --server "%SERVER%"
 if errorlevel 1 (
     echo.
-    echo [ERROR] å®¢æˆ·ç«¯å¯åŠ¨å¤±è´¥ã€‚è‹¥æç¤ºç¼ºä¾èµ–ï¼š%PY% -m pip install -r requirements-client.txt
+    echo [ERROR] ¿Í»§¶ËÆô¶¯Ê§°Ü¡£ÈôÌáÊ¾È±ÒÀÀµ£º%PY% -m pip install -r requirements-client.txt
 )
 echo.
-echo [EXIT] å®¢æˆ·ç«¯å·²é€€å‡ºã€‚
+echo [EXIT] ¿Í»§¶ËÒÑÍË³ö¡£
 pause
