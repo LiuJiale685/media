@@ -249,6 +249,15 @@
     </div>
     <p class="muted" style="font-size:12px;margin-top:8px;line-height:1.6">
       目录会自动创建并测试可写。每个库目录自带索引与媒体文件，可整体搬运/备份；浏览页可单库查看或聚合全部库。</p>
+    <div class="field" id="libVaultRow" style="display:none;border-top:1px solid #2b3242;
+      margin-top:12px;padding-top:12px">
+      <label>加密（保险箱）</label>
+      <p class="muted" style="font-size:12px;margin:0 0 8px;line-height:1.7">
+        把该库的媒体、缩略图与索引原地转成密文，之后浏览需输入密码解锁。
+        <b>加密过程在后台进行，期间该库不可读写，其它库不受影响。</b></p>
+      <div id="libVaultState" class="muted" style="font-size:12px">未加密</div>
+      <button class="ghost" id="btnSealLib" style="margin-top:8px;padding:6px 14px">加密此库…</button>
+    </div>
     <div style="margin-top:14px;text-align:right">
       <button class="primary" id="btnCreateLib">创建并设为当前</button>
     </div>

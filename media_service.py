@@ -42,12 +42,18 @@ import media_store as ml
 import visual_dedup
 
 try:  # 保险箱（方案 docs/plans/媒体库加密保险箱方案.md）是可选能力
+    from vault import migrate as vault_migrate
     from vault import runtime as vault
-    from vault.vaultstore import VaultError, VaultLocked, WrongPassword
+    from vault.vaultstore import (VaultBusy, VaultError, VaultLocked,
+                                  WrongPassword)
 except Exception:  # pragma: no cover - 缺依赖时纯明文库照常工作
     vault = None
+    vault_migrate = None
 
     class VaultLocked(Exception):
+        pass
+
+    class VaultBusy(Exception):
         pass
 
     class VaultError(Exception):
@@ -3490,6 +3496,13 @@ def _vault_lock(library_id: str | None) -> None:
         vault.lock(root)
 
 
+def seal_brief() -> dict:
+    """加密中的库清单（前端据此判断「当前库是否正在加密」，聚合查询也用它跳过）。"""
+    if vault is None:
+        return {"sealing": [], "running": False}
+    return {"sealing": vault.sealing_roots(), "running": SEAL_JOB.running}
+
+
 def _vault_brief() -> dict:
     """/api/status 用的精简保险箱状态（不列每库明细，只给当前库 + 是否有加密库）。"""
     if vault is None:
@@ -3503,6 +3516,156 @@ def _vault_brief() -> dict:
         return {"vaulted": False, "locked": False, "supported": True}
     return {"vaulted": True, "locked": not vault.store(vroot).unlocked,
             "supported": True}
+
+
+# --------------------------------------------------------------------------- #
+# 网页端就地加密（方案 §6 Runbook 的服务内入口）
+#
+# 与 CLI 的区别：CLI 要求停机；网页入口在服务运行中直接迁移，因此必须做到
+#   - 该库在迁移全程「不可读写」（runtime.mark_sealing → 该库所有请求 409）
+#   - 其它库完全不受影响（按库根判定，不是全局开关；也不占全局任务互斥）
+#   - 迁移失败不破坏原库（vault.migrate 逐组事务，失败置 FAILED，可续跑）
+# --------------------------------------------------------------------------- #
+class SealJob(ArchiveJob):
+    """单个库的加密任务（同一时刻只允许一个库在加密）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.library_id: str | None = None
+        self.library_name = ""
+        self.root: str | None = None
+        self.progress: dict = {}
+        self.summary: dict | None = None
+
+    def begin(self, lib: dict, root: Path) -> None:
+        super().begin(f"正在加密「{lib['name']}」…")
+        with self.lock:
+            self.library_id = lib.get("id")
+            self.library_name = lib.get("name") or ""
+            self.root = str(root)
+            self.progress = {}
+
+    def update(self, name: str, payload: dict) -> None:
+        with self.lock:
+            if name == "progress":
+                done = int(payload.get("done") or 0)
+                total = int(payload.get("total") or 0)
+                self.progress = {"done": done, "total": total,
+                                 "label": payload.get("label") or ""}
+                pct = 100 * done // max(total, 1)
+                self.message = f"加密「{self.library_name}」{pct}%（{done}/{total}）"
+
+    def finish(self, error: str | None = None) -> None:
+        with self.lock:
+            self.status = "error" if error else "done"
+            self.error = error
+            if error:
+                self.message = f"加密「{self.library_name}」失败"
+            else:
+                self.message = f"加密「{self.library_name}」完成"
+            self.progress = {}
+            self.finished_at = datetime.now().isoformat(timespec="seconds")
+
+    def snapshot(self) -> dict:
+        snap = super().snapshot()
+        snap.update({"library_id": self.library_id,
+                     "library_name": self.library_name})
+        return snap
+
+
+SEAL_JOB = SealJob()
+
+
+def seal_preflight(lib_id: str | None) -> dict:
+    """加密前体检（只读）：体积、组数、缩略图数、问题清单、是否已加密。"""
+    lib = ml.get_library(lib_id) if lib_id else None
+    if lib_id and lib is None:
+        raise ValueError("指定的媒体库不存在")
+    lib = lib or ml.active_library()
+    if vault is None or vault_migrate is None:
+        raise ValueError("当前环境未安装保险箱依赖（pip install -r requirements-vault.txt）")
+    root = Path(ml.library_out_dir(lib))
+    if not root.is_dir():
+        raise ValueError(f"库目录不可用：{root}")
+    if vault.root_of(root) is not None:
+        return {"ok": True, "library": {"id": lib["id"], "name": lib["name"]},
+                "vaulted": True, "state": vault.store(root).state}
+    if SEAL_JOB.running:
+        raise ValueError(f"正在加密「{SEAL_JOB.library_name}」，请等它结束")
+    busy = _job_busy()
+    if busy:
+        raise ValueError(busy)
+    report = vault_migrate.preflight(root)
+    return {
+        "ok": True, "vaulted": False,
+        "library": {"id": lib["id"], "name": lib["name"]},
+        "root": str(root),
+        "groups": len(report.groups),
+        "thumbs": len(report.thumbs),
+        "db_rows": len(report.db_rows),
+        "bytes": report.total_bytes,
+        "exempt_dirs": report.exempt_dirs,
+        "problems": report.problems,
+        "ready": report.ok,
+    }
+
+
+def start_seal_job(lib_id: str | None, password: str) -> dict:
+    """启动后台加密。密码只进内存，不落盘、不进日志。"""
+    if vault is None or vault_migrate is None:
+        raise ValueError("当前环境未安装保险箱依赖")
+    if SEAL_JOB.running:
+        raise ValueError(f"正在加密「{SEAL_JOB.library_name}」，请等它结束")
+    busy = _job_busy()
+    if busy:
+        raise ValueError(busy)
+    lib = ml.get_library(lib_id) if lib_id else None
+    if lib_id and lib is None:
+        raise ValueError("指定的媒体库不存在")
+    lib = lib or ml.active_library()
+    root = Path(ml.library_out_dir(lib))
+    if not root.is_dir():
+        raise ValueError(f"库目录不可用：{root}")
+    if vault.root_of(root) is not None:
+        raise ValueError(f"库「{lib['name']}」已经是加密库")
+    if not password:
+        raise ValueError("密码不能为空")
+    if len(password) < 8:
+        raise ValueError("密码至少 8 个字符")
+
+    SEAL_JOB.begin(lib, root)
+    pw = password.encode("utf-8")
+
+    def worker():
+        try:
+            vault.mark_sealing(root)
+            store = vault.store(root)
+            if not store.exists:
+                store.create(pw)          # 初始化 .vault/vault.header
+            else:
+                store.unlock(pw)
+            report = vault_migrate.preflight(root)
+            if not report.ok:
+                raise VaultError("体检未通过：\n" + "\n".join(report.problems))
+
+            def progress(done, total, label):
+                SEAL_JOB.update("progress", {"done": done, "total": total,
+                                             "label": label})
+
+            mig = vault_migrate.Migration(root, store)
+            stats = mig.run(report, progress=progress)
+            # 只清「路径→所属库」缓存：加密前这些目录被记成明文。store 本身刚由
+            # 本次 create/unlock 出来，不能清，否则用户要再输一次密码。
+            vault.forget_paths(root)
+            SEAL_JOB.summary = stats
+            SEAL_JOB.finish()
+        except BaseException as exc:      # noqa: BLE001 - 后台任务必须兜住一切
+            SEAL_JOB.finish(str(exc) or exc.__class__.__name__)
+        finally:
+            vault.clear_sealing(root)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return SEAL_JOB.snapshot()
 
 
 # --------------------------------------------------------------------------- #
@@ -3622,9 +3785,17 @@ class Handler(BaseHTTPRequestHandler):
                  "HttpOnly; SameSite=Strict")]
 
     # -- 路由 ------------------------------------------------------------ #
+    def send_sealing_json(self) -> None:
+        """该库正在加密。用 409 而不是 423：423 会被前端当成「保险箱锁定」去弹
+        解锁框，而加密中输入密码也没用——必须让前端识别成另一类状态。"""
+        self.send_json({"ok": False, "sealing": True,
+                        "error": "该媒体库正在加密中，暂不可读写"}, 409)
+
     def do_GET(self):
         try:
             self._handle_get()
+        except VaultBusy:
+            self.send_sealing_json()
         except VaultLocked:
             # 方案 §5.1：库已加密但未解锁 → 423，绝不回落到明文数据
             self.send_error_json("保险箱已锁定，请先解锁", 423)
@@ -3632,6 +3803,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self._handle_post()
+        except VaultBusy:
+            self.send_sealing_json()
         except VaultLocked:
             self.send_error_json("保险箱已锁定，请先解锁", 423)
 
@@ -3670,6 +3843,7 @@ class Handler(BaseHTTPRequestHandler):
                 "libraries_online": [
                     {"id": l["id"], "name": l["name"]} for l in online_libraries()],
                 "vault": _vault_brief(),
+                "seal": _brief_job(SEAL_JOB.snapshot()),
             })
             return
         if path == "/api/archive/password":
@@ -3787,6 +3961,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, **vault_status(
                 query.get("library", [""])[0] or None)})
             return
+        if path == "/api/vault/seal/status":
+            self.send_json({"ok": True, "seal": SEAL_JOB.snapshot(),
+                            "sealing": seal_brief()})
+            return
+        if path == "/api/vault/seal/preflight":
+            try:
+                data = seal_preflight(query.get("library", [""])[0] or None)
+            except ValueError as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            self.send_json(data)
+            return
         if path == "/api/migrate/status":
             self.send_json({"ok": True, "migrate": MIGRATE.snapshot()})
             return
@@ -3896,6 +4082,8 @@ class Handler(BaseHTTPRequestHandler):
             if lib is None:
                 self.send_error(404)
                 return
+            if vault is not None:      # 加密中的库：缩略图也在迁移范围，一律拒绝
+                vault.require_not_sealing(ml.library_out_dir(lib))
             fp = ml.thumb_path(ml.library_out_dir(lib), sha)
             if not fp.is_file():
                 self.send_error(404)
@@ -3975,6 +4163,16 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             _vault_lock(body.get("library_id"))
             self.send_json({"ok": True, "locked": True})
+            return
+        if path == "/api/vault/seal/start":
+            body = self.read_json()
+            try:
+                snap = start_seal_job(body.get("library_id"),
+                                      str(body.get("password") or ""))
+            except (ValueError, VaultError) as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            self.send_json({"ok": True, "seal": snap})
             return
 
         if self._deny(path):
@@ -4779,6 +4977,9 @@ class Handler(BaseHTTPRequestHandler):
                 data = vault.read_bytes(path)
             else:
                 data = path.read_bytes()
+        except VaultBusy:
+            self.send_sealing_json()
+            return
         except VaultLocked:
             self.send_error_json("保险箱已锁定", 423)
             return
@@ -4814,6 +5015,9 @@ class Handler(BaseHTTPRequestHandler):
                 size = vault.plain_size(path)
             else:
                 size = path.stat().st_size
+        except VaultBusy:
+            self.send_sealing_json()
+            return
         except VaultLocked:
             self.send_error_json("保险箱已锁定", 423)
             return
@@ -4856,8 +5060,8 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             fh = vault.open_media(path) if vault else path.open("rb")
-        except VaultLocked:
-            return          # 发头之后才被锁定：直接断流（不泄漏任何明文字节）
+        except (VaultLocked, VaultBusy):
+            return          # 发头之后才被锁定/开始加密：直接断流（不泄漏明文字节）
         except OSError:
             return
         try:
@@ -4869,8 +5073,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
-        except VaultLocked:
-            pass            # 流式解密中途锁定：立即停止，已发部分不可撤回
+        except (VaultLocked, VaultBusy):
+            pass            # 流式解密中途锁定/加密：立即停止，已发部分不可撤回
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
         finally:

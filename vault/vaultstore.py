@@ -68,6 +68,14 @@ class VaultLocked(VaultError):
     """保险箱处于锁定状态（密钥不在内存）。"""
 
 
+class VaultBusy(VaultError):
+    """该库正在迁移（加密/回滚）中：媒体与 B 库可能一新一旧，一律拒绝读写。
+
+    与 VaultLocked 的区别：锁定是「有密钥但不给」，加密中是「根本没有一致可读的
+    数据」，因此不能靠输入密码绕过——只能等任务结束。
+    """
+
+
 class WrongPassword(VaultError):
     """解锁密码错误（wrapped_vmk 认证失败）。"""
 

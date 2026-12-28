@@ -130,7 +130,13 @@ async function selectAllItems(){
 
 async function loadStats(){
   const r=await fetch("/api/stats?library="+encodeURIComponent(viewer.state.library||""));
-  const {stats}=await r.json();
+  const data=await r.json();
+  if(!data.ok){          // 加密中(409)/锁定(423)：统计一律归零，不显示上一次的旧数字
+    $("statsRow").innerHTML="";
+    const t=$("tagStats"); if(t){ t.style.display="none"; t.innerHTML=""; }
+    return;
+  }
+  const stats=data.stats||{};
   // 冷存储与本地占用分开统计（方案 7.1）；无冷文件时保持原有 5 项布局
   const cold=stats.cold_files ? [["冷存储",`${stats.cold_files} 个 · ${fmtSize(stats.cold_size)}`]] : [];
   $("statsRow").innerHTML=[["文件",stats.files],["容量",fmtSize(stats.size)],["图片",stats.photos],
@@ -155,7 +161,12 @@ async function loadTagStats(){
    选中某个标签后，在其下方单独一行展示该标签下的直接子标签（子集），不再铺满整棵树。 */
 async function loadTags(){
   const r=await fetch("/api/tags?library="+encodeURIComponent(viewer.state.library||""));
-  const {tags}=await r.json();
+  const data=await r.json();
+  if(!data.ok){          // 加密中(409)/锁定(423)：标签区清空，避免残留旧标签
+    $("tagChips").innerHTML="";
+    return;
+  }
+  const {tags}=data;
   const box=$("tagChips"); box.innerHTML="";
 
   // 构建树：path -> {label, count, children:Set}
@@ -265,6 +276,11 @@ async function loadCollections(){
   sel.disabled=false;
   const r=await fetch("/api/collections?library="+encodeURIComponent(viewer.state.library||""));
   const d=await r.json();
+  if(!d.ok){             // 加密中(409)/锁定(423)：收藏区清空，不残留旧收藏夹
+    viewer.collections=[];
+    sel.disabled=true;
+    return;
+  }
   const list=d.collections||[];
   viewer.collections=list;
   const mk=(label,cid,on,count)=>{
@@ -333,7 +349,11 @@ function tileHtml(item){
 function renderGrid(){
   const grid=$("grid");
   if(!viewer.items.length){
-    grid.innerHTML=`<div class="empty" style="grid-column:1/-1">没有匹配的文件</div>`;
+    grid.innerHTML = viewer.sealing
+      ? `<div class="empty" style="grid-column:1/-1">该媒体库正在加密，暂不可浏览<br>
+          <span class="muted" style="font-size:12px">加密完成后刷新或切回本库即可解锁查看；
+          切换其它库不受影响</span></div>`
+      : `<div class="empty" style="grid-column:1/-1">没有匹配的文件</div>`;
     return;
   }
   grid.innerHTML=viewer.items.map(tileHtml).join("");
@@ -345,6 +365,9 @@ async function load(){
     since:viewer.state.since||"",until:viewer.state.until||"",sort:viewer.state.sort,
     collection:viewer.state.collection||"",include_hidden:viewer.state.includeHidden?"1":"0"});
   const r=await fetch("/api/files?"+p); const data=await r.json();
+  // 409 + sealing：该库正在加密。不报错，按空列表渲染并在顶部显示进度。
+  viewer.sealing = !!(data && data.sealing);
+  if(viewer.sealing && typeof refreshSealBanner === "function") refreshSealBanner();
   if(!data.ok||!data.items.length){
     viewer.items=[]; viewer.idx=-1;
     renderGrid(); $("pager").innerHTML=""; syncSelUI(); return;
@@ -1248,6 +1271,7 @@ function openLibModal(mode){
   $("libModalTitle").textContent = edit ? "编辑媒体库" : "新建媒体库";
   $("btnCreateLib").textContent = edit ? "保存修改" : "创建并设为当前";
   $("libMoveRow").style.display = edit ? "" : "none";
+  $("libVaultRow").style.display = "none";   // 新建库还没有目录，不能加密
   $("libModal").showModal();
 }
 $("btnNewLib").onclick=()=>{
@@ -1265,7 +1289,36 @@ $("btnEditLib").onclick=()=>{
   $("newLibPath").value = lib.path || "";
   $("libMoveFiles").checked = true;
   openLibModal("edit");
+  refreshLibVaultState(lib);
 };
+/* 编辑弹窗里的「加密」区块：只有编辑已存在的库时才显示 */
+async function refreshLibVaultState(lib){
+  const row = $("libVaultRow"), st = $("libVaultState"), btn = $("btnSealLib");
+  if(!row) return;
+  row.style.display = "";
+  st.textContent = "查询中…";
+  btn.disabled = true;
+  try{
+    const r = await fetch("/api/vault/seal/preflight?library=" + encodeURIComponent(lib.id));
+    const d = await r.json();
+    if(!d.ok){ st.textContent = d.error || "状态未知"; return; }
+    if(d.vaulted){
+      st.innerHTML = `当前状态：<b>已加密</b>（${escapeHtml(d.state||"未知")}）。
+        加密库需输入密码解锁后才能浏览。`;
+      btn.textContent = "已是加密库";
+      btn.disabled = true;
+      return;
+    }
+    const problems = d.problems || [];
+    st.innerHTML = `当前状态：<b>未加密</b> · 媒体 ${fmtSize(d.bytes||0)}
+      · 对象组 ${d.groups||0} · 缩略图 ${d.thumbs||0}`
+      + (problems.length ? `<br><span style="color:#e06a6a">体检有 ${problems.length} 项问题，点加密可查看</span>` : "");
+    btn.textContent = "加密此库…";
+    btn.disabled = false;
+    // 必须先关编辑弹窗：<dialog> 在 top layer，会把任何 z-index 的浮层压在下面
+    btn.onclick = ()=>{ $("libModal").close(); openSealDialog(lib.id); };
+  }catch(e){ st.textContent = "查询失败：" + e.message; }
+}
 $("libModalClose").onclick=()=>$("libModal").close();
 $("libModal").addEventListener("click",e=>{ if(e.target===$("libModal")) $("libModal").close(); });
 $("btnCreateLib").onclick=async ()=>{

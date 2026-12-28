@@ -6,7 +6,9 @@
 /* ===================== 登录态 ===================== */
 /* 任何接口返回 401（未登录/会话过期）都整页跳回登录页，并记住来源页。
  * 任何接口返回 423 表示「保险箱已锁定」：原地弹解锁框，解锁成功后**重试这次请求**，
- * 不整页刷新（方案 §5.6：播放器与滚动位置原地复位）。 */
+ * 不整页刷新（方案 §5.6：播放器与滚动位置原地复位）。
+ * 409 + sealing=true 表示「该库正在加密」：不弹解锁框（输密码也没用），
+ * 由 askSealWait() 提示并让调用方按空结果处理。 */
 const _rawFetch = window.fetch.bind(window);
 window.fetch = async function(input, init){
   let r = await _rawFetch(input, init);
@@ -25,8 +27,17 @@ window.fetch = async function(input, init){
       resetVaultState();
     }
   }
+  if(r.status === 409){
+    try{ r.clone().json().then(d => { if(d && d.sealing) onSealingHit(); }).catch(()=>{}); }catch(e){}
+  }
   return r;
 };
+
+/* 命中「正在加密」：只更新横幅，不打断当前页面（加密完成会自动恢复）。 */
+function onSealingHit(){
+  window.__sealingHit = true;
+  if(typeof refreshSealBanner === "function") refreshSealBanner();
+}
 
 /* ===================== 保险箱（加密库） ===================== */
 /* 方案 §5.6：服务启动即 LOCKED；密码只走 POST /api/vault/unlock，
@@ -56,6 +67,153 @@ async function lockVault(libraryId){
     headers:{"Content-Type":"application/json"},
     body: JSON.stringify({library_id: libraryId || null})});
   return r.json();
+}
+
+/* ===================== 就地加密（网页入口） ===================== */
+/* 服务运行中直接迁移该库：加密全程该库不可读写（其它库不受影响），
+ * 密码只走 POST body，不写 localStorage、不进 URL。 */
+async function sealPreflight(libraryId){
+  const q = libraryId ? "?library=" + encodeURIComponent(libraryId) : "";
+  const r = await fetch("/api/vault/seal/preflight" + q);
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "体检失败");
+  return d;
+}
+
+async function startSeal(libraryId, password){
+  const r = await fetch("/api/vault/seal/start", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({library_id: libraryId || null, password})});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "启动加密失败");
+  return d;
+}
+
+async function fetchSealStatus(){
+  try{
+    const r = await fetch("/api/vault/seal/status");
+    const d = await r.json();
+    return d.ok ? d : null;
+  }catch(e){ return null; }
+}
+
+/* 顶部横幅：当前库正在加密时显示进度，完成/失败后显示结论。 */
+async function refreshSealBanner(){
+  const st = await fetchSealStatus();
+  const box = $("impBanner");
+  if(!st || !box) return;
+  const seal = st.seal || {};
+  if(!seal.status || seal.status === "idle") return;
+  // 只对「当前选中的库」展示：切到别的库就该干干净净，正常浏览
+  const cur = (typeof viewer !== "undefined" && viewer.state) ? viewer.state.library : null;
+  if(cur && cur !== "all" && seal.library_id && cur !== seal.library_id) return;
+
+  const name = escapeHtml(seal.library_name || "");
+  if(seal.status === "running"){
+    const p = seal.progress || {};
+    const pct = p.total ? Math.floor(100 * (p.done||0) / p.total) : 0;
+    box.className = "imp-banner";
+    box.style.display = "block";
+    box.innerHTML = `<div><b>🔐 正在加密「${name}」</b> ` +
+      (p.total ? `${pct}%（${p.done||0}/${p.total}）` : "准备中…") +
+      ` · 该库暂时不可浏览/播放，切到其它库不受影响</div>`;
+    return;
+  }
+  if(seal.status === "done"){
+    box.className = "imp-banner";
+    box.style.display = "block";
+    box.innerHTML = `<button class="imp-close" title="关闭">✕</button>
+      <div><b>✓ 加密完成「${name}」</b>：该库现在需要密码解锁才能浏览。
+      请立即把 <code>.vault/vault.header</code> 异地备份一份（丢失后密码正确也无法解密）。</div>`;
+  } else {
+    box.className = "imp-banner err";
+    box.style.display = "block";
+    box.innerHTML = `<button class="imp-close" title="关闭">✕</button>
+      <div><b>加密失败「${name}」：</b>${escapeHtml(seal.error || "未知错误")}
+      <div class="muted" style="margin-top:4px">数据未丢失（逐组事务，失败只到当前位置）。
+      终端执行 <code>python vault_migrate.py status &lt;库根&gt;</code> 看进度，
+      重跑 <code>run</code> 可续跑，或 <code>rollback</code> 回退成明文。</div></div>`;
+  }
+  const btn = box.querySelector(".imp-close");
+  if(btn) btn.onclick = ()=>{ box.style.display = "none"; };
+}
+
+/* 加密向导：体检结果 + 密码 + 二次确认。 */
+async function openSealDialog(libraryId){
+  let pre;
+  try{ pre = await sealPreflight(libraryId); }
+  catch(e){ toast(e.message, 5000); return; }
+  if(pre.vaulted){
+    toast(`库「${pre.library.name}」已是加密库（${pre.state || "无状态文件"}）`, 4000);
+    return;
+  }
+  const mask = document.createElement("div");
+  mask.className = "login-body";
+  mask.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;" +
+    "align-items:center;justify-content:center;background:rgba(0,0,0,.55)";
+  // 明确可读的起始读数：迁移尚未上报 progress 时 total 为 0，显示「准备中」
+  const problems = pre.problems || [];
+  const probHtml = problems.length
+    ? `<details open><summary style="cursor:pointer;color:#e06a6a">
+        体检未通过（${problems.length} 项，需先处理）</summary>
+        <div style="max-height:180px;overflow:auto;font-size:12px;line-height:1.7;
+          color:#ffdcdc;margin-top:6px">${problems.map(p=>escapeHtml(p)).join("<br>")}</div>
+       </details>`
+    : `<div style="font-size:12px;color:#9ad7b3;margin-top:6px">体检通过，可以开始加密。</div>`;
+  const exempt = (pre.exempt_dirs||[]).length
+    ? `<div class="muted" style="font-size:12px;margin-top:6px">不加密的目录：
+        ${pre.exempt_dirs.map(d=>`${escapeHtml(d.name)}/（${d.entries} 项）`).join("、")}</div>`
+    : "";
+  mask.innerHTML = `
+    <div class="login-card" style="margin:0;max-width:560px;width:min(560px,92vw)">
+      <div class="login-logo">加密媒体库「${escapeHtml(pre.library.name)}」</div>
+      <div style="font-size:13px;line-height:1.9;margin:10px 0 4px">
+        媒体总量 <b>${fmtSize(pre.bytes||0)}</b> · 对象组 <b>${pre.groups||0}</b>
+        · 缩略图 <b>${pre.thumbs||0}</b> · 索引行 <b>${pre.db_rows||0}</b><br>
+        库根：<code style="font-size:12px">${escapeHtml(pre.root||"")}</code>
+      </div>
+      <div style="font-size:12px;line-height:1.8;color:#c9d1de;margin-top:8px">
+        加密期间<b>该库将不可浏览/播放/打标</b>（其它库不受影响），完成后该库需输密码解锁。
+        密码<b>无法找回</b>，请先确认已备份 <code>.vault/vault.header</code> 的存放方案。
+      </div>
+      ${probHtml}${exempt}
+      <form id="sealForm" autocomplete="off" style="margin-top:12px">
+        <div class="field"><label for="sealPwd">加密密码（至少 8 位，忘记无法找回）</label>
+          <input id="sealPwd" type="password" autocomplete="new-password" required></div>
+        <div class="field"><label for="sealPwd2">再输一遍确认</label>
+          <input id="sealPwd2" type="password" autocomplete="new-password" required></div>
+        <button class="primary login-submit" type="submit"
+          ${pre.ready ? "" : "disabled"}>开始加密</button>
+      </form>
+      <div class="login-err" id="sealErr"></div>
+      <div style="text-align:right;margin-top:8px">
+        <button class="ghost" id="sealCancel" style="padding:6px 14px">取消</button></div>
+    </div>`;
+  document.body.appendChild(mask);
+  const close = ()=>mask.remove();
+  mask.querySelector("#sealCancel").onclick = close;
+  mask.querySelector("#sealForm").onsubmit = async ev =>{
+    ev.preventDefault();
+    const p1 = mask.querySelector("#sealPwd").value;
+    const p2 = mask.querySelector("#sealPwd2").value;
+    const err = mask.querySelector("#sealErr");
+    const fail = msg => { err.textContent = msg; err.classList.add("show"); };
+    if(p1.length < 8){ fail("密码至少 8 个字符"); return; }
+    if(p1 !== p2){ fail("两次输入不一致"); return; }
+    err.textContent = ""; err.classList.remove("show");
+    const btn = mask.querySelector("button[type=submit]");
+    btn.disabled = true;
+    try{
+      await startSeal(libraryId, p1);
+      close();
+      toast("已开始加密，可在顶部横幅查看进度", 4000);
+      if(typeof load === "function") load();      // 立刻把当前库切成空列表
+      refreshSealBanner();
+    }catch(e){
+      fail(e.message);
+      btn.disabled = false;
+    }
+  };
 }
 
 /* 解锁后的原地复位：<video>/<audio> 重新挂回原 src 并回到原进度，
@@ -340,6 +498,24 @@ function renderSidebarLive(st){
   if($("liveState")) $("liveState").textContent = label;
   const n = (st.libraries_online || []).length;
   if($("liveLibs")) $("liveLibs").textContent = `在线库 ${n}`;
+  // 加密任务进度随轮询刷新横幅（加密中该库不可浏览，进度条就在这里看）
+  const seal = st.seal || {};
+  if(seal.status === "running" && $("liveState")){
+    const p = seal.progress || {};
+    $("liveState").textContent = p.total
+      ? `加密中 ${p.done||0}/${p.total}` : (seal.message || "加密中");
+    if($("sideLive")) $("sideLive").classList.add("on");
+  }  if(seal.status === "running" || window.__sealWasRunning) refreshSealBanner();
+  const was = window.__sealWasRunning;
+  window.__sealWasRunning = seal.status === "running";
+  // 加密刚结束且结束的是当前库：自动重新拉一次列表（此时库已解锁，可直接浏览）
+  if(was && seal.status !== "running" && typeof load === "function"
+     && typeof viewer !== "undefined" && seal.library_id
+     && viewer.state.library === seal.library_id && !window.__sealReloaded){
+    window.__sealReloaded = true;
+    load();
+  }
+  if(seal.status === "running") window.__sealReloaded = false;
   // 保险箱状态随状态轮询刷新（解锁/锁定在别的标签页操作时也能同步显示）
   const v = st.vault || {};
   const vb = $("sideVault");

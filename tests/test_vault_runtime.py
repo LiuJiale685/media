@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vault import database as vault_db, runtime
 from vault.encrypted_io import EncryptedFileReader
 from vault.format import HEADER_LEN, looks_like_vault_file, unpack_header
-from vault.vaultstore import VaultLocked, VaultStore, WrongPassword
+from vault.vaultstore import VaultBusy, VaultLocked, VaultStore, WrongPassword
 
 import media_store as ml
 
@@ -504,6 +504,94 @@ class SessionCancel(VaultRuntimeBase):
         self._unlock()
         runtime.lock(self.root)
         self.assertFalse(token.stopped)   # 注销后不再被锁定事件置位
+
+
+class SealingIsolation(VaultRuntimeBase):
+    """网页端就地加密：该库全程不可读写，其它库（含其它库根的存储层）不受影响。
+
+    这是「加密中切到 A 库一片空白、切到 B 库正常」的直接保障：加密中的库靠
+    runtime.mark_sealing 注册，凡是碰它的读写都抛 VaultBusy，不能靠解锁绕过。
+    """
+
+    def setUp(self):
+        super().setUp()
+        # 另外一个独立明文库：A 加密期间它必须完全正常
+        self.other = self.tmp / "other"
+        self.other.mkdir()
+        self._b = self.root / ml.MEDIA_DB_NAME   # 注意：此时 root 已是加密库
+        ml.save_libraries([
+            {"id": "liba0001", "name": "库A", "path": str(self.root)},
+            {"id": "libb0001", "name": "库B", "path": str(self.other)},
+        ], "liba0001")
+
+    def tearDown(self):
+        runtime.clear_sealing(self.root)
+        super().tearDown()
+
+    def test_sealing_blocks_only_that_library(self):
+        p = self._write("media/a.bin", b"x" * 100)
+        db = self.root / ml.MEDIA_DB_NAME
+        runtime.mark_sealing(self.root)
+
+        # 该库：媒体、B 库、连接层全部拒绝（解锁也没用）
+        self.assertTrue(runtime.is_sealing(p))
+        self.assertTrue(runtime.is_sealing(db))
+        self.assertTrue(runtime.is_sealing(self.root))
+        with self.assertRaises(VaultBusy):
+            runtime.open_media(p)
+        with self.assertRaises(VaultBusy):
+            runtime.open_db(db)
+        with self.assertRaises(VaultBusy):
+            ml.open_b_db(db)
+        with self.assertRaises(VaultBusy):
+            ml.connect_read(db)
+        self._unlock()                       # 已解锁也不放行
+        with self.assertRaises(VaultBusy):
+            runtime.open_media(p)
+        with self.assertRaises(VaultBusy):
+            runtime.encrypt_if_vaulted(p)    # 写入类同样拒绝
+
+        # 其它库：路径判定与连接层都完全正常
+        other_file = self.other / "media" / "b.bin"
+        other_file.parent.mkdir(parents=True)
+        other_file.write_bytes(b"y" * 50)
+        self.assertFalse(runtime.is_sealing(other_file))
+        self.assertEqual(runtime.read_bytes(other_file), b"y" * 50)
+        other_db = self.other / ml.MEDIA_DB_NAME
+        ml.open_b_db(other_db).close()
+        ml.connect_read(other_db).close()
+
+    def test_online_libraries_skips_sealing(self):
+        """聚合视图（library=all）跳过加密中的库，而不是整体报错。"""
+        ml.open_b_db(self.other / ml.MEDIA_DB_NAME).close()
+        ids = {l["id"] for l in ml.online_libraries()}
+        self.assertIn("libb0001", ids)
+        runtime.mark_sealing(self.root)
+        ids = {l["id"] for l in ml.online_libraries()}
+        self.assertEqual(ids, {"libb0001"})
+        runtime.clear_sealing(self.root)
+        self.assertIn("liba0001", {l["id"] for l in ml.online_libraries()})
+
+    def test_forget_paths_keeps_unlocked_store(self):
+        """就地加密后只清路径缓存：库立刻被认成加密库，且不必重新输密码。
+
+        用一个独立的明文库模拟「加密前已被缓存成明文」的状态。
+        """
+        p = self.other / "media" / "c.bin"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"z" * 10)
+        self.assertIsNone(runtime.root_of(p))      # 加密前：明文判断被缓存
+        st = runtime.store(self.other)
+        st.create(PW)                              # 相当于网页端刚建好 .vault
+        runtime.forget_paths(self.other)
+        try:
+            self.assertEqual(runtime.root_of(p), self.other.resolve())
+            self.assertTrue(runtime.store(self.other).unlocked)
+            self.assertEqual(runtime.read_bytes(p), b"z" * 10)
+        finally:
+            st.lock()
+            runtime._stores.pop(str(self.other.resolve()), None)
+            runtime.forget(self.other)
 
 
 class Workflows(VaultRuntimeBase):

@@ -896,9 +896,16 @@ def resolve_library(library_param: str | None) -> tuple[dict | None, bool]:
 
 
 def online_libraries() -> list[dict]:
-    """磁盘上存在的库（聚合查询只遍历这些，离线移动盘自动跳过）。"""
+    """磁盘上存在的库（聚合查询只遍历这些，离线移动盘自动跳过）。
+
+    正在加密（迁移）中的库也跳过：它此刻媒体与 B 库可能一新一旧，不能参与聚合。
+    单库查询不走这里，由 vault 运行时抛 VaultBusy → 423。
+    """
     libs, _ = load_libraries()
-    return [l for l in libs if library_out_dir(l).exists()]
+    return [l for l in libs
+            if library_out_dir(l).exists()
+            and not (vault_runtime is not None
+                     and vault_runtime.is_sealing(library_out_dir(l)))]
 
 
 def library_snapshot() -> dict:
@@ -1067,6 +1074,10 @@ def open_b_db(path: Path) -> sqlite3.Connection:
     加密库（库根有 .vault 且文件已 SQLCipher 化）自动走 vault 连接；未解锁抛 VaultLocked，
     绝不回落到明文读取（方案 §6 不可自动降级）。
     """
+    if vault_runtime is not None and vault_runtime.is_sealing(path):
+        # 加密中的库可能「媒体已密文、B 库还明文」，此时哪条连接都读到不一致数据
+        from vault.vaultstore import VaultBusy
+        raise VaultBusy(f"媒体库正在加密中: {path}")
     if vault_runtime is not None and vault_runtime.root_of(path) is not None:
         # 方案 §5.8：库内 B 库必须先解锁；锁定状态下绝不打开（含迁移中的半状态），
         # 避免「.vault 存在但服务回落明文读」的降级路径。
@@ -1107,6 +1118,10 @@ def connect_read(db_path: Path) -> sqlite3.Connection:
 
     media_service 里的 `_connect` 指向本函数（连接层按库判定，方案 §2.2）。
     """
+    # 加密中的库：媒体与 B 库可能一新一旧，任何查询都必须拒绝（→ 409 sealing）
+    if vault_runtime is not None and vault_runtime.is_sealing(db_path):
+        from vault.vaultstore import VaultBusy
+        raise VaultBusy(f"媒体库正在加密中: {db_path}")
     if vault_runtime.is_vault_db(db_path):
         return vault_runtime.open_db(db_path, timeout=5)
     return connect_db(db_path)

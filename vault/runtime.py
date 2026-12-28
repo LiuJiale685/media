@@ -22,14 +22,67 @@ from . import database
 from .encrypted_io import (EncryptResult, EncryptedFileReader, encrypt_path,
                            replace_with_retry)
 from .format import HEADER_LEN, MAGIC, looks_like_vault_file, unpack_header
-from .vaultstore import (EXEMPT_DIR_NAMES, VAULT_DIR, VaultLocked, VaultStore,
-                         WrongPassword)
+from .vaultstore import (EXEMPT_DIR_NAMES, VAULT_DIR, VaultBusy, VaultLocked,
+                         VaultStore, WrongPassword)
 
 _HEADER = Path(VAULT_DIR) / "vault.header"
 
 _stores: dict[str, VaultStore] = {}
 _roots: dict[str, Optional[Path]] = {}   # resolved path str -> 所属库根（None=明文）
 _guard = threading.RLock()
+# 正在进程内加密（迁移）的库根（resolved str 小写）。此期间该库的 B 库与媒体可能
+# 一新一旧，任何业务读写都必须被拒绝（见 VaultBusy）；其它库不受影响。
+_sealing: set[str] = set()
+
+
+def _key_of(root) -> str:
+    try:
+        return str(Path(root).resolve()).lower()
+    except OSError:
+        return str(Path(root).absolute()).lower()
+
+
+def mark_sealing(root) -> None:
+    """标记某库进入「加密中」：此后该库的 open_db / open_media 一律抛 VaultBusy。"""
+    with _guard:
+        _sealing.add(_key_of(root))
+
+
+def clear_sealing(root) -> None:
+    with _guard:
+        _sealing.discard(_key_of(root))
+
+
+def sealing_roots() -> list[str]:
+    with _guard:
+        return sorted(_sealing)
+
+
+def is_sealing(path) -> bool:
+    """该路径是否落在「正在加密」的库根下。
+
+    用路径前缀判定而不是 root_of：加密进行中 .vault 可能刚建好或还没建好，
+    而 root_of 的缓存仍记着「明文」，靠它判断会漏掉这段窗口。
+    """
+    if not _sealing:
+        return False
+    try:
+        p = str(Path(path).resolve()).lower()
+    except OSError:
+        p = str(Path(path).absolute()).lower()
+    with _guard:
+        roots = list(_sealing)
+    for r in roots:
+        if p == r or p.startswith(r + os.sep):
+            return True
+    return False
+
+
+def require_not_sealing(path) -> None:
+    """加密中的库一律拒绝读写。注意：B 库转换是迁移的最后一步，此前 B 库仍是明文，
+    因此不能只靠「是否加密库」判断，必须查本注册表。"""
+    if is_sealing(path):
+        raise VaultBusy(f"媒体库正在加密中，暂不可读写: {path}")
 
 
 def is_vault_db(db_path) -> bool:
@@ -140,6 +193,7 @@ def is_locked(path) -> bool:
 
 
 def require_unlocked(path) -> None:
+    require_not_sealing(path)      # 加密中优先于锁定：输入密码也进不去
     root = root_of(path)
     if root is None:
         return
@@ -233,17 +287,41 @@ class CancelToken:
                 pass
 
 
-def forget(root) -> None:
-    """库被删除/搬走时清掉缓存（含按路径缓存的 root 判断）。"""
+def forget_paths(root) -> None:
+    """只清「路径 → 所属库」缓存，保留已解锁的 store。
+
+    用于进程内就地加密：加密前该目录被缓存成「明文」（_roots 值为 None），加密后
+    必须重判；但 store 刚由本次加密 create/unlock 出来，清掉就要用户重新输密码。
+    """
     try:
         key = str(Path(root).resolve())
     except OSError:
         key = str(Path(root).absolute())
+    prefix = key.lower()
+    with _guard:
+        for k in list(_roots):
+            if str(k).lower().startswith(prefix):
+                _roots.pop(k, None)
+
+
+def forget(root) -> None:
+    """清掉该库及其子路径的全部缓存（库被删除/搬走，或**刚在进程内新建 .vault**）。
+
+    缓存值为 None 的「明文」判断也必须清：网页端就地加密时，加密之前的浏览已经
+    把这些目录缓存成「不在保险箱内」，不清就会在加密后继续按明文读。
+    """
+    try:
+        key = str(Path(root).resolve())
+    except OSError:
+        key = str(Path(root).absolute())
+    prefix = key.lower()
     with _guard:
         _stores.pop(key, None)
-        for k in [k for k, v in _roots.items()
-                  if v is not None and str(v).lower().startswith(key.lower())]:
-            _roots.pop(k, None)
+        for k in list(_roots):
+            if (str(k).lower().startswith(prefix)
+                    or (_roots[k] is not None
+                        and str(_roots[k]).lower().startswith(prefix))):
+                _roots.pop(k, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -255,6 +333,7 @@ def open_db(db_path, *, timeout: float = 10, row_factory: bool = True):
     按**文件头**判定而不是按库根判定：方案 §5.8 明确 A 库 index.sqlite 在加密库内
     仍保持明文，不能因为它在 .vault 下就要求解锁。
     """
+    require_not_sealing(db_path)   # 加密中的库：B 库可能还是明文但媒体已是密文
     if not database.is_vault_db(db_path):
         import sqlite3
         conn = sqlite3.connect(str(db_path), timeout=timeout)
@@ -327,6 +406,7 @@ def open_media(path) -> Optional[object]:
 
     加密库未解锁 → VaultLocked；调用方必须 close()。
     """
+    require_not_sealing(path)
     st = store_for_path(path)
     if st is None:
         return open(path, "rb")
@@ -428,6 +508,7 @@ def encrypt_if_vaulted(path, *, sha_hint: Optional[str] = None) -> Optional[Encr
 
     返回 None 表示不需要处理（明文库 / 已是密文 / 命中 §5.5 豁免目录）。
     """
+    require_not_sealing(path)   # 该库正在加密：写入会与迁移争抢同一批文件
     st = store_for_path(path)
     if st is None:
         return None
@@ -500,6 +581,7 @@ def write_sealed(path, data: bytes) -> None:
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    require_not_sealing(path)
     st = store_for_path(path)
     if st is None or is_exempt(path):
         path.write_bytes(data)
