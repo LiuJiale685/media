@@ -29,11 +29,11 @@ QPushButton#Seg[on="true"] {
   background: #2a3b5c; border-color: #4f8cff; color: #cfe0ff;
 }
 
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {
   background: #0f141b; border: 1px solid #2a3341; border-radius: 6px;
   padding: 5px 8px; selection-background-color: #4f8cff;
 }
-QLineEdit:focus, QComboBox:focus { border-color: #4f8cff; }
+QLineEdit:focus, QComboBox:focus, QDateEdit:focus { border-color: #4f8cff; }
 QComboBox::drop-down { border: none; width: 18px; }
 QComboBox QAbstractItemView {
   background: #161b23; border: 1px solid #2a3341;

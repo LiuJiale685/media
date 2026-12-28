@@ -31,17 +31,6 @@ def fmt_duration(seconds) -> str:
     return f"{m}:{s:02d}"
 
 
-def fmt_date(value) -> str:
-    """'2025-08-12T09:31:00+08:00' → '2025-08-12 09:31'；解析不了就截断。"""
-    if not value:
-        return "—"
-    text = str(value)
-    if "T" in text:
-        date, _, rest = text.partition("T")
-        return f"{date} {rest[:5]}"
-    return text[:16]
-
-
 def elide(text: str, limit: int) -> str:
     text = text or ""
     return text if len(text) <= limit else text[: limit - 1] + "…"

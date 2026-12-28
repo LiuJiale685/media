@@ -121,6 +121,7 @@ class VideoBar(QFrame):
     play_clicked = Signal()
     seek_requested = Signal(float)     # 0..1
     mute_clicked = Signal()
+    volume_changed = Signal(int)       # 0..130
     speed_changed = Signal(float)
     prev_clicked = Signal()
     next_clicked = Signal()
@@ -152,6 +153,14 @@ class VideoBar(QFrame):
         self.mute_btn.setFixedWidth(38)
         self.mute_btn.clicked.connect(self.mute_clicked)
         root.addWidget(self.mute_btn)
+
+        self.volume = QSlider(Qt.Horizontal)
+        self.volume.setRange(0, 130)
+        self.volume.setFixedWidth(84)
+        self.volume.setValue(80)
+        self.volume.setToolTip("音量")
+        self.volume.valueChanged.connect(lambda v: self.volume_changed.emit(v))
+        root.addWidget(self.volume)
 
         self.speed = QComboBox()
         for s in SPEEDS:
@@ -205,12 +214,15 @@ class ImmersiveView(QWidget):
         self.filters: dict = {}
         self.page = 1
         self.pages = 1
+        self.total = 0
         self._gen = 0
         self._muted = True
         self._volume = 80
         self._current_kind = ""
         self._strip_widgets: list[QWidget] = []
+        self._strip_sig: tuple | None = None
         self._pending_seek: float | None = None
+        self._expect_exit = False
         # 个别 GPU 驱动下 --wid 嵌入会黑屏；置 True 则 mpv 自建窗口（共用同一条 IPC）
         self.standalone_window = False
         # 硬解默认 auto；个别驱动花屏/黑屏时切 "no" 走软解兜底
@@ -222,6 +234,7 @@ class ImmersiveView(QWidget):
         self.mpv.paused.connect(lambda p: self.bar.set_playing(not p))
         self.mpv.ended.connect(lambda: self.step(1))
         self.mpv.failed.connect(lambda msg: self.toast(msg))
+        self.mpv.exited.connect(self._on_mpv_exited)
 
         self._build()
 
@@ -292,6 +305,7 @@ class ImmersiveView(QWidget):
         self.bar.play_clicked.connect(self.mpv.toggle_pause)
         self.bar.seek_requested.connect(self._on_seek)
         self.bar.mute_clicked.connect(self._toggle_mute)
+        self.bar.volume_changed.connect(self._on_volume_changed)
         self.bar.speed_changed.connect(self.mpv.set_speed)
         self.bar.prev_clicked.connect(lambda: self.step(-1))
         self.bar.next_clicked.connect(lambda: self.step(1))
@@ -325,13 +339,20 @@ class ImmersiveView(QWidget):
 
     # -- 上下文 ------------------------------------------------------------ #
     def open(self, item: dict, items: list[dict], filters: dict,
-             page: int = 1, pages: int = 1) -> None:
+             page: int = 1, pages: int = 1, total: int = 0) -> None:
         self.items = list(items)
         self.filters = dict(filters)
         self.page = page
         self.pages = pages
+        self.total = int(total or len(self.items))
+        # 新页的组下标集合可能与上一页相同，必须重置缩略图条，否则会复用旧图
+        self._reset_strip()
+        key = _key(item)
         self.index = next((i for i, it in enumerate(self.items)
-                           if _key(it) == _key(item)), 0)
+                           if _key(it) == key), -1)
+        if self.index < 0:
+            self.index = 0
+            self.toast("未在列表中定位到该项")
         self._gen += 1
         self.show_current()
 
@@ -360,16 +381,86 @@ class ImmersiveView(QWidget):
         cur = self._group_index(groups)
         target = cur + delta
         if target < 0:
+            if self._step_group_remote(delta):
+                return
             self.toast("已经是第一组")
             return
         if target >= len(groups):
-            if self.page >= self.pages:
-                self.toast("已经是最后一组")
+            if self.page < self.pages:
+                self._load_more(lambda: self.step_group(delta))
                 return
-            self._load_more(lambda: self.step_group(delta))
+            # 已加载列表到头：用 /api/group-neighbors 取真实前后组，保持与网页端顺序一致
+            if self._step_group_remote(delta):
+                return
+            self.toast("已经是最后一组")
             return
         self.index = groups[target]
         self.show_current()
+
+    def _step_group_remote(self, delta: int) -> bool:
+        """越界时向服务端要前后组，并用 msg_id 定位过去；拿不到返回 False。"""
+        if not (0 <= self.index < len(self.items)):
+            return False
+        it = self.items[self.index]
+        msg_id = it.get("msg_id")
+        if msg_id is None:
+            return False
+        gid = it.get("grouped_id")
+        filters = dict(self.filters)
+        filters.pop("collection", None)   # group-neighbors 不支持收藏夹筛选
+        if filters.get("library") == "all":
+            # 聚合视图下 group-neighbors 只认真实库，跨库顺序无法保证，交给分页追加
+            return False
+
+        def work():
+            # per 必须和列表页一致，否则返回的页码对不上
+            return self.session.group_neighbors(
+                grouped_id=str(gid) if gid else None, msg_id=int(msg_id), **filters)
+
+        gen = self._gen
+
+        def ok(data: dict):
+            if gen != self._gen:
+                return
+            neighbor = data.get("next" if delta > 0 else "prev")
+            if not neighbor:
+                self.toast("已经是最后一组" if delta > 0 else "已经是第一组")
+                return
+            self._open_neighbor(int(neighbor.get("msg_id")),
+                                int(neighbor.get("page") or 1))
+
+        run_async(work, on_ok=ok, on_err=self._on_error)
+        return True
+
+    def _open_neighbor(self, msg_id: int, page: int) -> None:
+        """按页码拉一页，再用 msg_id 在页内定位到目标组。"""
+        filters = dict(self.filters)
+        page = max(1, page)
+
+        def work():
+            return self.session.files(page=page, **filters)
+
+        gen = self._gen
+
+        def ok(data: dict):
+            if gen != self._gen:
+                return
+            items = data.get("items") or []
+            self.items = items
+            self.page = int(data.get("page") or page)
+            self.pages = int(data.get("pages") or self.pages)
+            self.total = int(data.get("total") or self.total)
+            self._reset_strip()
+            idx = next((i for i, x in enumerate(items)
+                        if x.get("msg_id") == msg_id), -1)
+            if idx < 0:
+                self.toast("未在列表中定位到该项")
+                self.index = 0
+            else:
+                self.index = idx
+            self.show_current()
+
+        run_async(work, on_ok=ok, on_err=self._on_error)
 
     def _group_starts(self) -> list[int]:
         starts: list[int] = []
@@ -407,6 +498,7 @@ class ImmersiveView(QWidget):
             self.items.extend(extra)
             self.page = int(data.get("page") or page)
             self.pages = int(data.get("pages") or self.pages)
+            self.total = int(data.get("total") or self.total)
             then()
 
         run_async(work, on_ok=ok, on_err=self._on_error)
@@ -421,7 +513,7 @@ class ImmersiveView(QWidget):
         kind = it.get("kind") or ""
         self._current_kind = kind
         self.title_label.setText(elide(it.get("name") or "(文本)", 60))
-        self.pos_label.setText(f"{self.index + 1} / {len(self.items)}")
+        self.pos_label.setText(f"{self.index + 1} / {self.total or len(self.items)}")
         self._render_strip()
 
         if kind in ("video", "animation"):
@@ -472,15 +564,19 @@ class ImmersiveView(QWidget):
         self.photo.fit()
 
     def _show_video(self, it: dict) -> None:
-        if it.get("state") in ("cold", "restoring"):
+        if it.get("state") in ("cold", "restoring") or it.get("exists") is False:
             self._stop_video()
             self.stage_layout.setCurrentWidget(self.note)
             self.note.setText({"cold": "原文件已归档到网盘，请在网页端还原后观看",
-                               "restoring": "正在从归档包还原…"}.get(it.get("state"), ""))
+                               "restoring": "正在从归档包还原…"}.get(
+                                   it.get("state"), "本地文件缺失，请在网页端还原或重新下载"))
             return
         self.stage_layout.setCurrentWidget(self.video_host)
         self.bar.setVisible(True)
         self.bar.set_muted(self._muted)
+        self.bar.volume.blockSignals(True)
+        self.bar.volume.setValue(self._volume)
+        self.bar.volume.blockSignals(False)
         if not self._ensure_mpv():
             return
         self.mpv.set_mute(self._muted)
@@ -528,7 +624,28 @@ class ImmersiveView(QWidget):
         self.bar.set_muted(self._muted)
         self.mpv.set_mute(self._muted)
 
+    def _on_volume_changed(self, value: int) -> None:
+        self._volume = int(value)
+        self.mpv.set_volume(self._volume)
+
+    def _on_mpv_exited(self) -> None:
+        # mpv 崩溃/被外部关闭：控制条与画面停在最后状态，这里给出提示（不自动重启）
+        expected, self._expect_exit = self._expect_exit, False
+        if expected or self._current_kind not in ("video", "animation"):
+            return
+        self.toast("播放器已退出，重新打开该视频可恢复播放")
+
     # -- 组内缩略图条 ------------------------------------------------------ #
+    def _reset_strip(self) -> None:
+        """换页/换组时彻底清空缩略图条，避免跨页复用旧缩略图。"""
+        self._strip_sig = None
+        for w in self._strip_widgets:
+            w.setParent(None)
+            w.deleteLater()
+        self._strip_widgets.clear()
+        while self.strip_layout.count():
+            self.strip_layout.takeAt(0)
+
     def _render_strip(self) -> None:
         group = [i for i in range(len(self.items))
                  if _group_key(self.items[i]) == _group_key(self.items[self.index])]
@@ -536,8 +653,9 @@ class ImmersiveView(QWidget):
             self.strip_area.setVisible(False)
             return
         self.strip_area.setVisible(True)
-        signature = tuple(group)
-        if getattr(self, "_strip_sig", None) == signature:
+        # 签名用内容键而不是下标：跨页时同为 [0,1] 的两组必须是不同内容才重建
+        signature = tuple(_key(self.items[i]) for i in group)
+        if self._strip_sig == signature:
             self._mark_strip(group)
             return
         self._strip_sig = signature
@@ -611,12 +729,17 @@ class ImmersiveView(QWidget):
     # -- 其它 -------------------------------------------------------------- #
     def _toggle_window_mode(self) -> None:
         self.standalone_window = self.win_mode_btn.isChecked()
-        # 已在播的视频需要重启 mpv 才换宿主，这里直接重开当前项
+        was_video = self._current_kind in ("video", "animation") and self.mpv.running()
+        if was_video:
+            # 换宿主必须重启 mpv；直接重开当前项，避免用户对着一块黑屏
+            self._expect_exit = True
         self.mpv.stop()
-        if self.standalone_window:
-            self.toast("已切换为 mpv 独立窗口（重新打开视频生效）")
-        else:
-            self.toast("已切回嵌入播放（重新打开视频生效）")
+        if was_video:
+            # 换宿主必须重启 mpv；直接重开当前项，避免用户对着一块黑屏
+            self._gen += 1
+            self.show_current()
+        self.toast("已切换为 mpv 独立窗口" if self.standalone_window
+                   else "已切回嵌入播放")
 
     def _toggle_hwdec(self) -> None:
         self.hwdec = "auto" if self.hwdec_btn.isChecked() else "no"
@@ -643,6 +766,8 @@ class ImmersiveView(QWidget):
         self._toast_timer.start()
 
     def shutdown(self) -> None:
+        if self.mpv.running():
+            self._expect_exit = True
         self.mpv.stop()
 
     def _on_error(self, exc: Exception) -> None:

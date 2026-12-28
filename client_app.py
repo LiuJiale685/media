@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
 
 from client.api import ApiError, ApiSession, VaultLocked
 from client.async_util import run_async
-from client.browse import PER_PAGE, BrowseView
+from client.browse import ALL_LIBRARIES, PER_PAGE, BrowseView
 from client.images import ImageService
 from client.immersive import ImmersiveView
 from client.login import LoginDialog, UnlockDialog, show_connection_error
@@ -37,6 +37,8 @@ class ClientWindow(QMainWindow):
 
         self.images = ImageService(session, self)
         self._vaulted_libs: set[str] = set()
+        self._locked = False
+        self._unlock_prompting = False
 
         central = QWidget()
         root = QVBoxLayout(central)
@@ -57,6 +59,12 @@ class ClientWindow(QMainWindow):
         self.vault_label = QLabel("")
         self.vault_label.setObjectName("Muted")
         tl.addWidget(self.vault_label)
+        # 锁定态下唯一可再次解锁的入口（点「锁定」不能反过来当解锁用）
+        self.unlock_btn = QPushButton("解锁")
+        self.unlock_btn.setToolTip("输入密码解锁保险箱")
+        self.unlock_btn.clicked.connect(self.prompt_unlock_current)
+        self.unlock_btn.setVisible(False)
+        tl.addWidget(self.unlock_btn)
         self.lock_btn = QPushButton("锁定")
         self.lock_btn.setToolTip("锁定保险箱并断开播放")
         self.lock_btn.clicked.connect(self.lock_vault)
@@ -79,7 +87,6 @@ class ClientWindow(QMainWindow):
         self.browse.locked.connect(self.on_locked)
         self.immersive.back_requested.connect(self.back_to_browse)
         self.immersive.locked.connect(self.on_locked)
-        self.immersive.installEventFilter(self)
 
         menubar = self.menuBar()
         file_menu = menubar.addMenu("文件")
@@ -115,64 +122,95 @@ class ClientWindow(QMainWindow):
             self._vaulted_libs = {l.get("id") for l in libs}
             locked = [l for l in libs if l.get("locked")]
             self.lock_btn.setVisible(bool(libs))
-            self.vault_label.setText(
-                "保险箱：已解锁" if libs and not locked else
-                ("保险箱：已锁定" if locked else "无加密库"))
             if locked:
-                self.prompt_unlock([l for l in libs if l.get("locked")])
+                self._enter_locked_state()
+                self.prompt_unlock(locked)
                 return
+            self._enter_unlocked_state()
             self.browse.bootstrap()
             self._poll.start()
 
         run_async(work, on_ok=ok, on_err=self._on_error)
 
-    def prompt_unlock(self, locked_libs: list[dict]) -> None:
-        self._poll.stop()
+    def _locked_libs(self) -> list[dict]:
+        libs = [{"id": lib_id, "name": lib_id} for lib_id in self._vaulted_libs]
+        return libs or [{"id": self.browse.library, "name": "当前库"}]
+
+    def _enter_locked_state(self) -> None:
+        """进入锁定态：断流、回浏览页、顶栏显示「已锁定 + 解锁」。不弹框。"""
+        self._locked = True
+        self.immersive.shutdown()
         self.stack.setCurrentWidget(self.browse)
-        dlg = UnlockDialog(self.session, locked_libs, self.browse.library, self)
-        if dlg.exec() != UnlockDialog.Accepted:
-            self.vault_label.setText("保险箱：已锁定")
+        self.vault_label.setText("保险箱：已锁定")
+        self.lock_btn.setVisible(False)
+        self.unlock_btn.setVisible(True)
+        # 锁定态下继续轮询：对端解锁后可以自动恢复，也用于避免重复弹框
+        if not self._poll.isActive():
+            self._poll.start()
+
+    def _enter_unlocked_state(self) -> None:
+        self._locked = False
+        self.vault_label.setText("保险箱：已解锁" if self._vaulted_libs else "无加密库")
+        self.unlock_btn.setVisible(False)
+        self.lock_btn.setVisible(bool(self._vaulted_libs))
+
+    def prompt_unlock(self, locked_libs: list[dict]) -> None:
+        """弹解锁框；取消后保持锁定态，仍可用顶栏「解锁」再次尝试。"""
+        if self._unlock_prompting:
             return
-        self.vault_label.setText("保险箱：已解锁")
-        self.browse.bootstrap()
-        self._poll.start()
+        self._unlock_prompting = True
+        try:
+            dlg = UnlockDialog(self.session, locked_libs, self.browse.library, self)
+            if dlg.exec() != UnlockDialog.Accepted:
+                return
+            self._enter_unlocked_state()
+            self.browse.bootstrap()
+        finally:
+            self._unlock_prompting = False
+        if not self._poll.isActive():
+            self._poll.start()
+
+    def prompt_unlock_current(self) -> None:
+        self.prompt_unlock(self._locked_libs())
 
     def _check_vault(self) -> None:
         def work():
             return self.session.vault_status()
 
         def ok(data: dict):
-            locked = [l for l in data.get("libraries") or []
-                      if l.get("vaulted") and l.get("locked")]
-            if locked:
-                self.on_locked()
+            libs = [l for l in data.get("libraries") or [] if l.get("vaulted")]
+            locked = [l for l in libs if l.get("locked")]
+            if locked and not self._locked:
+                # 轮询发现被锁定（本端其它入口或对端）：断流并弹一次解锁框
+                self._enter_locked_state()
+                self.prompt_unlock(locked)
+            elif not locked and self._locked:
+                # 对端已解锁：自动恢复
+                self._enter_unlocked_state()
+                self.browse.bootstrap()
 
         run_async(work, on_ok=ok, on_err=lambda _e: None)
 
     def on_locked(self) -> None:
-        """保险箱被锁定（本端操作、对端锁定或 423）：立即断流并回解锁页。"""
-        self._poll.stop()
-        self.immersive.shutdown()
-        self.stack.setCurrentWidget(self.browse)
-        self.vault_label.setText("保险箱：已锁定")
-        locked_libs = [{"id": lib_id, "name": lib_id} for lib_id in self._vaulted_libs]
-        if not locked_libs:
-            locked_libs = [{"id": self.browse.library, "name": "当前库"}]
-        dlg = UnlockDialog(self.session, locked_libs, self.browse.library, self)
-        if dlg.exec() == UnlockDialog.Accepted:
-            self.vault_label.setText("保险箱：已解锁")
-            self.browse.bootstrap()
-            self._poll.start()
+        """保险箱被锁定（对端锁定或 423）：断流、回浏览页并引导解锁一次。"""
+        was_locked = self._locked
+        self._enter_locked_state()
+        if not was_locked:
+            # 已在锁定态（用户上次取消了弹框）就不再重复弹，用顶栏「解锁」入口
+            self.prompt_unlock(self._locked_libs())
 
     def lock_vault(self) -> None:
+        """本端主动锁定：语义只是「锁」，不应反过来立刻要求解锁。"""
         lib_id = self.browse.library or None
+        if lib_id == ALL_LIBRARIES:
+            lib_id = None       # 聚合视图下锁活跃库
 
         def work():
             self.session.vault_lock(lib_id)
             return True
 
         def ok(_):
-            self.on_locked()
+            self._enter_locked_state()
 
         run_async(work, on_ok=ok, on_err=self._on_error)
 
@@ -182,10 +220,12 @@ class ClientWindow(QMainWindow):
             "library": self.browse.library, "tag": self.browse.tag,
             "kind": self.browse.kind, "q": self.browse.q,
             "sort": self.browse.sort, "collection": self.browse.collection,
+            "since": self.browse.since, "until": self.browse.until,
             "per": PER_PAGE,
         }
         self.immersive.open(item, items, filters,
-                            page=self.browse.page, pages=self.browse.pages)
+                            page=self.browse.page, pages=self.browse.pages,
+                            total=self.browse.total)
         self.stack.setCurrentWidget(self.immersive)
         self.immersive.setFocus()
 
@@ -194,8 +234,9 @@ class ClientWindow(QMainWindow):
         self.stack.setCurrentWidget(self.browse)
 
     def open_in_web(self, item: dict) -> None:
+        # photo.html 支持 library/msg_id 定位（viewer.html 不读 location.search）
         import webbrowser
-        url = (f"{self.session.base}/viewer.html?library={self.browse.library}"
+        url = (f"{self.session.base}/photo.html?library={self.browse.library}"
                f"&msg_id={item.get('msg_id')}")
         webbrowser.open(url)
 

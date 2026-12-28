@@ -32,6 +32,9 @@ class ApiSession:
     def __init__(self, base: str = DEFAULT_BASE):
         self.base = base.rstrip("/")
         self.http = requests.Session()
+        # 缩略图/原图下载走线程本地会话：不再和翻页、轮询等 API 请求抢同一把锁
+        self._tls = threading.local()
+        self._cookie_gen = 0          # 登录态变化时自增，下载会话据此重建
         self.user: str | None = None
         # requests.Session 不是线程安全的；界面里会多线程拉数据，统一串行化
         self._lock = threading.RLock()
@@ -71,10 +74,13 @@ class ApiSession:
         return self._request("GET", path, params=params or None)
 
     def get_bytes(self, url: str) -> bytes:
-        """取二进制内容（缩略图、原图）；url 为绝对地址。"""
+        """取二进制内容（缩略图、原图）；url 为绝对地址。
+
+        每个下载线程各自持有一个 requests.Session（Cookie 与主会话同步），
+        避免大量图片下载和列表/轮询请求抢同一把锁。
+        """
         try:
-            with self._lock:
-                resp = self.http.get(url, timeout=60)
+            resp = self._download_session().get(url, timeout=60)
         except requests.RequestException as exc:
             raise ApiError(f"连接服务失败：{exc}") from exc
         if resp.status_code == 423:
@@ -82,6 +88,19 @@ class ApiSession:
         if resp.status_code >= 400:
             raise ApiError(f"下载失败（{resp.status_code}）", resp.status_code)
         return resp.content
+
+    def _download_session(self) -> requests.Session:
+        sess = getattr(self._tls, "session", None)
+        if sess is not None and getattr(self._tls, "gen", -1) == self._cookie_gen:
+            return sess
+        sess = requests.Session()
+        with self._lock:
+            pairs = [(c.name, c.value, c.domain, c.path) for c in self.http.cookies]
+        for name, value, domain, path in pairs:
+            sess.cookies.set(name, value, domain=domain, path=path)
+        self._tls.session = sess
+        self._tls.gen = self._cookie_gen
+        return sess
 
     def post(self, path: str, body: dict | None = None):
         return self._request("POST", path, json=body or {})
@@ -94,6 +113,7 @@ class ApiSession:
         data = self.post("/api/auth/login", {"username": username,
                                              "password": password, "code": code})
         self.user = str(data.get("user") or username)
+        self._cookie_gen += 1
         return self.user
 
     def logout(self) -> None:
@@ -102,6 +122,7 @@ class ApiSession:
         finally:
             self.http.cookies.clear()
             self.user = None
+            self._cookie_gen += 1
 
     # -- 保险箱 ------------------------------------------------------------ #
     def vault_status(self, library_id: str | None = None) -> dict:
@@ -131,11 +152,13 @@ class ApiSession:
 
     def files(self, *, library: str | None, page: int = 1, per: int = 24,
               tag: str = "", kind: str = "", q: str = "", sort: str = "desc",
-              collection: str = "", seed: int | None = None) -> dict:
+              collection: str = "", seed: int | None = None,
+              since: str = "", until: str = "") -> dict:
         params = {
             "library": library or "", "page": page, "per": per,
             "tag": tag or "", "kind": kind or "", "q": q or "", "sort": sort,
             "collection": collection or "", "include_hidden": "0",
+            "since": since or "", "until": until or "",
         }
         if seed is not None:
             params["seed"] = seed
@@ -143,10 +166,12 @@ class ApiSession:
 
     def group_neighbors(self, *, library: str | None, grouped_id: str | None,
                         msg_id: int, sort: str = "desc", tag: str = "",
-                        kind: str = "", q: str = "", per: int = 48) -> dict:
+                        kind: str = "", q: str = "", per: int = 48,
+                        since: str = "", until: str = "") -> dict:
         return self.get("/api/group-neighbors", library=library or "",
                         grouped_id=grouped_id or "", msg_id=msg_id, sort=sort,
-                        tag=tag or "", kind=kind or "", q=q or "", per=per)
+                        tag=tag or "", kind=kind or "", q=q or "", per=per,
+                        since=since or "", until=until or "")
 
     # -- 媒体 URL ---------------------------------------------------------- #
     def media_url(self, item: dict) -> str:

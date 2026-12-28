@@ -161,44 +161,6 @@ class UnlockDialog(_BaseDialog):
         run_async(work, on_ok=ok, on_err=self._fail)
 
 
-class SetupDialog(_BaseDialog):
-    """首次启动时选择服务地址（可选，默认 127.0.0.1:8766）。"""
-
-    ok_text = "连接"
-
-    def __init__(self, base: str, parent=None):
-        session = ApiSession(base)
-        super().__init__(session, parent)
-        self.setWindowTitle("连接媒体服务")
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 20)
-        root.setSpacing(12)
-        title = QLabel("服务地址")
-        title.setObjectName("Title")
-        root.addWidget(title)
-
-        self.addr = QLineEdit(base)
-        root.addWidget(self.addr)
-
-        self.err = QLabel("")
-        self.err.setStyleSheet("color:#ff7a7a")
-        self.err.setWordWrap(True)
-        root.addWidget(self.err)
-
-        row = QHBoxLayout()
-        row.addStretch(1)
-        self.ok_btn = QPushButton(self.ok_text)
-        self.ok_btn.setObjectName("Primary")
-        self.ok_btn.setDefault(True)
-        self.ok_btn.clicked.connect(self.accept)
-        row.addWidget(self.ok_btn)
-        root.addLayout(row)
-
-    def value(self) -> str:
-        return self.addr.text().strip().rstrip("/")
-
-
 def show_connection_error(parent, exc: Exception) -> None:
     from PySide6.QtWidgets import QMessageBox
     box = QMessageBox(parent)

@@ -155,6 +155,10 @@ class MediaTile(QFrame):
             self.thumb.setText("文本")
             return
         url = _thumb_url(self.images.session, it)
+        if not url:
+            # 没有缩略图：只显示类型文字占位，不下载原图
+            self.thumb.setText(kind_label(kind))
+            return
         pix = self.images.thumb(url, self._set_pixmap)
         if pix is not None:
             self._set_pixmap(pix)
@@ -179,11 +183,8 @@ class MediaTile(QFrame):
 
 
 def _thumb_url(session, item: dict) -> str:
-    if item.get("thumb"):
-        return session.thumb_url(item)
-    if item.get("kind") in ("photo", "sticker") and item.get("exists") is not False:
-        return session.media_url(item)
-    return ""
+    # 没有缩略图时不回退到原图：208×132 的格子没必要拉 4K 原图，也用占位类型文字
+    return session.thumb_url(item) if item.get("thumb") else ""
 
 
 def _elide(text: str, limit: int) -> str:

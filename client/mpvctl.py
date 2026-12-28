@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -44,8 +45,8 @@ class MpvController(QObject):
         self._reader: threading.Thread | None = None
         self._lock = threading.Lock()
         self._req_id = 0
-        self._pending: dict[int, str] = {}
         self._pipe_path = ""
+        self._conf_path = ""
         self._embedded = True
 
     # -- 生命周期 ---------------------------------------------------------- #
@@ -66,8 +67,8 @@ class MpvController(QObject):
 
         self._embedded = bool(hwnd)
         self._pipe_path = "\\\\.\\pipe\\media-player-" + uuid.uuid4().hex[:12]
+        self._conf_path = ""
         self._pipe = None
-        self._pending.clear()
 
         args = [str(MPV_EXE), "--no-terminal", "--idle=yes", "--keep-open=no",
                 "--force-window=yes", "--osc=no", "--input-default-bindings=no",
@@ -79,8 +80,11 @@ class MpvController(QObject):
         if hwdec:
             args.append(f"--hwdec={hwdec}")
         if cookie:
-            # 与服务端会话同一枚 Cookie，媒体请求才能通过登录校验
-            args.append("--http-header-fields=Cookie: " + cookie)
+            # Cookie 不放进命令行（同机任意进程都能从命令行读到），
+            # 而是写进临时配置文件，用 --include 引入，进程退出时删除
+            conf = self._write_include_file(cookie)
+            if conf:
+                args.append("--include=" + conf)
         args += [f"--mute={'yes' if mute else 'no'}", f"--volume={int(volume)}"]
 
         try:
@@ -119,6 +123,33 @@ class MpvController(QObject):
         except Exception:
             pass
         self._pipe = None
+        self._remove_include_file()
+
+    # -- 临时配置（Cookie 不落命令行） ------------------------------------ #
+    def _write_include_file(self, cookie: str) -> str:
+        try:
+            fd, path = tempfile.mkstemp(prefix="media-mpv-", suffix=".conf")
+            safe = cookie.replace("\\", "\\\\").replace('"', '\\"')
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f'http-header-fields="Cookie: {safe}"\n')
+        except OSError:
+            return ""
+        self._conf_path = path
+        return path
+
+    def _remove_include_file(self) -> None:
+        path, self._conf_path = self._conf_path, ""
+        if not path:
+            return
+        for _ in range(20):
+            try:
+                os.remove(path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                # mpv 可能还开着该文件，稍等再删
+                time.sleep(0.05)
 
     # -- IPC 底层 ---------------------------------------------------------- #
     def _connect_pipe(self, timeout: float = 15.0) -> bool:
@@ -204,16 +235,12 @@ class MpvController(QObject):
                 self.ended.emit()
 
     # -- 播放控制 ---------------------------------------------------------- #
-    def load(self, url: str, *, start: float | None = None,
-             pause: bool = False) -> None:
+    def load(self, url: str, *, start: float | None = None) -> None:
         if start and start > 0:
             self._command("loadfile", url, "replace", f"start={start:.3f}")
         else:
             # 第三参数是「加载选项」，传空串会被 mpv 判为 invalid parameter
             self._command("loadfile", url, "replace")
-        # loadfile 之后的重置要稍等一下，等文件真正打开
-        if pause:
-            threading.Timer(0.4, lambda: self._set_prop("pause", True)).start()
 
     def play(self) -> None:
         self._set_prop("pause", False)

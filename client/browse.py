@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QDate, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMenu, QPushButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QDateEdit, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMenu,
+                               QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from .api import ApiError, ApiSession, VaultLocked
 from .async_util import run_async
@@ -15,9 +15,11 @@ from .textutil import elide, fmt_size
 from .widgets import FlowLayout, MediaTile
 
 PER_PAGE = 60
+ALL_LIBRARIES = "all"
 KINDS = [("", "全部"), ("photo", "图片"), ("video", "视频"),
          ("animation", "动图")]
 SORTS = [("desc", "最新在前"), ("asc", "最早在前")]
+_DATE_NONE = QDate(1900, 1, 1)
 
 
 class BrowseView(QWidget):
@@ -36,6 +38,8 @@ class BrowseView(QWidget):
         self.collection = ""
         self.q = ""
         self.sort = "desc"
+        self.since = ""
+        self.until = ""
         self.page = 1
         self.pages = 0
         self.total = 0
@@ -87,8 +91,14 @@ class BrowseView(QWidget):
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索名称 / 标题…")
-        self.search.textChanged.connect(lambda _: self._search_timer.start())
+        self.search.textChanged.connect(self._on_search_changed)
         sl.addWidget(self.search)
+
+        sl.addWidget(_label("日期", "Muted"))
+        self.since_edit = self._make_date_edit("起始日期（含当天）")
+        self.until_edit = self._make_date_edit("截止日期（含当天）")
+        sl.addWidget(self.since_edit)
+        sl.addWidget(self.until_edit)
 
         sl.addWidget(_label("标签", "Muted"))
         self.tag_list = QListWidget()
@@ -156,6 +166,21 @@ class BrowseView(QWidget):
 
         root.addWidget(main, 1)
 
+    def _make_date_edit(self, tip: str) -> QDateEdit:
+        edit = QDateEdit()
+        edit.setCalendarPopup(True)
+        edit.setDisplayFormat("yyyy-MM-dd")
+        edit.setSpecialValueText("—")
+        edit.setMinimumDate(_DATE_NONE)
+        edit.setDate(_DATE_NONE)
+        edit.setToolTip(tip)
+        edit.dateChanged.connect(self._on_date_changed)
+        return edit
+
+    def _date_text(self, edit: QDateEdit) -> str:
+        date = edit.date()
+        return "" if date == _DATE_NONE else date.toString("yyyy-MM-dd")
+
     # -- 数据 -------------------------------------------------------------- #
     def bootstrap(self) -> None:
         """首次进入：拉库列表，再拉当前库的标签/收藏与第一页内容。"""
@@ -169,6 +194,8 @@ class BrowseView(QWidget):
         cur = self.library or data.get("active") or ""
         self.lib_combo.blockSignals(True)
         self.lib_combo.clear()
+        # 首项聚合全部在线库（服务端 library=all 走聚合查询）
+        self.lib_combo.addItem("全部库（聚合）", ALL_LIBRARIES)
         online = [l for l in self.libraries if l.get("exists", True)]
         for lib in online:
             self.lib_combo.addItem(lib.get("name") or lib.get("id"), lib.get("id"))
@@ -176,6 +203,8 @@ class BrowseView(QWidget):
             idx = self.lib_combo.findData(cur)
             if idx >= 0:
                 self.lib_combo.setCurrentIndex(idx)
+        elif self.lib_combo.count() > 1:
+            self.lib_combo.setCurrentIndex(1)   # 无活跃库时默认第一个具体库
         self.lib_combo.blockSignals(False)
         self.library = self.lib_combo.currentData() or ""
         self.refresh_side_lists()
@@ -209,17 +238,37 @@ class BrowseView(QWidget):
             it.setData(Qt.UserRole, str(c["id"]))
             self.coll_list.addItem(it)
 
+        self._restore_selection()
+
+    def _restore_selection(self) -> None:
+        """重建列表后按当前 tag / collection 恢复选中态。"""
+        if self.tag_list.count():
+            idx = 0
+            for row in range(1, self.tag_list.count()):
+                if self.tag_list.item(row).data(Qt.UserRole) == self.tag:
+                    idx = row
+                    break
+            self.tag_list.setCurrentRow(idx)
+        if self.coll_list.count():
+            idx = 0
+            for row in range(1, self.coll_list.count()):
+                if self.coll_list.item(row).data(Qt.UserRole) == self.collection:
+                    idx = row
+                    break
+            self.coll_list.setCurrentRow(idx)
+
     def goto_page(self, page: int) -> None:
         page = max(1, page)
         self._gen += 1
         gen = self._gen
         self.page = page
-        lib = self.library
+        # 参数先快照：后台线程不能再读主线程随时会改的 UI 状态
+        params = {"library": self.library, "tag": self.tag, "kind": self.kind,
+                  "q": self.q, "sort": self.sort, "collection": self.collection,
+                  "since": self.since, "until": self.until}
 
         def work():
-            return self.session.files(library=lib, page=page, per=PER_PAGE,
-                                      tag=self.tag, kind=self.kind, q=self.q,
-                                      sort=self.sort, collection=self.collection)
+            return self.session.files(page=page, per=PER_PAGE, **params)
 
         def ok(data):
             if gen != self._gen:
@@ -274,10 +323,21 @@ class BrowseView(QWidget):
             btn.style().polish(btn)
         self.reload()
 
+    def _on_search_changed(self, text: str) -> None:
+        self.q = text.strip()
+        self._search_timer.start()
+
+    def _on_date_changed(self, _date) -> None:
+        self.since = self._date_text(self.since_edit)
+        self.until = self._date_text(self.until_edit)
+        self._search_timer.start()
+
     def _on_library_changed(self, _index: int) -> None:
         self.library = self.lib_combo.currentData() or ""
         self.tag = ""
         self.collection = ""
+        self.tag_list.clearSelection()
+        self.coll_list.clearSelection()
         self.refresh_side_lists()
         self.reload()
 
@@ -294,11 +354,24 @@ class BrowseView(QWidget):
         self.reload()
 
     def clear_filters(self) -> None:
-        self.kind = ""
+        self.q = ""
+        self.since = ""
+        self.until = ""
         self.tag = ""
         self.collection = ""
-        self.q = ""
+        self.sort = "desc"
+        # 控件改动统一 blockSignals，避免防抖定时器 + 多次 reload 重复请求
+        for widget in (self.search, self.since_edit, self.until_edit, self.sort_combo):
+            widget.blockSignals(True)
         self.search.clear()
+        self.since_edit.setDate(_DATE_NONE)
+        self.until_edit.setDate(_DATE_NONE)
+        idx = self.sort_combo.findData("desc")
+        if idx >= 0:
+            self.sort_combo.setCurrentIndex(idx)
+        for widget in (self.search, self.since_edit, self.until_edit, self.sort_combo):
+            widget.blockSignals(False)
+        self._search_timer.stop()
         self.tag_list.clearSelection()
         self.coll_list.clearSelection()
         self._set_kind("")
@@ -323,6 +396,11 @@ class BrowseView(QWidget):
         if isinstance(exc, VaultLocked) or getattr(exc, "status", 0) in (401, 423):
             self.locked.emit()
             return
+        # 失败时清空网格，避免残留上一个库/筛选的内容被误认为已切换成功
+        self.items = []
+        self.total = 0
+        self.pages = 0
+        self.render_grid()
         self.count_label.setText(str(exc) or "加载失败")
 
     def resizeEvent(self, event):
