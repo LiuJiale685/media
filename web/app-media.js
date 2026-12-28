@@ -80,12 +80,23 @@ async function sealPreflight(libraryId){
   return d;
 }
 
-async function startSeal(libraryId, password){
+async function startSeal(libraryId, password, forceOutsideLinks){
   const r = await fetch("/api/vault/seal/start", {method:"POST",
     headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({library_id: libraryId || null, password})});
+    body: JSON.stringify({library_id: libraryId || null, password,
+      force_outside_links: !!forceOutsideLinks})});
   const d = await r.json();
   if(!d.ok) throw new Error(d.error || "启动加密失败");
+  return d;
+}
+
+/* 清理库外硬链接：直接删除（不进回收站），回收站里的连 $I 元数据一起删。 */
+async function cleanupOutsideLinks(libraryId, entries){
+  const r = await fetch("/api/vault/seal/cleanup-links", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({library_id: libraryId || null, entries})});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "清理失败");
   return d;
 }
 
@@ -138,7 +149,9 @@ async function refreshSealBanner(){
   if(btn) btn.onclick = ()=>{ box.style.display = "none"; };
 }
 
-/* 加密向导：体检结果 + 密码 + 二次确认。 */
+/* 加密向导：体检结果 + 密码 + 二次确认。
+ * 库外硬链接会列出具体路径并允许逐条清理（直接删除，不进回收站）；
+ * 也可勾选「只加密本库」强制跳过（库外那条链接会保留为明文）。 */
 async function openSealDialog(libraryId){
   let pre;
   try{ pre = await sealPreflight(libraryId); }
@@ -151,15 +164,47 @@ async function openSealDialog(libraryId){
   mask.className = "login-body";
   mask.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;" +
     "align-items:center;justify-content:center;background:rgba(0,0,0,.55)";
-  // 明确可读的起始读数：迁移尚未上报 progress 时 total 为 0，显示「准备中」
   const problems = pre.problems || [];
-  const probHtml = problems.length
+  const links = pre.outside_links || [];
+  // 库外硬链接已单独成面板，正文问题里去掉，避免同一件事重复两遍
+  const otherProblems = problems.filter(p => !p.includes("库外硬链接"));
+  const probHtml = otherProblems.length
     ? `<details open><summary style="cursor:pointer;color:#e06a6a">
-        体检未通过（${problems.length} 项，需先处理）</summary>
-        <div style="max-height:180px;overflow:auto;font-size:12px;line-height:1.7;
-          color:#ffdcdc;margin-top:6px">${problems.map(p=>escapeHtml(p)).join("<br>")}</div>
+        体检未通过（${otherProblems.length} 项，需先处理）</summary>
+        <div style="max-height:150px;overflow:auto;font-size:12px;line-height:1.7;
+          color:#ffdcdc;margin-top:6px">${otherProblems.map(p=>escapeHtml(p)).join("<br>")}</div>
        </details>`
-    : `<div style="font-size:12px;color:#9ad7b3;margin-top:6px">体检通过，可以开始加密。</div>`;
+    : "";
+  const linkHtml = links.length
+    ? `<details open style="margin-top:8px"><summary style="cursor:pointer;color:#e0b96a">
+        库外硬链接（${links.length} 组，需清理或改为只加密本库）</summary>
+        <div style="max-height:180px;overflow:auto;font-size:12px;line-height:1.8;
+          margin-top:6px" id="sealLinks">
+          ${links.map((item, gi) => `
+            <div style="margin-bottom:6px">
+              <div style="color:#c9d1de;word-break:break-all">库内：${escapeHtml(item.repr)}
+                <span class="muted">（${item.in_recycle ? "回收站" : "回收站外"}）</span></div>
+              ${(item.outside||[]).map((p, pi) => `
+                <div style="display:flex;gap:8px;align-items:flex-start">
+                  <span style="flex:1;color:#ffdcdc;word-break:break-all">　库外：${escapeHtml(p)}</span>
+                  <button class="ghost" type="button" data-gi="${gi}" data-pi="${pi}"
+                    style="padding:1px 8px;font-size:11px">删除</button>
+                </div>`).join("")}
+            </div>`).join("")}
+        </div>
+        <div style="text-align:right;margin-top:4px">
+          <button class="ghost" type="button" id="sealCleanAll"
+            style="padding:3px 12px;font-size:12px">全部清理</button></div>
+       </details>`
+    : "";
+  const forceHtml = pre.force_allowed
+    ? `<label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;
+        color:#c9d1de;margin-top:8px;cursor:pointer">
+        <input type="checkbox" id="sealForce" style="margin-top:2px">
+        <span>只加密本库：不清理库外硬链接，直接跳过它们。
+        <b style="color:#e0b96a">库外那份仍是明文</b>（可能被其它程序/回收站读到）。</span>
+      </label>`
+    : "";
   const exempt = (pre.exempt_dirs||[]).length
     ? `<div class="muted" style="font-size:12px;margin-top:6px">不加密的目录：
         ${pre.exempt_dirs.map(d=>`${escapeHtml(d.name)}/（${d.entries} 项）`).join("、")}</div>`
@@ -176,14 +221,14 @@ async function openSealDialog(libraryId){
         加密期间<b>该库将不可浏览/播放/打标</b>（其它库不受影响），完成后该库需输密码解锁。
         密码<b>无法找回</b>，请先确认已备份 <code>.vault/vault.header</code> 的存放方案。
       </div>
-      ${probHtml}${exempt}
+      ${probHtml}${linkHtml}${forceHtml}${exempt}
+      <div style="font-size:12px;color:#9ad7b3;margin-top:6px" id="sealReady"></div>
       <form id="sealForm" autocomplete="off" style="margin-top:12px">
         <div class="field"><label for="sealPwd">加密密码（至少 8 位，忘记无法找回）</label>
           <input id="sealPwd" type="password" autocomplete="new-password" required></div>
         <div class="field"><label for="sealPwd2">再输一遍确认</label>
           <input id="sealPwd2" type="password" autocomplete="new-password" required></div>
-        <button class="primary login-submit" type="submit"
-          ${pre.ready ? "" : "disabled"}>开始加密</button>
+        <button class="primary login-submit" type="submit">开始加密</button>
       </form>
       <div class="login-err" id="sealErr"></div>
       <div style="text-align:right;margin-top:8px">
@@ -192,6 +237,53 @@ async function openSealDialog(libraryId){
   document.body.appendChild(mask);
   const close = ()=>mask.remove();
   mask.querySelector("#sealCancel").onclick = close;
+
+  const submitBtn = mask.querySelector("button[type=submit]");
+  const readyTip = mask.querySelector("#sealReady");
+  const forceBox = mask.querySelector("#sealForce");
+  const refreshGating = () => {
+    const force = !!(forceBox && forceBox.checked);
+    if(links.length && !force){
+      submitBtn.disabled = true;
+      readyTip.textContent = "先清理上面的库外硬链接，或勾选「只加密本库」。";
+      readyTip.style.color = "#e0b96a";
+    }else if(otherProblems.length){
+      submitBtn.disabled = true;
+      readyTip.textContent = "还有其它体检问题需先处理。";
+      readyTip.style.color = "#e06a6a";
+    }else{
+      submitBtn.disabled = false;
+      readyTip.textContent = force
+        ? "将只加密库内路径，库外那份保持明文。"
+        : "体检通过，可以开始加密。";
+      readyTip.style.color = "#9ad7b3";
+    }
+  };
+  if(forceBox) forceBox.onchange = refreshGating;
+  refreshGating();
+
+  const doCleanup = async (entries, btn) => {
+    if(!confirm("直接删除这些库外硬链接（不进回收站，不可恢复）。\n库内文件不受影响，继续？")) return;
+    if(btn){ btn.disabled = true; }
+    try{
+      const res = await cleanupOutsideLinks(libraryId, entries);
+      const bad = (res.failed || []).length;
+      const good = (res.removed || []).length;
+      toast(bad ? `已清理 ${good} 条，${bad} 条失败` : `已清理 ${good} 条库外链接`, 4000);
+    }catch(e){ toast(e.message, 5000); return; }
+    close();
+    openSealDialog(libraryId);      // 重新体检：链接消失后按钮自动可用
+  };
+  mask.querySelectorAll("#sealLinks button[data-gi]").forEach(btn => {
+    btn.onclick = () => {
+      const item = links[+btn.dataset.gi];
+      const p = item.outside[+btn.dataset.pi];
+      doCleanup([{repr: item.repr, outside: [p]}], btn);
+    };
+  });
+  const cleanAll = mask.querySelector("#sealCleanAll");
+  if(cleanAll) cleanAll.onclick = () => doCleanup(links, cleanAll);
+
   mask.querySelector("#sealForm").onsubmit = async ev =>{
     ev.preventDefault();
     const p1 = mask.querySelector("#sealPwd").value;
@@ -201,17 +293,17 @@ async function openSealDialog(libraryId){
     if(p1.length < 8){ fail("密码至少 8 个字符"); return; }
     if(p1 !== p2){ fail("两次输入不一致"); return; }
     err.textContent = ""; err.classList.remove("show");
-    const btn = mask.querySelector("button[type=submit]");
-    btn.disabled = true;
+    const force = !!(forceBox && forceBox.checked);
+    submitBtn.disabled = true;
     try{
-      await startSeal(libraryId, p1);
+      await startSeal(libraryId, p1, force && links.length > 0);
       close();
       toast("已开始加密，可在顶部横幅查看进度", 4000);
       if(typeof load === "function") load();      // 立刻把当前库切成空列表
       refreshSealBanner();
     }catch(e){
       fail(e.message);
-      btn.disabled = false;
+      submitBtn.disabled = false;
     }
   };
 }

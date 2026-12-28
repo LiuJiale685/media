@@ -17,7 +17,8 @@ from vault.encrypted_io import (EncryptedFileReader, encrypt_path,
 from vault.format import (CHUNK_SIZE, HEADER_LEN, VaultFormatError,
                           chunk_cipher_offset, looks_like_vault_file, unpack_header)
 from vault.vaultstore import VaultStore, WrongPassword
-from vault.migrate import Migration, PreflightReport, preflight
+from vault.migrate import (Migration, PreflightReport, preflight,
+                           remove_outside_links)
 
 PW = b"unit-test-password-0123456789"
 PW2 = b"another-password-abcdefghij"
@@ -283,6 +284,59 @@ class MigrationFlowTest(unittest.TestCase):
         self.assertTrue(any("库外硬链接" in p for p in report.problems))
         with self.assertRaises(Exception):
             Migration(self.root, self.store).run()
+
+    def test_outside_hardlink_reports_real_path(self):
+        """库外链接要报出具体路径，且不再连带报「B 库行无对应文件」。"""
+        outside = self.tmp / "outside_copy.jpg"
+        os.link(self.b_paths[0], outside)
+        report = preflight(self.root)
+        self.assertEqual(len(report.outside_links), 1)
+        item = report.outside_links[0]
+        self.assertEqual([Path(p) for p in item["outside"]], [outside])
+        self.assertFalse(item["in_recycle"])
+        self.assertFalse(any("B 库行无对应文件" in p for p in report.problems))
+        # 原始库内 3 条路径仍要出现在 library_paths 里
+        self.assertEqual(len(item["library_paths"]), 3)
+
+    def test_remove_outside_link(self):
+        outside = self.tmp / "outside_copy.jpg"
+        os.link(self.b_paths[0], outside)
+        report = preflight(self.root)
+        result = remove_outside_links(self.root, report.outside_links)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual([Path(p) for p in result["removed"]], [outside])
+        self.assertFalse(outside.exists())
+        # 库内文件全部还在，且 nlink 恢复成 3
+        self.assertTrue(all(p.is_file() for p in self.b_paths))
+        self.assertEqual(self.b_paths[0].stat().st_nlink, 3)
+        self.assertTrue(preflight(self.root).ok)
+
+    def test_remove_refuses_library_path(self):
+        """即便构造出库内路径，也不能被删（防误删）。"""
+        report = preflight(self.root)
+        bogus = [{"repr": str(self.b_paths[0]),
+                  "outside": [str(self.b_paths[1])]}]
+        result = remove_outside_links(self.root, bogus)
+        self.assertEqual(result["removed"], [])
+        self.assertTrue(result["failed"])
+        self.assertTrue(all(p.is_file() for p in self.b_paths))
+
+    def test_force_outside_links_encrypts_library_only(self):
+        """强制模式：只加密库内路径，库外那份保持明文。"""
+        outside = self.tmp / "outside_copy.jpg"
+        os.link(self.b_paths[0], outside)
+        report = preflight(self.root, force_outside_links=True)
+        self.assertTrue(report.ok, report.problems)
+        self.assertEqual(len(report.outside_links), 1)
+        stats = Migration(self.root, self.store).run(report)
+        self.assertTrue(stats["verify"]["ok"], stats["verify"]["problems"])
+        # 库内三条同 inode 且是密文
+        self.assertEqual(len({p.stat().st_ino for p in self.b_paths}), 1)
+        for p in self.b_paths:
+            self.assertTrue(looks_like_vault_file(p))
+        # 库外那条仍是明文（原 inode 未被动过）
+        self.assertFalse(looks_like_vault_file(outside))
+        self.assertEqual(outside.read_bytes(), self.b_data)
 
 
 if __name__ == "__main__":

@@ -3596,6 +3596,9 @@ def seal_preflight(lib_id: str | None) -> dict:
     if busy:
         raise ValueError(busy)
     report = vault_migrate.preflight(root)
+    # 库外硬链接只由它引起的问题（其余问题仍须人工处理），可先清理或强制跳过
+    outside = [dict(item) for item in report.outside_links]
+    blocking = [p for p in report.problems if "库外硬链接" not in p]
     return {
         "ok": True, "vaulted": False,
         "library": {"id": lib["id"], "name": lib["name"]},
@@ -3606,12 +3609,66 @@ def seal_preflight(lib_id: str | None) -> dict:
         "bytes": report.total_bytes,
         "exempt_dirs": report.exempt_dirs,
         "problems": report.problems,
+        "outside_links": outside,
+        # 剩下的问题仅来自库外硬链接 → 允许「强制只加密库内」绕过
+        "force_allowed": bool(outside) and not blocking,
         "ready": report.ok,
     }
 
 
-def start_seal_job(lib_id: str | None, password: str) -> dict:
-    """启动后台加密。密码只进内存，不落盘、不进日志。"""
+def cleanup_outside_links(lib_id: str | None, entries: list) -> dict:
+    """清理库外硬链接（直接删除，不进回收站）。仅限 preflight 报出来的路径。"""
+    if vault is None or vault_migrate is None:
+        raise ValueError("当前环境未安装保险箱依赖")
+    if SEAL_JOB.running:
+        raise ValueError(f"正在加密「{SEAL_JOB.library_name}」，请等它结束")
+    busy = _job_busy()
+    if busy:
+        raise ValueError(busy)
+    lib = ml.get_library(lib_id) if lib_id else None
+    if lib_id and lib is None:
+        raise ValueError("指定的媒体库不存在")
+    lib = lib or ml.active_library()
+    root = Path(ml.library_out_dir(lib))
+    if not root.is_dir():
+        raise ValueError(f"库目录不可用：{root}")
+    # 只接受当前体检真实报出的「库内 ↔ 库外」配对，避免前端/外部构造任意路径
+    report = vault_migrate.preflight(root)
+    allowed = {}
+    for item in report.outside_links:
+        allowed[os.path.normcase(item["repr"])] = {
+            os.path.normcase(p) for p in item["outside"]}
+    targets = []
+    rejected = []
+    for raw in entries or []:
+        repr_path = str((raw or {}).get("repr") or "")
+        paths = (raw or {}).get("outside") or []
+        whitelist = allowed.get(os.path.normcase(repr_path))
+        if not whitelist:
+            rejected.extend({"path": p, "error": "该组未被体检判定为库外硬链接"}
+                            for p in paths)
+            continue
+        keep = [p for p in paths if os.path.normcase(str(p)) in whitelist]
+        rejected.extend({"path": p, "error": "该路径不在体检结果中"}
+                        for p in paths if p not in keep)
+        if keep:
+            targets.append({"repr": repr_path, "outside": keep,
+                            "library_paths": next(
+                                (i.get("library_paths") for i in report.outside_links
+                                 if os.path.normcase(i["repr"]) == os.path.normcase(repr_path)),
+                                None)})
+    result = vault_migrate.remove_outside_links(root, targets)
+    result["failed"].extend(rejected)
+    result["ok"] = True
+    return result
+
+
+def start_seal_job(lib_id: str | None, password: str,
+                   force_outside_links: bool = False) -> dict:
+    """启动后台加密。密码只进内存，不落盘、不进日志。
+
+    force_outside_links：库外硬链接不阻塞，只加密库内路径。
+    """
     if vault is None or vault_migrate is None:
         raise ValueError("当前环境未安装保险箱依赖")
     if SEAL_JOB.running:
@@ -3644,7 +3701,8 @@ def start_seal_job(lib_id: str | None, password: str) -> dict:
                 store.create(pw)          # 初始化 .vault/vault.header
             else:
                 store.unlock(pw)
-            report = vault_migrate.preflight(root)
+            report = vault_migrate.preflight(
+                root, force_outside_links=force_outside_links)
             if not report.ok:
                 raise VaultError("体检未通过：\n" + "\n".join(report.problems))
 
@@ -4168,11 +4226,22 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             try:
                 snap = start_seal_job(body.get("library_id"),
-                                      str(body.get("password") or ""))
+                                      str(body.get("password") or ""),
+                                      bool(body.get("force_outside_links")))
             except (ValueError, VaultError) as exc:
                 self.send_error_json(str(exc), 400)
                 return
             self.send_json({"ok": True, "seal": snap})
+            return
+        if path == "/api/vault/seal/cleanup-links":
+            body = self.read_json()
+            try:
+                data = cleanup_outside_links(body.get("library_id"),
+                                             body.get("entries") or [])
+            except (ValueError, VaultError) as exc:
+                self.send_error_json(str(exc), 400)
+                return
+            self.send_json(data)
             return
 
         if self._deny(path):

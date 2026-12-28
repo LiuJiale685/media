@@ -52,12 +52,20 @@ def _print_exempt(report) -> None:
 
 
 def cmd_preflight(args) -> None:
-    report = vm.preflight(Path(args.root))
+    report = vm.preflight(Path(args.root),
+                          force_outside_links=args.force_outside_links)
     print(f"库根: {report.root}")
     print(f"物理对象组: {len(report.groups)}  缩略图: {len(report.thumbs)}  "
           f"媒体总量: {report.total_bytes / 1e6:.2f} MB")
     print(f"B 库行: {len(report.db_rows)}")
     _print_exempt(report)
+    if report.outside_links:
+        print("\n库外硬链接（可逐条清理，或加 --force-outside-links 只加密库内）:")
+        for item in report.outside_links:
+            kind = "回收站" if item["in_recycle"] else "回收站外"
+            print(f"  - {item['repr']}（{kind}）")
+            for p in item["outside"]:
+                print(f"      库外: {p}")
     if report.problems:
         print("\n问题（迁移将拒绝启动，直到解决）:")
         for p in report.problems:
@@ -84,10 +92,15 @@ def cmd_run(args) -> None:
         store.unlock(_read_password(args))
 
     print("preflight 扫描中 ...", flush=True)
-    report = vm.preflight(root)
+    report = vm.preflight(root, force_outside_links=args.force_outside_links)
     print(f"  组 {len(report.groups)} / 缩略图 {len(report.thumbs)} / "
           f"{report.total_bytes / 1e6:.2f} MB")
     _print_exempt(report)
+    if report.outside_links:
+        print("  库外硬链接（仅加密库内路径；库外那条仍为明文）:")
+        for item in report.outside_links:
+            for p in item["outside"]:
+                print(f"    - {p}")
     if report.problems:
         print("preflight 未通过:")
         for p in report.problems:
@@ -103,7 +116,8 @@ def cmd_run(args) -> None:
     mig = vm.Migration(root, store)
     stats = mig.run(report, progress=progress,
                     verify_sample_percent=args.verify_sample,
-                    verify_recent=args.verify_recent)
+                    verify_recent=args.verify_recent,
+                    force_outside_links=args.force_outside_links)
     print()
     dt = __import__("time").time() - t0
     print(f"迁移完成（{dt:.1f}s）:")
@@ -236,6 +250,8 @@ def main() -> None:
                     help="rollback 跳过交互确认（自动化用）")
     ap.add_argument("--keep-vault", action="store_true",
                     help="rollback 后保留 .vault 目录（默认改名归档）")
+    ap.add_argument("--force-outside-links", action="store_true",
+                    help="库外硬链接不阻塞，只加密库内路径（库外那条仍是明文）")
     args = ap.parse_args()
     if args.command in ("run", "verify") and args.verify_recent == 0 \
             and args.verify_sample < 100:

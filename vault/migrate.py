@@ -53,6 +53,10 @@ class MigrationError(Exception):
     pass
 
 
+class OutsideLinkError(Exception):
+    """清理库外硬链接被拒绝（路径不在允许范围 / 不是硬链接 / 在库内）。"""
+
+
 @dataclass
 class Group:
     repr_path: Path                # 组内代表路径（msg_id 最小的 B 库行优先）
@@ -71,14 +75,80 @@ class PreflightReport:
     db_rows: dict = field(default_factory=dict)   # norm(rel) -> (sha, size, mtime)
     problems: list = field(default_factory=list)
     exempt_dirs: list = field(default_factory=list)   # 豁免目录登记（§5.5）
+    # 库外硬链接明细（可逐条清理）；每项：
+    #   {"repr": 库内代表路径(绝对), "outside": [库外硬链接绝对路径...],
+    #    "in_recycle": 是否**全部**位于回收站}
+    outside_links: list = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return not self.problems
 
+    @property
+    def has_outside_links(self) -> bool:
+        return bool(self.outside_links)
+
 
 def _norm(rel: str) -> str:
     return rel.replace("\\", "/").strip("/").lower()
+
+
+# 各盘符根下的回收站目录名（Windows）
+RECYCLE_DIR_NAME = "$RECYCLE.BIN"
+
+
+def _list_hardlinks(path: Path) -> Optional[list[Path]]:
+    """枚举同一 inode 的全部硬链接绝对路径。
+
+    Windows 用 FindFirstFileNameW（与 `fsutil hardlink list` 同源）；其它平台或
+    调用失败返回 None（调用方据此退化成「只知道有库外链接、不知道在哪」）。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.FindFirstFileNameW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPWSTR]
+        k32.FindFirstFileNameW.restype = wintypes.HANDLE
+        k32.FindNextFileNameW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+        k32.FindNextFileNameW.restype = wintypes.BOOL
+        k32.FindClose.argtypes = [wintypes.HANDLE]
+        invalid = wintypes.HANDLE(-1).value
+
+        drive = Path(path).anchor            # 形如 "H:\\"
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        handle = k32.FindFirstFileNameW(str(path), 0, ctypes.byref(size), buf)
+        if not handle or handle == invalid:
+            return None
+        found: list[Path] = []
+        try:
+            while True:
+                # 返回的是相对盘符根的路径，形如 "\Sky Mirror\Angel\media\a.jpg"
+                found.append(Path(drive + buf.value.lstrip("\\")))
+                size = wintypes.DWORD(len(buf))
+                if not k32.FindNextFileNameW(handle, ctypes.byref(size), buf):
+                    break
+        finally:
+            k32.FindClose(handle)
+        return found
+    except (OSError, AttributeError):
+        return None
+
+
+def _recycle_meta_path(link: Path) -> Optional[Path]:
+    """回收站里的 `$Rxxxxxx.ext` 对应的 `$Ixxxxxx.ext` 元数据文件路径。"""
+    name = link.name
+    if not name.startswith("$R"):
+        return None
+    return link.with_name("$I" + name[2:])
 
 
 def _load_db_rows(db_path: Path) -> dict:
@@ -93,8 +163,13 @@ def _load_db_rows(db_path: Path) -> dict:
         conn.close()
 
 
-def preflight(root: Path, *, require_db: bool = True) -> PreflightReport:
-    """方案 §6 前置 2/4：空间门禁 + 扫描分组 + 异常报告。不改动任何数据。"""
+def preflight(root: Path, *, require_db: bool = True,
+              force_outside_links: bool = False) -> PreflightReport:
+    """方案 §6 前置 2/4：空间门禁 + 扫描分组 + 异常报告。不改动任何数据。
+
+    force_outside_links=True：库外硬链接不再阻塞（仅加密库内路径），相关信息
+    记进 report.outside_links 作为警告；库外那条会继续指向明文原 inode。
+    """
     root = Path(root)
     report = PreflightReport(root=root)
     media_root = root / MEDIA_DIR
@@ -144,19 +219,47 @@ def preflight(root: Path, *, require_db: bool = True) -> PreflightReport:
         st = paths[0].stat()
         # 库外链接检测：组内路径数必须 == st_nlink
         if len(paths) != st.st_nlink:
+            known = {os.path.normcase(str(p)) for p in paths}
+            outside = [p for p in (_list_hardlinks(paths[0]) or [])
+                       if os.path.normcase(str(p)) not in known]
+            outside = [p for p in outside if p.is_file()]
+            if outside:
+                entry = {
+                    "repr": str(sorted(paths, key=str)[0]),
+                    "library_paths": [str(p) for p in paths],
+                    "outside": [str(p) for p in outside],
+                    "in_recycle": all(
+                        any(part.lower() == RECYCLE_DIR_NAME.lower()
+                            for part in p.parts) for p in outside),
+                }
+                report.outside_links.append(entry)
             rels = [str(p) for p in paths]
-            report.problems.append(
-                f"检测到库外硬链接（nlink={st.st_nlink} > 库内路径数 {len(paths)}），"
-                f"该组暂停: {rels[0]}（同组 {rels}）")
-            continue
+            if not force_outside_links:
+                if outside:
+                    detail = "；".join(str(p) for p in outside)
+                    report.problems.append(
+                        f"检测到库外硬链接（nlink={st.st_nlink} > 库内路径数 "
+                        f"{len(paths)}），该组暂停: {rels[0]}"
+                        f"（库外链接: {detail}）")
+                else:
+                    report.problems.append(
+                        f"检测到库外硬链接（nlink={st.st_nlink} > 库内路径数 "
+                        f"{len(paths)}），无法枚举库外路径，该组暂停: {rels[0]}")
+                continue
+            # 强制模式：只加密库内路径，库外链接在迁移中自然断开
         # 代表路径：B 库行 msg_id 最小者不可得（此处不查库排序），取字典序首
         report.groups.append(Group(repr_path=sorted(paths, key=str)[0],
                                    paths=sorted(paths, key=str),
                                    ino=ino, nlink=st.st_nlink))
 
     # --- B 库行 ↔ 文件系统 交叉 ---
+    # 被库外链接跳过的组，文件其实还在盘上，只是没进 groups；把它们也算进
+    # 已存在集合，避免连带报出误导性的「B 库行无对应文件」。
     fs_rels = {_norm(str(p.relative_to(root))) for g in report.groups
                for p in g.paths}
+    for item in report.outside_links:
+        for raw in item.get("library_paths") or [item["repr"]]:
+            fs_rels.add(_norm(str(Path(raw).relative_to(root))))
     for rel, (sha, size, _mtime) in report.db_rows.items():
         if rel not in fs_rels:
             report.problems.append(f"B 库行无对应文件: {rel}")
@@ -179,6 +282,77 @@ def preflight(root: Path, *, require_db: bool = True) -> PreflightReport:
                 f"空间门禁不通过: 需 {need / 1e9:.2f} GB（含 2 GB 余量），"
                 f"实际剩余 {free / 1e9:.2f} GB")
     return report
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        Path(os.path.normcase(str(path))).relative_to(
+            Path(os.path.normcase(str(root))))
+        return True
+    except ValueError:
+        return False
+
+
+def remove_outside_links(root: Path, entries: Iterable[dict]) -> dict:
+    """清理库外硬链接：**直接 unlink，绝不送回收站**。
+
+    回收站里的那条同理直接删（回收站本身就是库外链接，再送回去等于没做），
+    并顺手删掉成对的 `$I...` 元数据，避免回收站留下孤儿条目。
+
+    entries 每项来自 preflight 的 outside_links：
+        {"repr": 库内代表路径, "outside": [库外路径...]}
+    安全门禁（任何一条不满足就拒绝删该条，不抛异常）：
+      - 库外路径必须**不在库根内**（防止误删库内文件）；
+      - 库内代表文件必须存在，且库外路径与它 `(st_dev, st_ino)` 相同
+        （防止清理期间文件已被替换，删到无关文件）；
+      - 删除后同组 `nlink` 必须至少还剩库内路径数，否则说明这条不是冗余链接。
+
+    返回 {"removed": [...], "failed": [{"path","error"}], "groups": [...]}。
+    """
+    root = Path(root)
+    removed: list[str] = []
+    failed: list[dict] = []
+    groups: list[dict] = []
+    for entry in entries:
+        repr_path = Path(entry.get("repr") or "")
+        outside = list(entry.get("outside") or [])
+        try:
+            repr_st = repr_path.stat()
+        except OSError as exc:
+            for p in outside:
+                failed.append({"path": p, "error": f"库内代表文件不可用: {exc}"})
+            continue
+        key = (repr_st.st_dev, repr_st.st_ino)
+        left_in_lib = sum(1 for p in (entry.get("library_paths") or [])
+                          if Path(p).is_file())
+        for raw in outside:
+            p = Path(raw)
+            try:
+                if _is_under(p, root):
+                    raise OutsideLinkError("路径位于库内，拒绝删除")
+                st = p.stat()
+                if (st.st_dev, st.st_ino) != key:
+                    raise OutsideLinkError("与库内文件不是同一 inode（可能已变更）")
+                if st.st_nlink <= max(left_in_lib, 1):
+                    raise OutsideLinkError(
+                        f"nlink={st.st_nlink} 不大于库内路径数 {left_in_lib}，"
+                        "该链接不是冗余副本")
+                p.unlink()
+                removed.append(str(p))
+                meta = _recycle_meta_path(p)
+                if meta is not None and meta.is_file():
+                    try:
+                        meta.unlink()
+                    except OSError:
+                        pass
+            except (OSError, OutsideLinkError) as exc:
+                failed.append({"path": raw, "error": str(exc)})
+        try:
+            nlink = repr_path.stat().st_nlink
+        except OSError:
+            nlink = None
+        groups.append({"repr": str(repr_path), "nlink": nlink})
+    return {"removed": removed, "failed": failed, "groups": groups}
 
 
 class Migration:
@@ -234,15 +408,18 @@ class Migration:
     # ------------------------------------------------------------- 执行
     def run(self, report: Optional[PreflightReport] = None,
             *, progress=None, verify_sample_percent: int = 100,
-            verify_recent: int = 0) -> dict:
+            verify_recent: int = 0,
+            force_outside_links: bool = False) -> dict:
         """执行到完成或失败。返回统计。progress(done, total, label) 可选回调。
 
         verify_sample_percent / verify_recent：最终校验的口径（见 final_verify）。
+        force_outside_links：库外硬链接不阻塞，只加密库内路径（库外那条仍是明文）。
         """
         if not self.store.unlocked:
             raise VaultLocked("vault must be unlocked before migration")
         if report is None:
-            report = preflight(self.root)
+            report = preflight(self.root,
+                               force_outside_links=force_outside_links)
         if not report.ok:
             raise MigrationError(
                 "preflight 未通过:\n  " + "\n  ".join(report.problems))
