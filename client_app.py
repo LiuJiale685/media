@@ -10,15 +10,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                                QMainWindow, QMessageBox, QPushButton,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from client.api import ApiError, ApiSession, VaultLocked
+from client.api import ApiError, ApiSession
 from client.async_util import run_async
-from client.browse import ALL_LIBRARIES, PER_PAGE, BrowseView
+from client.browse import PER_PAGE, BrowseView
 from client.images import ImageService
 from client.immersive import ImmersiveView
 from client.login import LoginDialog, UnlockDialog, show_connection_error
@@ -37,6 +36,7 @@ class ClientWindow(QMainWindow):
 
         self.images = ImageService(session, self)
         self._vaulted_libs: set[str] = set()
+        self._unlocked_vault_libs: set[str] = set()
         self._vault_names: dict[str, str] = {}
         self._locked_ids: set[str] = set()
         self._locked = False
@@ -87,23 +87,9 @@ class ClientWindow(QMainWindow):
         self.browse.open_item.connect(self.open_immersive)
         self.browse.open_in_browser.connect(self.open_in_web)
         self.browse.locked.connect(self.on_locked)
+        self.browse.open_library_requested.connect(self.unlock_for_library)
         self.immersive.back_requested.connect(self.back_to_browse)
         self.immersive.locked.connect(self.on_locked)
-
-        menubar = self.menuBar()
-        file_menu = menubar.addMenu("文件")
-        act_web = QAction("在浏览器中打开", self)
-        act_web.triggered.connect(self.open_browser_root)
-        file_menu.addAction(act_web)
-        file_menu.addSeparator()
-        act_quit = QAction("退出", self)
-        act_quit.triggered.connect(self.close)
-        file_menu.addAction(act_quit)
-        view_menu = menubar.addMenu("视图")
-        act_back = QAction("返回浏览", self)
-        act_back.setShortcut("Alt+Left")
-        act_back.triggered.connect(self.back_to_browse)
-        view_menu.addAction(act_back)
 
         self._poll = QTimer(self)
         self._poll.setInterval(VAULT_POLL_MS)
@@ -140,6 +126,8 @@ class ClientWindow(QMainWindow):
                 self._vault_names[lib["id"]] = lib.get("name") or lib["id"]
         vaulted = [l for l in status_libs if l.get("vaulted")]
         self._vaulted_libs = {l.get("id") for l in vaulted}
+        self._unlocked_vault_libs = {l.get("id") for l in vaulted
+                                     if l.get("id") and not l.get("locked")}
         for lib in vaulted:
             if lib.get("id"):
                 self._vault_names[lib["id"]] = lib.get("name") or lib["id"]
@@ -147,6 +135,15 @@ class ClientWindow(QMainWindow):
         self._locked_ids = {l.get("id") for l in locked}
         self.browse.set_locked_libraries(self._locked_ids)
         return locked
+
+    def _unlocked_vault_libs_ids(self) -> list[str]:
+        """本端已解锁的加密库 id；状态未拉到（集合为空）时退化回当前下拉库。"""
+        ids = set(self._unlocked_vault_libs)
+        if not ids:
+            cur = self.browse.library
+            if cur and cur in self._vaulted_libs:
+                ids.add(cur)
+        return sorted(i for i in ids if i)
 
     def _locked_libs(self) -> list[dict]:
         ids = self._locked_ids or self._vaulted_libs
@@ -195,6 +192,12 @@ class ClientWindow(QMainWindow):
     def prompt_unlock_current(self) -> None:
         self.prompt_unlock(self._locked_libs())
 
+    def unlock_for_library(self, lib_id: str) -> None:
+        """左栏选中锁定库：即使已在锁定态也要弹框（用户是明确想打开这个库）。"""
+        libs = [{"id": lib_id, "name": self._vault_names.get(lib_id) or lib_id}]
+        libs += [x for x in self._locked_libs() if x["id"] != lib_id]
+        self.prompt_unlock(libs)
+
     def _check_vault(self) -> None:
         def work():
             return self.session.vault_status()
@@ -221,16 +224,18 @@ class ClientWindow(QMainWindow):
             self.prompt_unlock(self._locked_libs())
 
     def lock_vault(self) -> None:
-        """本端主动锁定：语义只是「锁」，不应反过来立刻要求解锁。"""
-        lib_id = self.browse.library or None
-        if lib_id == ALL_LIBRARIES:
-            lib_id = None       # 聚合视图下锁活跃库
+        """本端主动锁定：锁「本端已解锁的所有加密库」，不依赖下拉当前项（下拉与服务端 active 脱钩）。"""
+        ids = self._unlocked_vault_libs_ids()
+        if not ids:
+            QMessageBox.information(self, "无需锁定", "当前没有已解锁的加密库。")
+            return
 
         def work():
-            self.session.vault_lock(lib_id)
-            return True
+            for lib_id in ids:
+                self.session.vault_lock(lib_id)
+            return len(ids)
 
-        def ok(_):
+        def ok(_n: int):
             self._enter_locked_state()
             self._check_vault()     # 立即同步锁定库标注，不必等下一次轮询
 
@@ -241,8 +246,8 @@ class ClientWindow(QMainWindow):
         filters = {
             "library": self.browse.library, "tag": self.browse.tag,
             "kind": self.browse.kind, "q": self.browse.q,
-            "sort": self.browse.sort, "collection": self.browse.collection,
-            "since": self.browse.since, "until": self.browse.until,
+            "sort": self.browse.sort, "sort_by": self.browse.sort_by,
+            "collection": self.browse.collection,
             "per": PER_PAGE,
         }
         self.immersive.open(item, items, filters,
@@ -261,10 +266,6 @@ class ClientWindow(QMainWindow):
         url = (f"{self.session.base}/photo.html?library={self.browse.library}"
                f"&msg_id={item.get('msg_id')}")
         webbrowser.open(url)
-
-    def open_browser_root(self) -> None:
-        import webbrowser
-        webbrowser.open(f"{self.session.base}/viewer.html")
 
     # -- 退出 -------------------------------------------------------------- #
     def closeEvent(self, event):

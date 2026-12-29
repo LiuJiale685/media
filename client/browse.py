@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QDate, Qt, QTimer, Signal
+from PySide6.QtCore import QCollator, QLocale, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QComboBox, QDateEdit, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
@@ -18,14 +18,15 @@ PER_PAGE = 60
 ALL_LIBRARIES = "all"
 KINDS = [("", "全部"), ("photo", "图片"), ("video", "视频"),
          ("animation", "动图")]
-SORTS = [("desc", "最新在前"), ("asc", "最早在前")]
-_DATE_NONE = QDate(1900, 1, 1)
+SORT_FIELDS = [("date", "按时间"), ("size", "按大小"), ("name", "按名称")]
+SORT_ORDERS = [("asc", "正序"), ("desc", "逆序")]
 
 
 class BrowseView(QWidget):
     open_item = Signal(dict, list)      # (item, 当前页 items)
     open_in_browser = Signal(dict)
     locked = Signal()                   # 保险箱被锁定 / 会话失效
+    open_library_requested = Signal(str)  # 选中了已锁定库，需要解锁（库 id）
 
     def __init__(self, session: ApiSession, images: ImageService, parent=None):
         super().__init__(parent)
@@ -37,9 +38,8 @@ class BrowseView(QWidget):
         self.tag = ""
         self.collection = ""
         self.q = ""
+        self.sort_by = "date"
         self.sort = "desc"
-        self.since = ""
-        self.until = ""
         self.page = 1
         self.pages = 0
         self.total = 0
@@ -49,6 +49,10 @@ class BrowseView(QWidget):
         self._locked_ids: set[str] = set()
         self._gen = 0
         self._tiles: list[MediaTile] = []
+        # 标签按中文字典序（与网页端 Intl.Collator("zh-Hans-CN") 同走 ICU）
+        self._collator = QCollator(QLocale("zh-CN"))
+        self._collator.setNumericMode(True)
+        self._collator.setCaseSensitivity(Qt.CaseInsensitive)
 
         self._build()
         self._search_timer = QTimer(self)
@@ -96,12 +100,6 @@ class BrowseView(QWidget):
         self.search.textChanged.connect(self._on_search_changed)
         sl.addWidget(self.search)
 
-        sl.addWidget(_label("日期", "Muted"))
-        self.since_edit = self._make_date_edit("起始日期（含当天）")
-        self.until_edit = self._make_date_edit("截止日期（含当天）")
-        sl.addWidget(self.since_edit)
-        sl.addWidget(self.until_edit)
-
         sl.addWidget(_label("标签", "Muted"))
         self.tag_list = QListWidget()
         self.tag_list.itemClicked.connect(self._on_tag_clicked)
@@ -113,13 +111,21 @@ class BrowseView(QWidget):
         self.coll_list.itemClicked.connect(self._on_coll_clicked)
         sl.addWidget(self.coll_list)
 
-        sort_row = QHBoxLayout()
-        self.sort_combo = QComboBox()
-        for value, text in SORTS:
-            self.sort_combo.addItem(text, value)
-        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
-        sort_row.addWidget(self.sort_combo, 1)
-        sl.addLayout(sort_row)
+        sl.addWidget(_label("排序", "Muted"))
+        self.sort_by_combo = QComboBox()
+        for value, text in SORT_FIELDS:
+            self.sort_by_combo.addItem(text, value)
+        self.sort_by_combo.currentIndexChanged.connect(self._on_sort_changed)
+        sl.addWidget(self.sort_by_combo)
+
+        sl.addWidget(_label("方式", "Muted"))
+        self.sort_order_combo = QComboBox()
+        for value, text in SORT_ORDERS:
+            self.sort_order_combo.addItem(text, value)
+        self.sort_order_combo.setCurrentIndex(
+            self.sort_order_combo.findData("desc"))
+        self.sort_order_combo.currentIndexChanged.connect(self._on_sort_changed)
+        sl.addWidget(self.sort_order_combo)
 
         root.addWidget(side)
 
@@ -167,21 +173,6 @@ class BrowseView(QWidget):
         ml.addLayout(pager)
 
         root.addWidget(main, 1)
-
-    def _make_date_edit(self, tip: str) -> QDateEdit:
-        edit = QDateEdit()
-        edit.setCalendarPopup(True)
-        edit.setDisplayFormat("yyyy-MM-dd")
-        edit.setSpecialValueText("—")
-        edit.setMinimumDate(_DATE_NONE)
-        edit.setDate(_DATE_NONE)
-        edit.setToolTip(tip)
-        edit.dateChanged.connect(self._on_date_changed)
-        return edit
-
-    def _date_text(self, edit: QDateEdit) -> str:
-        date = edit.date()
-        return "" if date == _DATE_NONE else date.toString("yyyy-MM-dd")
 
     # -- 数据 -------------------------------------------------------------- #
     def bootstrap(self) -> None:
@@ -241,7 +232,7 @@ class BrowseView(QWidget):
         item = QListWidgetItem("全部标签")
         item.setData(Qt.UserRole, "")
         self.tag_list.addItem(item)
-        for t in tags:
+        for t in sorted(tags, key=lambda x: self._collator.sortKey(x["tag"])):
             it = QListWidgetItem(f"{t['tag']}  ({t['count']})")
             it.setData(Qt.UserRole, t["tag"])
             self.tag_list.addItem(it)
@@ -281,8 +272,8 @@ class BrowseView(QWidget):
         self.page = page
         # 参数先快照：后台线程不能再读主线程随时会改的 UI 状态
         params = {"library": self.library, "tag": self.tag, "kind": self.kind,
-                  "q": self.q, "sort": self.sort, "collection": self.collection,
-                  "since": self.since, "until": self.until}
+                  "q": self.q, "sort": self.sort, "sort_by": self.sort_by,
+                  "collection": self.collection}
 
         def work():
             return self.session.files(page=page, per=PER_PAGE, **params)
@@ -344,17 +335,21 @@ class BrowseView(QWidget):
         self.q = text.strip()
         self._search_timer.start()
 
-    def _on_date_changed(self, _date) -> None:
-        self.since = self._date_text(self.since_edit)
-        self.until = self._date_text(self.until_edit)
-        self._search_timer.start()
-
     def _on_library_changed(self, _index: int) -> None:
         self.library = self.lib_combo.currentData() or ""
         self.tag = ""
         self.collection = ""
         self.tag_list.clearSelection()
         self.coll_list.clearSelection()
+        # 选中的是已锁定库：不发请求（会撞 423 且清空网格），直接请上层弹解锁框
+        if self.library in self._locked_ids:
+            self.items = []
+            self.total = 0
+            self.pages = 0
+            self.render_grid()
+            self.count_label.setText("该库已锁定，请先解锁")
+            self.open_library_requested.emit(self.library)
+            return
         self.refresh_side_lists()
         self.reload()
 
@@ -367,26 +362,27 @@ class BrowseView(QWidget):
         self.reload()
 
     def _on_sort_changed(self, _index: int) -> None:
-        self.sort = self.sort_combo.currentData() or "desc"
+        self.sort_by = self.sort_by_combo.currentData() or "date"
+        self.sort = self.sort_order_combo.currentData() or "desc"
         self.reload()
 
     def clear_filters(self) -> None:
         self.q = ""
-        self.since = ""
-        self.until = ""
         self.tag = ""
         self.collection = ""
+        self.sort_by = "date"
         self.sort = "desc"
         # 控件改动统一 blockSignals，避免防抖定时器 + 多次 reload 重复请求
-        for widget in (self.search, self.since_edit, self.until_edit, self.sort_combo):
+        widgets = (self.search, self.sort_by_combo, self.sort_order_combo)
+        for widget in widgets:
             widget.blockSignals(True)
         self.search.clear()
-        self.since_edit.setDate(_DATE_NONE)
-        self.until_edit.setDate(_DATE_NONE)
-        idx = self.sort_combo.findData("desc")
-        if idx >= 0:
-            self.sort_combo.setCurrentIndex(idx)
-        for widget in (self.search, self.since_edit, self.until_edit, self.sort_combo):
+        for combo, value in ((self.sort_by_combo, "date"),
+                             (self.sort_order_combo, "desc")):
+            idx = combo.findData(value)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        for widget in widgets:
             widget.blockSignals(False)
         self._search_timer.stop()
         self.tag_list.clearSelection()

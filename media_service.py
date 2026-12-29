@@ -267,7 +267,8 @@ def _query_library(lib: dict, tag: str, kind: str, q: str,
                    dedupe: bool = False,
                    collection: str | None = None,
                    include_hidden: bool = False,
-                   rand_seed: int | None = None) -> tuple[int, list[dict]]:
+                   rand_seed: int | None = None,
+                   sort_by: str = "date") -> tuple[int, list[dict]]:
     """查单个库：(匹配总数, 本页行)。limit=None 时只取总数。"""
     db_path = ml.library_db_path(lib)
     if not db_path.exists():
@@ -297,7 +298,9 @@ def _query_library(lib: dict, tag: str, kind: str, q: str,
             coll_expr = ("(SELECT GROUP_CONCAT(cf.collection_id, ',') FROM collection_files cf "
                          "WHERE cf.sha256=f.sha256)" if has_coll else "NULL")
             if rand_seed is None:
-                order_by = f"f.date {order}, f.msg_id {order}"
+                field = {"size": "f.size", "name": "f.name"}.get(sort_by, "f.date")
+                # msg_id 兜底保证同值时全序稳定，分页不重不漏
+                order_by = f"{field} {order}, f.msg_id {order}"
             else:
                 # 逐文件打乱：每个文件独立一个随机序值，组/目录不再成块粘连
                 order_by = f"{_rand_key_expr(rand_seed)}, f.msg_id {order}"
@@ -400,7 +403,8 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
                since: str | None = None, until: str | None = None,
                order: str = "desc", grouped_id: int | None = None,
                msg_id: int | None = None, collection: str | None = None,
-               include_hidden: bool = False, seed: int | None = None) -> dict:
+               include_hidden: bool = False, seed: int | None = None,
+               sort_by: str = "date") -> dict:
     lib, is_all = resolve_library(library)
     since, until = date_bounds(since, until)
     desc = order != "asc"
@@ -431,11 +435,19 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
                                      grouped_id=grouped_id, msg_id=msg_id,
                                      dedupe=dedupe, collection=collection,
                                      include_hidden=include_hidden,
-                                     rand_seed=rand_seed)
+                                     rand_seed=rand_seed, sort_by=sort_by)
             merged.extend(_enrich(rows, l))
         if rand_seed is None:
-            merged.sort(key=lambda it: ((it.get("date") or ""), (it.get("msg_id") or 0)),
-                        reverse=desc)
+            if sort_by == "size":
+                merged.sort(key=lambda it: (it.get("size") or 0,
+                                            it.get("msg_id") or 0), reverse=desc)
+            elif sort_by == "name":
+                # 与 SQL 的 f.name 字节序一致（UTF-8 字节序 == 码位序），否则跨库分页会错位
+                merged.sort(key=lambda it: (str(it.get("name") or ""),
+                                            it.get("msg_id") or 0), reverse=desc)
+            else:
+                merged.sort(key=lambda it: ((it.get("date") or ""),
+                                            it.get("msg_id") or 0), reverse=desc)
         else:
             # 逐文件随机：按（随机键, 文件键, 库, msg_id）整体重排，多库也得到确定全序
             merged.sort(key=lambda it: rand_file_key(it, rand_seed))
@@ -452,7 +464,7 @@ def list_files(library: str | None, page: int, per: int, tag: str, kind: str, q:
                                  grouped_id=grouped_id, msg_id=msg_id,
                                  dedupe=dedupe, collection=collection,
                                  include_hidden=include_hidden,
-                                 rand_seed=rand_seed)
+                                 rand_seed=rand_seed, sort_by=sort_by)
         items = _enrich(rows, lib)
 
     return {"total": total, "page": page, "per": per, "pages": pages, "items": items}
@@ -3488,12 +3500,21 @@ def _vault_unlock(library_id: str | None, password: str) -> tuple[dict, int]:
     return {"ok": True, "locked": False}, 200
 
 
-def _vault_lock(library_id: str | None) -> None:
+def _vault_lock(library_id: str | None) -> tuple[bool, str | None]:
+    """锁定指定库。返回 (是否成功, 错误原因)。
+
+    不传 library_id 时锁 active 库——但客户端与 active 可能脱钩，
+    因此调用方应尽量显式传库 id；这里仅作为兼容兜底。
+    """
     if vault is None:
-        return
+        return False, "当前环境未安装保险箱依赖"
     root = _lib_root_or_active(library_id)
-    if vault.root_of(root) is not None:
-        vault.lock(root)
+    if vault.root_of(root) is None:
+        return False, "该库不是加密库，无需锁定"
+    if not vault.store(root).unlocked:
+        return True, None        # 已锁定：幂等成功，不报错
+    vault.lock(root)
+    return True, None
 
 
 def seal_brief() -> dict:
@@ -4088,7 +4109,8 @@ class Handler(BaseHTTPRequestHandler):
                              collection=query.get("collection", [""])[0] or None,
                              include_hidden=query.get("include_hidden", ["0"])[0]
                              in ("1", "true", "yes"),
-                             seed=seed),
+                             seed=seed,
+                             sort_by=query.get("sort_by", ["date"])[0]),
             })
             return
         if path == "/api/select-all":
@@ -4219,7 +4241,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/vault/lock":
             body = self.read_json()
-            _vault_lock(body.get("library_id"))
+            ok, err = _vault_lock(body.get("library_id"))
+            if not ok:
+                self.send_error_json(err or "锁定失败",
+                                     400 if vault is not None else 501)
+                return
             self.send_json({"ok": True, "locked": True})
             return
         if path == "/api/vault/seal/start":

@@ -84,18 +84,20 @@ class FlowLayout(QLayout):
 
 
 class MediaTile(QFrame):
-    """网格卡片：缩略图 + 名称 + 元信息。双击进入沉浸视图。"""
+    """网格卡片：缩略图 + 名称 + 元信息。单击进入沉浸视图。"""
 
     activated = Signal(dict)
     context_requested = Signal(dict, QPoint)
 
     THUMB_W = 208
     THUMB_H = 132
+    DRAG_THRESHOLD = 4        # 按下后位移超过该像素数视为拖动，不触发打开
 
     def __init__(self, item: dict, images: ImageService, parent=None):
         super().__init__(parent)
         self.item = item
         self.images = images
+        self._press_pos: QPoint | None = None
         self.setObjectName("Tile")
         self.setFixedWidth(self.THUMB_W + 12)
         self.setCursor(Qt.PointingHandCursor)
@@ -172,10 +174,21 @@ class MediaTile(QFrame):
                                         Qt.SmoothTransformation))
 
     # -- 交互 -------------------------------------------------------------- #
-    def mouseDoubleClickEvent(self, event):
+    def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.activated.emit(self.item)
-        super().mouseDoubleClickEvent(event)
+            self._press_pos = event.position().toPoint()
+        else:
+            self._press_pos = None
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._press_pos is not None:
+            delta = event.position().toPoint() - self._press_pos
+            if (abs(delta.x()) <= self.DRAG_THRESHOLD
+                    and abs(delta.y()) <= self.DRAG_THRESHOLD):
+                self.activated.emit(self.item)
+        self._press_pos = None
+        super().mouseReleaseEvent(event)
 
     def contextMenuEvent(self, event):
         self.context_requested.emit(self.item, event.globalPos())

@@ -152,11 +152,13 @@ class ApiSession:
 
     def files(self, *, library: str | None, page: int = 1, per: int = 24,
               tag: str = "", kind: str = "", q: str = "", sort: str = "desc",
+              sort_by: str = "date",
               collection: str = "", seed: int | None = None,
               since: str = "", until: str = "") -> dict:
         params = {
             "library": library or "", "page": page, "per": per,
             "tag": tag or "", "kind": kind or "", "q": q or "", "sort": sort,
+            "sort_by": sort_by or "date",
             "collection": collection or "", "include_hidden": "0",
             "since": since or "", "until": until or "",
         }

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import (QComboBox, QFrame, QGraphicsPixmapItem,
-                               QGraphicsScene, QGraphicsView, QHBoxLayout,
-                               QLabel, QPushButton, QScrollArea, QSizePolicy,
-                               QSlider, QStackedLayout, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QFrame,
+                               QGraphicsPixmapItem, QGraphicsScene,
+                               QGraphicsView, QHBoxLayout, QLabel, QPushButton,
+                               QScrollArea, QSizePolicy, QSlider,
+                               QStackedLayout, QVBoxLayout, QWidget)
 
 from .api import ApiError, ApiSession, VaultLocked
 from .async_util import run_async
@@ -37,6 +40,13 @@ class PhotoView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self._zoom = 1.0
         self._pix: QPixmap | None = None
+        # 点击缩略图打开后，双击手势的第二下会落到这里：该时间前忽略双击
+        self._ignore_dclick_until = 0.0
+
+    def suppress_double_click(self) -> None:
+        """屏蔽「刚打开」紧接的一次双击（跨视图手势的落点），不影响之后的双击缩放。"""
+        self._ignore_dclick_until = (time.monotonic()
+                                     + max(0, QApplication.doubleClickInterval()) / 1000.0)
 
     def set_pixmap(self, pix: QPixmap | None) -> None:
         self._pix = pix
@@ -104,6 +114,9 @@ class PhotoView(QGraphicsView):
         super().wheelEvent(event)
 
     def mouseDoubleClickEvent(self, event):
+        if time.monotonic() < self._ignore_dclick_until:
+            event.accept()
+            return
         if self._pix is not None and not self._pix.isNull():
             if self._zoom > 1.0001:
                 self.reset_zoom()
@@ -354,6 +367,7 @@ class ImmersiveView(QWidget):
             self.index = 0
             self.toast("未在列表中定位到该项")
         self._gen += 1
+        self.photo.suppress_double_click()
         self.show_current()
 
     def step(self, delta: int) -> None:
@@ -408,6 +422,7 @@ class ImmersiveView(QWidget):
         gid = it.get("grouped_id")
         filters = dict(self.filters)
         filters.pop("collection", None)   # group-neighbors 不支持收藏夹筛选
+        filters.pop("sort_by", None)      # group-neighbors 只按时间排序
         if filters.get("library") == "all":
             # 聚合视图下 group-neighbors 只认真实库，跨库顺序无法保证，交给分页追加
             return False
