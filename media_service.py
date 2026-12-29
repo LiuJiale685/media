@@ -4413,6 +4413,39 @@ class Handler(BaseHTTPRequestHandler):
 
         self._note_vault_activity(path)
 
+        if path == "/api/auth/password":
+            # 修改当前登录账号的密码（/api/auth/ 前缀在 _deny 里放行，这里必须自己要求登录）
+            if Handler.AUTH_DISABLED:
+                self.send_error_json("当前为免鉴权模式，无需修改登录密码", 400)
+                return
+            user = self.current_user()
+            if not user:
+                self.send_error_json("未登录或登录已过期", 401)
+                return
+            body = self.read_json()
+            old_pw = str(body.get("old_password") or "")
+            new_pw = str(body.get("new_password") or "")
+            if not old_pw:
+                self.send_error_json("旧密码不能为空", 400)
+                return
+            if not new_pw:
+                self.send_error_json("新密码不能为空", 400)
+                return
+            try:
+                ok, reason, status = auth_mod.change_password(
+                    user, old_pw, new_pw, source=self._client())
+            except SystemExit as exc:
+                self.send_error_json(str(exc), 500)
+                return
+            if not ok:
+                self.send_error_json(reason, status)
+                return
+            # 改密会递增会话版本：给当前端换发新 Cookie，其它端旧会话全部失效
+            token, ttl = auth_mod.issue_session(user)
+            self.send_json({"ok": True},
+                           headers=self._set_session_cookie(token, ttl))
+            return
+
         # V-02：四个 vault 接口一律在 _deny 之后处理（此前在鉴权前，可免凭据爆破/劫持）
         if path == "/api/vault/unlock":
             body = self.read_json()

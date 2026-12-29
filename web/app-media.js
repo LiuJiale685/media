@@ -561,13 +561,71 @@ async function initUserBadge(){
     if(!d.authenticated) return;
     if(d.no_auth){ box.innerHTML = `<b>${escapeHtml(d.user)}</b>`; return; }
     box.innerHTML = `<b>${escapeHtml(d.user)}</b> · ` +
+      `<a href="#" id="btnLoginPasswd">修改密码</a> · ` +
       `<a href="#" id="btnLogout">退出登录</a>`;
+    $("btnLoginPasswd").onclick = ev => { ev.preventDefault(); changeLoginPasswordDialog(); };
     $("btnLogout").onclick = ev => { ev.preventDefault(); logout(); };
   } catch(e){}
 }
 if(document.readyState === "loading")
   document.addEventListener("DOMContentLoaded", initUserBadge);
 else initUserBadge();
+
+/* 修改登录密码（当前账号；改密后其它端的登录会话失效） */
+async function changeLoginPassword(oldPwd, newPwd){
+  const r = await fetch("/api/auth/password", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({old_password: oldPwd, new_password: newPwd})});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "修改密码失败");
+  return d;
+}
+
+function changeLoginPasswordDialog(){
+  const mask = document.createElement("div");
+  mask.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center";
+  mask.innerHTML = `
+    <div class="login-card" style="margin:0">
+      <div class="login-logo">修改登录密码</div>
+      <p class="login-tip">修改后其它设备上的登录会话将失效，当前页面保持登录。</p>
+      <form id="lpForm" autocomplete="off">
+        <div class="field"><label for="lpOld">旧密码</label>
+          <input id="lpOld" type="password" autocomplete="current-password" required autofocus></div>
+        <div class="field"><label for="lpNew">新密码（至少 8 位）</label>
+          <input id="lpNew" type="password" autocomplete="new-password" required></div>
+        <div class="field"><label for="lpNew2">再输一遍新密码</label>
+          <input id="lpNew2" type="password" autocomplete="new-password" required></div>
+        <button class="primary login-submit" type="submit">修改密码</button>
+      </form>
+      <div class="login-err" id="lpErr"></div>
+      <div style="text-align:right;margin-top:8px">
+        <button class="ghost" id="lpCancel" style="padding:6px 14px">取消</button></div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector("#lpCancel").onclick = () => mask.remove();
+  mask.querySelector("#lpForm").onsubmit = async ev => {
+    ev.preventDefault();
+    const err = mask.querySelector("#lpErr");
+    const fail = msg => { err.textContent = msg; err.classList.add("show"); };
+    const pOld = mask.querySelector("#lpOld").value;
+    const p1 = mask.querySelector("#lpNew").value;
+    const p2 = mask.querySelector("#lpNew2").value;
+    if(p1.length < 8){ fail("密码至少 8 位"); return; }
+    if(new Set(p1).size < 4){ fail("密码过于简单（字符种类太少）"); return; }
+    if(p1 !== p2){ fail("两次输入不一致"); return; }
+    if(p1 === pOld){ fail("新密码不能与旧密码相同"); return; }
+    const btn = mask.querySelector("button[type=submit]");
+    btn.disabled = true;
+    try{
+      await changeLoginPassword(pOld, p1);
+      mask.remove();
+      toast("登录密码已修改");
+    }catch(e){
+      fail(e.message);
+      btn.disabled = false;
+    }
+  };
+}
 
 /* ===================== 媒体库（媒体端独占管理） ===================== */
 async function fetchLibraries(){

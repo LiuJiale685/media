@@ -36,6 +36,7 @@ class ApiSession:
         self._tls = threading.local()
         self._cookie_gen = 0          # 登录态变化时自增，下载会话据此重建
         self.user: str | None = None
+        self.no_auth = False          # 服务端处于免鉴权模式
         # requests.Session 不是线程安全的；界面里会多线程拉数据，统一串行化
         self._lock = threading.RLock()
 
@@ -113,6 +114,7 @@ class ApiSession:
         data = self.post("/api/auth/login", {"username": username,
                                              "password": password, "code": code})
         self.user = str(data.get("user") or username)
+        self.no_auth = False
         self._cookie_gen += 1
         return self.user
 
@@ -123,6 +125,14 @@ class ApiSession:
             self.http.cookies.clear()
             self.user = None
             self._cookie_gen += 1
+
+    def change_password(self, old_password: str, new_password: str) -> dict:
+        """修改当前登录账号的口令；成功后服务端会换发当前端的会话 Cookie。"""
+        data = self.post("/api/auth/password",
+                         {"old_password": old_password,
+                          "new_password": new_password})
+        self._cookie_gen += 1
+        return data
 
     # -- 保险箱 ------------------------------------------------------------ #
     def vault_status(self, library_id: str | None = None) -> dict:

@@ -161,6 +161,88 @@ class UnlockDialog(_BaseDialog):
         run_async(work, on_ok=ok, on_err=self._fail)
 
 
+class ChangeLoginPasswordDialog(_BaseDialog):
+    """修改当前登录账号的密码（不换 TOTP 密钥；改后其它端会话失效）。"""
+    ok_text = "修改密码"
+
+    def __init__(self, session: ApiSession, parent=None):
+        super().__init__(session, parent)
+        self.setWindowTitle("修改登录密码")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 20)
+        root.setSpacing(12)
+
+        title = QLabel(f"修改登录密码（{session.user or '当前账号'}）")
+        title.setObjectName("Title")
+        root.addWidget(title)
+        hint = QLabel("手机验证器（TOTP）保持不变；修改后其它设备上的登录会话将失效。")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        self.old = QLineEdit()
+        self.old.setPlaceholderText("旧密码")
+        self.old.setEchoMode(QLineEdit.Password)
+        self.new1 = QLineEdit()
+        self.new1.setPlaceholderText("新密码（至少 8 位）")
+        self.new1.setEchoMode(QLineEdit.Password)
+        self.new2 = QLineEdit()
+        self.new2.setPlaceholderText("再输一遍新密码")
+        self.new2.setEchoMode(QLineEdit.Password)
+        for w in (self.old, self.new1, self.new2):
+            root.addWidget(w)
+
+        self.err = QLabel("")
+        self.err.setStyleSheet("color:#ff7a7a")
+        self.err.setWordWrap(True)
+        root.addWidget(self.err)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        self.ok_btn = QPushButton(self.ok_text)
+        self.ok_btn.setObjectName("Primary")
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(self.submit)
+        row.addWidget(cancel)
+        row.addWidget(self.ok_btn)
+        root.addLayout(row)
+
+        self.new2.returnPressed.connect(self.submit)
+        QTimer.singleShot(80, self.old.setFocus)
+
+    def submit(self) -> None:
+        old_pw = self.old.text()
+        new_pw = self.new1.text()
+        if not old_pw:
+            self.err.setText("请输入旧密码")
+            return
+        if len(new_pw) < 8:
+            self.err.setText("密码至少 8 位")
+            return
+        if len(set(new_pw)) < 4:
+            self.err.setText("密码过于简单（字符种类太少）")
+            return
+        if new_pw == old_pw:
+            self.err.setText("新密码不能与旧密码相同")
+            return
+        if new_pw != self.new2.text():
+            self.err.setText("两次输入不一致")
+            return
+        self._busy(True)
+
+        def work():
+            return self.session.change_password(old_pw, new_pw)
+
+        def ok(_data):
+            for w in (self.old, self.new1, self.new2):
+                w.clear()
+            self.accept()
+
+        run_async(work, on_ok=ok, on_err=self._fail)
+
+
 class ChangePasswordDialog(_BaseDialog):
     """V-27 A 档：修改保险箱密码（只重写 vault.header，不重加密媒体）。"""
     ok_text = "修改密码"

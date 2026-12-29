@@ -20,8 +20,8 @@ from client.async_util import run_async
 from client.browse import PER_PAGE, BrowseView
 from client.images import ImageService
 from client.immersive import ImmersiveView
-from client.login import (ChangePasswordDialog, LoginDialog, UnlockDialog,
-                          show_connection_error)
+from client.login import (ChangeLoginPasswordDialog, ChangePasswordDialog,
+                          LoginDialog, UnlockDialog, show_connection_error)
 from client.theme import apply_theme
 
 VAULT_POLL_MS = 5000
@@ -80,6 +80,12 @@ class ClientWindow(QMainWindow):
         self.passwd_btn.clicked.connect(self.prompt_change_password)
         self.passwd_btn.setVisible(False)
         tl.addWidget(self.passwd_btn)
+        # 修改登录账号密码（当前登录用户）
+        self.login_passwd_btn = QPushButton("改登录密码")
+        self.login_passwd_btn.setToolTip("修改当前登录账号的密码（不换 TOTP 密钥）")
+        self.login_passwd_btn.clicked.connect(self.prompt_change_login_password)
+        self.login_passwd_btn.setVisible(False)
+        tl.addWidget(self.login_passwd_btn)
         root.addWidget(self.topbar)
 
         self.stack = QStackedWidget()
@@ -285,6 +291,22 @@ class ClientWindow(QMainWindow):
 
         run_async(work, on_ok=ok, on_err=self._on_error)
 
+    def start(self) -> None:
+        self.user_label.setText(f"当前用户：{self.session.user or '—'}")
+        self.login_passwd_btn.setVisible(bool(self.session.user)
+                                         and not self.session.no_auth)
+        self.show()
+        self.after_login()
+
+    def prompt_change_login_password(self) -> None:
+        """修改当前登录账号的密码（不换 TOTP 密钥；其它端会话失效）。"""
+        dlg = ChangeLoginPasswordDialog(self.session, self)
+        if dlg.exec() == ChangeLoginPasswordDialog.Accepted:
+            QMessageBox.information(
+                self, "密码已修改",
+                "登录密码已修改，手机验证器（TOTP）保持不变。\n"
+                "其它设备上的登录会话已失效，当前客户端保持登录。")
+
     def prompt_change_password(self) -> None:
         """V-27 A 档：修改保险箱密码对话框（需该库已解锁）。"""
         libs = [{"id": lid, "name": self._vault_names.get(lid) or lid}
@@ -345,6 +367,8 @@ class ClientWindow(QMainWindow):
         dlg = LoginDialog(self.session, self)
         if dlg.exec() == LoginDialog.Accepted:
             self.user_label.setText(f"当前用户：{self.session.user or '—'}")
+            self.login_passwd_btn.setVisible(bool(self.session.user)
+                                             and not self.session.no_auth)
             self.after_login()
         else:
             self.close()
@@ -368,6 +392,7 @@ def main() -> int:
     try:
         info = session.session_info()
         authenticated = bool(info.get("authenticated")) or bool(info.get("no_auth"))
+        session.no_auth = bool(info.get("no_auth"))
         if authenticated:
             session.user = info.get("user")
     except ApiError as exc:

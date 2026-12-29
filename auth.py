@@ -4,8 +4,9 @@
 - 口令：PBKDF2-HMAC-SHA256 + 随机盐，只存派生值，永不落明文。
 - 双因素：RFC 6238 TOTP（HMAC-SHA1，30 秒步长，6 位），密钥 base32 存盘；
   校验放行前后各 1 个步长容忍时钟漂移，且同一步长只能用一次（防重放）。
-- 会话：无状态签名 Cookie「用户名.到期时间.HMAC」，密钥存 auth.json，
-  服务重启不掉登录；Cookie 为 HttpOnly + SameSite=Strict。
+- 会话：无状态签名 Cookie「用户名.到期时间.会话版本.HMAC」，密钥存 auth.json，
+  服务重启不掉登录；Cookie 为 HttpOnly + SameSite=Strict。改密码会递增用户的
+  会话版本，使其它端的旧 Cookie 全部失效。
 - 账号数据存同目录 auth.json（已被 .gitignore 排除，切勿提交）。
 
 命令行入口在 media_service.py：--set-user / --del-user / --list-users。
@@ -180,12 +181,17 @@ def _sign(secret: str, payload: str) -> str:
                     hashlib.sha256).hexdigest()
 
 
+def _session_ver(user: dict | None) -> int:
+    return int((user or {}).get("session_ver") or 0)
+
+
 def issue_session(username: str, ttl: int | None = None) -> tuple[str, int]:
     """签发会话令牌，返回 (Cookie 值, 有效秒数)。"""
     data = _read()
     ttl = int(data.get("session_ttl") or SESSION_TTL)
     expires = int(time.time()) + ttl
-    payload = f"{username}.{expires}"
+    ver = _session_ver((data.get("users") or {}).get(username))
+    payload = f"{username}.{expires}.{ver}"
     return f"{payload}.{_sign(_session_secret(data), payload)}", ttl
 
 
@@ -194,15 +200,18 @@ def verify_session(token: str | None) -> str | None:
     if not token:
         return None
     parts = token.split(".")
-    if len(parts) != 3:
+    if len(parts) != 4:
         return None
-    username, expires, sig = parts
+    username, expires, ver, sig = parts
     if not expires.isdigit() or int(expires) < time.time():
         return None
     data = _read()
-    if username not in (data.get("users") or {}):
+    user = (data.get("users") or {}).get(username)
+    if user is None:
         return None
-    expected = _sign(_session_secret(data), f"{username}.{expires}")
+    if ver != str(_session_ver(user)):
+        return None          # 改过密码：旧会话版本已失效
+    expected = _sign(_session_secret(data), f"{username}.{expires}.{ver}")
     if not hmac.compare_digest(sig, expected):
         return None
     return username
@@ -273,16 +282,51 @@ def create_user(username: str, password: str, secret: str | None = None) -> str:
     salt, digest = hash_password(password)
     secret = secret or new_totp_secret()
     data = _read()
-    data.setdefault("users", {})[username] = {
+    user_map = data.setdefault("users", {})
+    prev_ver = _session_ver(user_map.get(username))
+    user_map[username] = {
         "salt": salt,
         "hash": digest,
         "totp_secret": secret,
         "totp_step": 0,
+        "session_ver": prev_ver + 1,     # 重置账号使旧会话失效
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "last_login": "",
     }
     _write(data)
     return secret
+
+
+def change_password(username: str, old_password: str, new_password: str,
+                    source: str = "") -> tuple[bool, str, int]:
+    """修改登录口令（不换 TOTP 密钥，递增会话版本使其它端 Cookie 失效）。
+
+    返回 (是否成功, 失败原因, 建议的 HTTP 状态码)。
+    """
+    with _lock:
+        remain = _locked(source)
+        if remain:
+            return False, f"尝试过于频繁，请 {remain} 秒后再试", 429
+        data = _read()
+        user = (data.get("users") or {}).get(username or "")
+        if user is None:
+            return False, "账号不存在", 401
+        if not verify_password(old_password or "", user.get("salt", ""),
+                               user.get("hash", "")):
+            _note_fail(source)
+            return False, "旧密码错误", 401
+        err = check_password_strength(new_password)
+        if err:
+            return False, err, 400
+        if verify_password(new_password, user.get("salt", ""), user.get("hash", "")):
+            return False, "新密码不能与旧密码相同", 400
+        salt, digest = hash_password(new_password)
+        user["salt"] = salt
+        user["hash"] = digest
+        user["session_ver"] = _session_ver(user) + 1
+        _write(data)
+        _clear_fail(source)
+        return True, "", 200
 
 
 def delete_user(username: str) -> bool:
