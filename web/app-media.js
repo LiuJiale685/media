@@ -66,7 +66,26 @@ async function lockVault(libraryId){
   const r = await fetch("/api/vault/lock", {method:"POST",
     headers:{"Content-Type":"application/json"},
     body: JSON.stringify({library_id: libraryId || null})});
-  return r.json();
+  const d = await r.json();
+  if(d && d.ok) purgeLockedMedia();
+  return d;
+}
+
+/* V-12：锁定后回收浏览器内存中的明文媒体（清 src / 清播放器状态 / 打断 bfcache） */
+function purgeLockedMedia(){
+  try{
+    document.querySelectorAll("video,img").forEach(el => {
+      el.removeAttribute("src");
+      try{ el.load && el.load(); }catch(_e){}
+    });
+    if(typeof viewer !== "undefined" && viewer.state){
+      viewer.state.items = [];
+      viewer.state.index = 0;
+    }
+    if(!location.pathname.endsWith("/viewer.html") || !location.search.includes("locked=1")){
+      location.replace("/viewer.html?locked=1");
+    }
+  }catch(_e){}
 }
 
 /* ===================== 就地加密（网页入口） ===================== */
@@ -84,7 +103,7 @@ async function startSeal(libraryId, password, forceOutsideLinks){
   const r = await fetch("/api/vault/seal/start", {method:"POST",
     headers:{"Content-Type":"application/json"},
     body: JSON.stringify({library_id: libraryId || null, password,
-      force_outside_links: !!forceOutsideLinks})});
+      confirm: "SEAL", force_outside_links: !!forceOutsideLinks})});
   const d = await r.json();
   if(!d.ok) throw new Error(d.error || "启动加密失败");
   return d;
@@ -224,7 +243,7 @@ async function openSealDialog(libraryId){
       ${probHtml}${linkHtml}${forceHtml}${exempt}
       <div style="font-size:12px;color:#9ad7b3;margin-top:6px" id="sealReady"></div>
       <form id="sealForm" autocomplete="off" style="margin-top:12px">
-        <div class="field"><label for="sealPwd">加密密码（至少 8 位，忘记无法找回）</label>
+        <div class="field"><label for="sealPwd">加密密码（至少 12 位且含 3 类字符：小写/大写/数字/符号，忘记无法找回）</label>
           <input id="sealPwd" type="password" autocomplete="new-password" required></div>
         <div class="field"><label for="sealPwd2">再输一遍确认</label>
           <input id="sealPwd2" type="password" autocomplete="new-password" required></div>
@@ -290,7 +309,9 @@ async function openSealDialog(libraryId){
     const p2 = mask.querySelector("#sealPwd2").value;
     const err = mask.querySelector("#sealErr");
     const fail = msg => { err.textContent = msg; err.classList.add("show"); };
-    if(p1.length < 8){ fail("密码至少 8 个字符"); return; }
+    if(p1.length < 12){ fail("保险箱密码至少 12 位"); return; }
+    const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter(re => re.test(p1)).length;
+    if(classes < 3){ fail("保险箱密码需至少包含 3 类字符（小写/大写/数字/符号）"); return; }
     if(p1 !== p2){ fail("两次输入不一致"); return; }
     err.textContent = ""; err.classList.remove("show");
     const force = !!(forceBox && forceBox.checked);
@@ -429,7 +450,8 @@ async function refreshVaultBadge(){
   box.innerHTML = locked
     ? `<span style="color:#e0b24a">🔒 保险箱已锁定 ${locked}/${vaulted.length}</span> ` +
       `<a href="#" id="btnVaultUnlock">解锁</a>`
-    : `<span>🔓 保险箱已解锁</span> <a href="#" id="btnVaultLock">锁定</a>`;
+    : `<span>🔓 保险箱已解锁</span> <a href="#" id="btnVaultLock">锁定</a> ` +
+      `<a href="#" id="btnVaultPasswd">修改密码</a>`;
   const btn = $("btnVaultUnlock") || $("btnVaultLock");
   if(btn) btn.onclick = async ev => {
     ev.preventDefault();
@@ -442,6 +464,80 @@ async function refreshVaultBadge(){
       refreshVaultBadge();
     }
   };
+  const pwBtn = $("btnVaultPasswd");
+  if(pwBtn) pwBtn.onclick = ev => { ev.preventDefault(); changeVaultPasswordDialog(); };
+}
+
+/* ===================== V-27：修改保险箱密码（A 档） ===================== */
+async function changeVaultPassword(libraryId, oldPwd, newPwd){
+  const r = await fetch("/api/vault/password", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({library_id: libraryId || null,
+      old_password: oldPwd, new_password: newPwd})});
+  const d = await r.json();
+  if(!d.ok) throw new Error(d.error || "修改密码失败");
+  return d;
+}
+
+function changeVaultPasswordDialog(){
+  fetchVaultStatus().then(st => {
+    if(!st || !st.supported) return;
+    const unlocked = (st.libraries || []).filter(l => l.vaulted && !l.locked);
+    if(!unlocked.length){ toast("保险箱处于锁定状态，请先解锁"); return; }
+    const defId = unlocked[0] && unlocked[0].id;
+    const mask = document.createElement("div");
+    mask.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center";
+    const selHtml = unlocked.length > 1
+      ? `<div class="field"><label for="cpLib">加密库</label>
+           <select id="cpLib" style="width:100%">${unlocked.map(l =>
+             `<option value="${escapeHtml(l.id)}"${l.id === defId ? " selected" : ""}>` +
+             `${escapeHtml(l.name || l.id)}</option>`).join("")}</select></div>`
+      : "";
+    mask.innerHTML = `
+      <div class="login-card" style="margin:0">
+        <div class="login-logo">修改保险箱密码</div>
+        <p class="login-tip">只重写 vault.header，不重加密媒体与 B 库（A 档）。</p>
+        <form id="cpForm" autocomplete="off">
+          ${selHtml}
+          <div class="field"><label for="cpOld">旧密码</label>
+            <input id="cpOld" type="password" autocomplete="current-password" required autofocus></div>
+          <div class="field"><label for="cpNew">新密码（至少 12 位且含 3 类字符）</label>
+            <input id="cpNew" type="password" autocomplete="new-password" required></div>
+          <div class="field"><label for="cpNew2">再输一遍新密码</label>
+            <input id="cpNew2" type="password" autocomplete="new-password" required></div>
+          <button class="primary login-submit" type="submit">修改密码</button>
+        </form>
+        <div class="login-err" id="cpErr"></div>
+        <div style="text-align:right;margin-top:8px">
+          <button class="ghost" id="cpCancel" style="padding:6px 14px">取消</button></div>
+      </div>`;
+    document.body.appendChild(mask);
+    mask.querySelector("#cpCancel").onclick = () => mask.remove();
+    mask.querySelector("#cpForm").onsubmit = async ev => {
+      ev.preventDefault();
+      const err = mask.querySelector("#cpErr");
+      const fail = msg => { err.textContent = msg; err.classList.add("show"); };
+      const pOld = mask.querySelector("#cpOld").value;
+      const p1 = mask.querySelector("#cpNew").value;
+      const p2 = mask.querySelector("#cpNew2").value;
+      if(p1.length < 12){ fail("保险箱密码至少 12 位"); return; }
+      const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter(re => re.test(p1)).length;
+      if(classes < 3){ fail("保险箱密码需至少包含 3 类字符（小写/大写/数字/符号）"); return; }
+      if(p1 !== p2){ fail("两次输入不一致"); return; }
+      const sel = mask.querySelector("#cpLib");
+      const lid = sel ? sel.value : defId;
+      const btn = mask.querySelector("button[type=submit]");
+      btn.disabled = true;
+      try{
+        const d = await changeVaultPassword(lid, pOld, p1);
+        mask.remove();
+        alert((d && d.notice) || "密码已修改成功");
+      }catch(e){
+        fail(e.message);
+        btn.disabled = false;
+      }
+    };
+  });
 }
 
 /* 侧边栏显示锁定状态 + 手动锁定按钮（加密库才有）。 */
@@ -549,6 +645,39 @@ function startPolling(cb, interval=1500){
   const id = setInterval(tick, interval);
   return ()=>clearInterval(id);
 }
+
+/* ===================== V-26：播放期 keepalive ===================== */
+/* 仅当页面里有正在播放（未暂停）的 video/audio 时，每 25s 报一次心跳，
+ * 防止空闲自动锁定把正在看的片子打断；暂停/结束时心跳自然停止。 */
+let _kaLast = 0, _kaPlaying = false;
+function _anyMediaPlaying(){
+  const els = document.querySelectorAll("video,audio");
+  for(const el of els){ if(!el.paused && !el.ended && el.readyState > 2) return true; }
+  return false;
+}
+async function _sendKeepalive(){
+  const lib = (typeof viewer !== "undefined" && viewer.state && viewer.state.library) || null;
+  try{
+    await fetch("/api/vault/keepalive", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({library_id: (lib && lib !== "all") ? lib : null})});
+  }catch(_e){}
+}
+function _kaTick(){
+  const playing = _anyMediaPlaying();
+  _kaPlaying = playing;
+  const now = Date.now();
+  if(playing && now - _kaLast >= 25000){
+    _kaLast = now;
+    _sendKeepalive();
+  }
+}
+document.addEventListener("timeupdate", _kaTick, true);
+document.addEventListener("play", ()=>{ _kaLast = 0; _kaTick(); }, true);
+document.addEventListener("pause", _kaTick, true);
+document.addEventListener("ended", _kaTick, true);
+window.addEventListener("beforeunload", ()=>{ if(_kaPlaying) _sendKeepalive(); });
+setInterval(_kaTick, 15000);
 
 /* 媒体端侧边栏：归档/还原/视觉判重/导入等后台任务状态 + 在线库数（无下载字段）。 */
 function renderSidebarLive(st){

@@ -136,6 +136,19 @@ class ApiSession:
     def vault_lock(self, library_id: str | None) -> None:
         self.post("/api/vault/lock", {"library_id": library_id})
 
+    def vault_keepalive(self, library_id: str | None = None) -> dict:
+        """V-26：播放期心跳（防止空闲自动锁定打断正在播放的媒体）。"""
+        return self.post("/api/vault/keepalive",
+                         {"library_id": library_id}) or {"ok": True}
+
+    def vault_change_password(self, library_id: str | None, old_password: str,
+                              new_password: str) -> dict:
+        """V-27 A 档：修改保险箱密码（只重写 vault.header）。"""
+        return self.post("/api/vault/password",
+                         {"library_id": library_id,
+                          "old_password": old_password,
+                          "new_password": new_password})
+
     # -- 浏览数据 ---------------------------------------------------------- #
     def libraries(self) -> dict:
         return self.get("/api/libraries")

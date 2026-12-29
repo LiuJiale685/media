@@ -8,6 +8,8 @@
     python vault_migrate.py status <库根>                # 查看 vault.state 与迁移进度
     python vault_migrate.py rollback-report <库根>       # 可反向解密的 COMMITTED 清单
     python vault_migrate.py rollback <库根>              # 反向解密回明文（不可逆，需二次确认）
+    python vault_migrate.py passwd <库根>                # 修改保险箱密码（V-27 A 档，不重加密）
+    python vault_migrate.py reseal <库根>                # 巡检并重新加密库内非豁免明文文件
 
 迁移前置（Runbook 步骤 1）：必须先停媒体服务与下载端 ingest。
 """
@@ -24,7 +26,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from vault import migrate as vm
+from vault import runtime as vm_runtime
 from vault.encrypted_io import EncryptedFileReader
+from vault.policy import check_vault_password
 from vault.vaultstore import VaultStore
 
 
@@ -79,8 +83,9 @@ def cmd_run(args) -> None:
     store = VaultStore(root)
     if not store.exists:
         pw = _read_password(args)
-        if len(pw) < 8:
-            raise SystemExit("错误: 密码至少 8 个字符（迁移不设上限，越长越好）")
+        err = check_vault_password(pw)
+        if err:
+            raise SystemExit(f"错误: {err}")
         if not args.password_stdin:  # 交互模式才做二次确认（stdin 管道无 EOF 重试能力）
             pw2 = getpass.getpass("再输一遍确认: ").encode("utf-8")
             if pw != pw2:
@@ -129,8 +134,8 @@ def cmd_run(args) -> None:
     print(f"  最终校验: {'通过' if v.get('ok') else '失败'}"
           f"（{v.get('mode')}：比对 {v.get('checked_files')}/{v.get('total_files')} 行）")
     print(f"  vault.state = {store.state}")
-    print("回滚口径: COMMITTED 清单见 .vault/migration/migration.sqlite；"
-          "B 库明文备份在 .vault/migration/backup/media.sqlite.bak")
+    print("回滚口径: COMMITTED 清单见 .vault/migration/migration.sqlite（SQLCipher 加密）；"
+          "B 库兜底快照在 .vault/migration/backup/media.sqlite.bak.enc（加密）")
     print("回滚执行: python vault_migrate.py rollback <库根>")
 
     if args.prune:
@@ -138,32 +143,28 @@ def cmd_run(args) -> None:
 
 
 def _prune_migration_files(mig: "vm.Migration", stats: dict) -> None:
-    """观察期结束后的清理：删迁移账本与明文备份（方案 §6 第 12 步）。
+    """观察期结束后的清理：删迁移残留（方案 §6 第 12 步，V-05 抽到公共函数）。
 
     只删「已确认成功」的东西：没有 vault.state=READY 或存在未提交组时一律拒绝。
     明文 B 库备份是最后一道数据兜底，删掉前必须确认它已被别处覆盖。
     """
-    if mig.store.state != vm.STATE_READY:
-        raise SystemExit("错误: vault.state 不是 READY，拒绝清理迁移残留")
-    conn = sqlite3.connect(str(mig.mig_db))
-    left = conn.execute(
-        "SELECT COUNT(*) FROM groups WHERE state!='COMMITTED'").fetchone()[0]
-    conn.close()
-    if left:
-        raise SystemExit(f"错误: 仍有 {left} 个未提交组，拒绝清理")
-    backup = mig.mig_dir / "backup" / "media.sqlite.bak"
-    if backup.is_file():
-        backup.unlink()
-        print(f"已删除明文 B 库备份: {backup}")
-    print(f"迁移账本保留在 {mig.mig_db}（回滚已不可用；确认后再手工删除整个 "
-          f"{mig.mig_dir}）")
+    try:
+        result = vm.prune_migration_artifacts(mig.store)
+    except vm.MigrationError as exc:
+        raise SystemExit(f"错误: {exc}")
+    for p in result["removed"]:
+        print(f"已删除明文遗留: {p}")
+    if result["kept_enc_snapshot"]:
+        print("保留加密 B 库快照 backup/media.sqlite.bak.enc（观察窗兜底）")
+    print(f"迁移账本（SQLCipher 加密）保留在 {mig.mig_db}；"
+          f"确认不再回滚后可手工删除整个 {mig.mig_dir}")
 
 
 def cmd_verify(args) -> None:
     root = Path(args.root)
     store = _open_unlocked(root, args)
     mig = vm.Migration(root, store)
-    conn = sqlite3.connect(str(mig.mig_db))
+    conn = vm._connect_ledger(mig.mig_db, store.mig_key_hex())
     result = mig.final_verify(conn,
                               sample_percent=args.verify_sample,
                               recent=args.verify_recent)
@@ -186,7 +187,13 @@ def cmd_status(args) -> None:
     print(f"vault.state: {store.state}")
     mig = root / ".vault" / "migration" / "migration.sqlite"
     if mig.is_file():
-        conn = sqlite3.connect(str(mig))
+        enc = not vm._ledger_is_plain(mig)
+        print(f"  迁移账本: {'SQLCipher 加密' if enc else '明文（旧版）'}")
+        if enc:
+            if store.exists:
+                print("  （加密账本明细需先解锁查看：vault_migrate.py rollback-report）")
+            return
+        conn = vm._connect_ledger(mig, None)
         for state, n in conn.execute(
                 "SELECT state, COUNT(*) FROM groups GROUP BY state"):
             print(f"  对象组 {state}: {n}")
@@ -199,14 +206,18 @@ def cmd_status(args) -> None:
 
 
 def cmd_rollback_report(args) -> None:
-    report = vm.rollback_report(Path(args.root))
+    root = Path(args.root)
+    store = VaultStore(root)
+    if store.exists and not args.password_stdin and sys.stdin.isatty():
+        store.unlock(_read_password(args))
+    report = vm.rollback_report(root, store if store.unlocked else None)
     print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
 
 
 def cmd_rollback(args) -> None:
     root = Path(args.root)
     store = _open_unlocked(root, args)
-    report = vm.rollback_report(root)
+    report = vm.rollback_report(root, store)
     if not report.get("available"):
         raise SystemExit("没有迁移记录，无法回滚")
     n_groups = len(report["groups"])
@@ -226,17 +237,85 @@ def cmd_rollback(args) -> None:
     print()
     print(f"回滚完成：对象组 {stats['groups_restored']}、缩略图 "
           f"{stats['thumbs_restored']}、B 库 {'已还原' if stats['db_restored'] else '未变更'}")
+    if stats.get("stripped"):
+        print("已剥离明文遗留: " + "、".join(stats["stripped"]))
+    if stats.get("kept"):
+        print("已保留（密文）: " + "、".join(stats["kept"]))
     if stats.get("vault_archived_to"):
         print(f".vault 已归档到: {stats['vault_archived_to']}")
     else:
         print(".vault 保留（--keep-vault）")
 
 
+def cmd_passwd(args) -> None:
+    """V-27 A 档：修改保险箱密码（只重写 vault.header，不重加密媒体）。
+
+    旧口令不校验强度；新口令走 check_vault_password 并二次确认（交互模式）。
+    """
+    root = Path(args.root)
+    store = VaultStore(root)
+    if not store.exists:
+        raise SystemExit(f"错误: {root} 下没有 .vault/vault.header。")
+    old = _read_password(args)
+    if args.password_stdin:
+        new = sys.stdin.readline().rstrip("\r\n").encode("utf-8")
+    else:
+        new = getpass.getpass("新保险箱密码: ").encode("utf-8")
+    err = check_vault_password(new)
+    if err:
+        raise SystemExit(f"错误: {err}")
+    if not args.password_stdin:
+        confirm = getpass.getpass("再输一遍新密码: ").encode("utf-8")
+        if new != confirm:
+            raise SystemExit("错误: 两次输入不一致")
+    try:
+        store.change_password(old, new)
+    except Exception as exc:
+        raise SystemExit(f"错误: {exc}")
+    print("密码已修改（A 档：只重写 vault.header，媒体与 B 库未变动）。")
+    print("请用新的 .vault/vault.header 替换所有异地备份的旧 header；"
+          "旧 header 配旧密码仍可解开该库。")
+
+
+def cmd_reseal(args) -> None:
+    """V-08：巡检加密库内非豁免明文文件并重新加密（停服务后执行）。"""
+    root = Path(args.root)
+    dry_run = getattr(args, "dry_run", False)
+    store = None if dry_run else _open_unlocked(root, args)
+    from vault.format import looks_like_vault_file
+    media_dir = root / "media"
+    targets: list[Path] = []
+    if media_dir.is_dir():
+        for p in media_dir.rglob("*"):
+            if p.is_file() and not vm_runtime.is_exempt(p) and not looks_like_vault_file(p):
+                targets.append(p)
+    if not targets:
+        print("巡检通过：加密库内无明文残留")
+        return
+    if dry_run:
+        print(f"巡检发现 {len(targets)} 个非豁免明文文件（--dry-run，仅列出）：")
+        for p in targets:
+            print(f"  {p}")
+        return
+    print(f"发现 {len(targets)} 个非豁免明文文件，开始重新加密…")
+    done = 0
+    for p in targets:
+        try:
+            vm_runtime.seal_inplace(p, store)
+            done += 1
+        except Exception as exc:
+            print(f"  失败 {p}: {exc}")
+    print(f"重新加密完成：{done}/{len(targets)}")
+    if done != len(targets):
+        raise SystemExit(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["preflight", "run", "verify", "status",
-                                        "rollback-report", "rollback"])
+                                        "rollback-report", "rollback", "reseal",
+                                        "passwd"])
     ap.add_argument("root", help="库根目录（如 H:\\Sky Mirror\\test）")
     ap.add_argument("--password-stdin", action="store_true",
                     help="从 stdin 读密码（自动化用；终端交互默认 getpass）")
@@ -252,13 +331,16 @@ def main() -> None:
                     help="rollback 后保留 .vault 目录（默认改名归档）")
     ap.add_argument("--force-outside-links", action="store_true",
                     help="库外硬链接不阻塞，只加密库内路径（库外那条仍是明文）")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="reseal 只列出非豁免明文文件，不改数据")
     args = ap.parse_args()
     if args.command in ("run", "verify") and args.verify_recent == 0 \
             and args.verify_sample < 100:
         args.verify_recent = 100  # 抽样时默认覆盖最近 100 条
     {"preflight": cmd_preflight, "run": cmd_run, "verify": cmd_verify,
      "status": cmd_status, "rollback-report": cmd_rollback_report,
-     "rollback": cmd_rollback}[args.command](args)
+     "rollback": cmd_rollback, "reseal": cmd_reseal,
+     "passwd": cmd_passwd}[args.command](args)
 
 
 if __name__ == "__main__":

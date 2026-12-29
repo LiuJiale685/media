@@ -48,6 +48,9 @@ class MpvController(QObject):
         self._pipe_path = ""
         self._conf_path = ""
         self._embedded = True
+        # V-26：最新播放状态（time-pos/paused 事件驱动，心跳判定是否真的在播）
+        self._paused = True
+        self._last_pos: float | None = None
 
     # -- 生命周期 ---------------------------------------------------------- #
     def available(self) -> bool:
@@ -55,6 +58,12 @@ class MpvController(QObject):
 
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def is_playing(self) -> bool:
+        """V-26：是否真的在播（mpv 在跑、未暂停、且最近有 time-pos 推进）。"""
+        if not self.running() or self._paused:
+            return False
+        return self._last_pos is not None
 
     def start(self, *, hwnd: int | None = None, cookie: str = "",
               hwdec: str = "auto", mute: bool = True, volume: int = 80) -> bool:
@@ -107,6 +116,8 @@ class MpvController(QObject):
         return True
 
     def stop(self) -> None:
+        self._last_pos = None   # V-26
+        self._paused = True
         proc, self.proc = self.proc, None
         if proc is not None and proc.poll() is None:
             try:
@@ -222,14 +233,19 @@ class MpvController(QObject):
             name = msg.get("name")
             data = msg.get("data")
             if name == "time-pos" and isinstance(data, (int, float)):
+                self._last_pos = float(data)
                 self.time_pos.emit(float(data))
             elif name == "duration" and isinstance(data, (int, float)):
                 self.duration.emit(float(data))
             elif name == "pause" and isinstance(data, bool):
+                self._paused = data
+                if data:
+                    self._last_pos = None
                 self.paused.emit(data)
         elif event == "file-loaded":
             self.file_loaded.emit()
         elif event == "end-file":
+            self._last_pos = None   # V-26：播完/停止后不再视为在播
             # eof 是正常播完；stop/quit 不算连播结束
             if msg.get("reason") == "eof":
                 self.ended.emit()
@@ -271,3 +287,4 @@ class MpvController(QObject):
 
     def stop_playback(self) -> None:
         self._command("stop")
+        self._last_pos = None   # V-26：已停播，心跳据此判为未播放

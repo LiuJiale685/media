@@ -93,6 +93,64 @@ def _norm(rel: str) -> str:
     return rel.replace("\\", "/").strip("/").lower()
 
 
+# --------------------------------------------------------------------------- #
+# V-22：迁移账本 migration.sqlite 使用 SQLCipher 加密（旧明文账本仍可读）
+# --------------------------------------------------------------------------- #
+_MIG_MAGIC = b"SQLite format 3\x00"
+
+
+def _ledger_is_plain(path: Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(len(_MIG_MAGIC))
+    except OSError:
+        return False
+    return head == _MIG_MAGIC
+
+
+def _connect_ledger(path: Path, key_hex: str | None):
+    """按文件头打开迁移账本：明文旧账本走 sqlite3，新账本走 SQLCipher。"""
+    if _ledger_is_plain(Path(path)) or not key_hex:
+        conn = sqlite3.connect(str(path))
+        return conn
+    from sqlcipher3 import dbapi2 as sc
+    conn = sc.connect(str(path))
+    try:
+        conn.execute(f"PRAGMA key = \"x'{key_hex}'\"")
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _encrypt_plain_ledger(path: Path, key_hex: str) -> None:
+    """旧库升级：把已存在的明文 migration.sqlite 原地转成 SQLCipher 账本。"""
+    path = Path(path)
+    if not path.is_file() or not _ledger_is_plain(path):
+        return
+    from sqlcipher3 import dbapi2 as sc
+    tmp = path.with_name(path.name + ".enc.tmp")
+    tmp.unlink(missing_ok=True)
+    src = sc.connect(str(path))
+    try:
+        src.execute(f"ATTACH DATABASE '{tmp.as_posix()}' AS enc "
+                    f"KEY \"x'{key_hex}'\"")
+        src.execute("SELECT sqlcipher_export('enc')")
+        src.execute("DETACH DATABASE enc")
+    finally:
+        src.close()
+    chk = sc.connect(str(tmp))
+    try:
+        chk.execute(f"PRAGMA key = \"x'{key_hex}'\"")
+        if chk.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            tmp.unlink(missing_ok=True)
+            raise MigrationError("迁移账本加密后 integrity_check 失败")
+    finally:
+        chk.close()
+    replace_with_retry(tmp, path)
+
+
 # 各盘符根下的回收站目录名（Windows）
 RECYCLE_DIR_NAME = "$RECYCLE.BIN"
 
@@ -203,7 +261,9 @@ def preflight(root: Path, *, require_db: bool = True,
     for dirpath, _dirnames, filenames in os.walk(media_root):
         for name in filenames:
             p = Path(dirpath) / name
-            if name.endswith(TMP_SUFFIX):
+            # V-13：半成品与临时明文残留一律拦截（*.pvlt.tmp / *.plain.tmp / *.tmp）
+            if name.endswith(TMP_SUFFIX) or name.endswith(".plain.tmp") \
+                    or name.endswith(".tmp"):
                 report.problems.append(f"残留半成品（需先恢复/清理）: {p}")
                 continue
             try:
@@ -368,7 +428,16 @@ class Migration:
     # ------------------------------------------------------------- 记账
     def _open_mig_db(self) -> sqlite3.Connection:
         self.mig_dir.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.mig_db))
+        key_hex = self.store.mig_key_hex()
+        # V-22：旧明文账本原地升级为 SQLCipher（保持断点续跑/回滚可用）
+        _encrypt_plain_ledger(self.mig_db, key_hex)
+        conn = _connect_ledger(self.mig_db, key_hex)
+        if not _ledger_is_plain(self.mig_db) and hasattr(conn, "row_factory"):
+            try:
+                from sqlcipher3 import dbapi2 as sc
+                conn.row_factory = sc.Row
+            except Exception:
+                pass
         conn.execute("""CREATE TABLE IF NOT EXISTS groups(
             id INTEGER PRIMARY KEY, repr_path TEXT UNIQUE, state TEXT,
             verified_sha TEXT, plain_size INTEGER, n_paths INTEGER,
@@ -645,44 +714,60 @@ class Migration:
         if done and done[0] == "1":
             return True
 
-        # 0) 干净快照（顺带完成 WAL checkpoint 收编）
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
-        snapshot = self.backup_dir / "media.sqlite.bak"
-        snapshot.unlink(missing_ok=True)
+        # 0) 一致性前置：直接对活库 checkpoint / integrity / 行数基准（V-05：不落明文快照）
         plain = sqlite3.connect(str(db_path))
         try:
             plain.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             if plain.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise MigrationError("B 库 integrity_check 失败，中止")
-            dst = sqlite3.connect(str(snapshot))
-            with dst:
-                plain.backup(dst)
-            dst.close()
+            table_names = [r[0] for r in plain.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")]
+            row_counts = {t: plain.execute(f"SELECT COUNT(*) FROM \"{t}\"").fetchone()[0]
+                          for t in table_names}
+            n_schema = plain.execute(
+                "SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
+            # V-05 第四步：记录明文行摘要，回滚还原时比对
+            plain_sha = None
+            try:
+                cols = {r[1] for r in plain.execute("PRAGMA table_info(files)")}
+                if "path" in cols:
+                    h = hashlib.sha256()
+                    sel = "SELECT rowid, path" + (
+                        ", sha256" if "sha256" in cols else "") + (
+                        ", size" if "size" in cols else "")
+                    for row in plain.execute(sel + " FROM files ORDER BY rowid"):
+                        h.update("|".join("" if v is None else str(v)
+                                          for v in row).encode("utf-8"))
+                    plain_sha = h.hexdigest()
+            except sqlite3.DatabaseError:
+                plain_sha = None
         finally:
             plain.close()
 
-        # 1) 明文库行数基准
-        base = sqlite3.connect(str(snapshot))
-        table_names = [r[0] for r in base.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")]
-        row_counts = {t: base.execute(f"SELECT COUNT(*) FROM \"{t}\"").fetchone()[0]
-                      for t in table_names}
-        n_schema = base.execute(
-            "SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
-        base.close()
-
-        # 2) sqlcipher_export（方案 §1.3 实测路径）：明文库不加 key，
-        #    只对 ATTACH 的新加密库给 KEY
+        # 1) sqlcipher_export：SQLCipher 明文直通模式直接读活库（不加 key）
+        #    V-05：迁移窗口无人写 B 库（网页由 mark_sealing 保证，CLI 要求停机）
         from sqlcipher3 import dbapi2 as sc
         enc_tmp = db_path.with_name(DB_NAME + TMP_SUFFIX)
         enc_tmp.unlink(missing_ok=True)
-        src = sc.connect(str(snapshot))
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_enc = self.backup_dir / "media.sqlite.bak.enc"
+        snapshot_enc.unlink(missing_ok=True)
+        src = sc.connect(str(db_path))
         try:
             key_hex = self.store.db_key_hex()
             src.execute(f"ATTACH DATABASE '{enc_tmp.as_posix()}' AS enc "
                         f"KEY \"x'{key_hex}'\"")
             src.execute("SELECT sqlcipher_export('enc')")
             src.execute("DETACH DATABASE enc")
+            # 观察窗兜底：保留一份**加密**快照（专用密钥），不再留明文 .bak
+            try:
+                bak_key = self.store.db_backup_key_hex()
+                src.execute(f"ATTACH DATABASE '{snapshot_enc.as_posix()}' AS bak "
+                            f"KEY \"x'{bak_key}'\"")
+                src.execute("SELECT sqlcipher_export('bak')")
+                src.execute("DETACH DATABASE bak")
+            except Exception:
+                snapshot_enc.unlink(missing_ok=True)
         finally:
             src.close()
 
@@ -724,6 +809,9 @@ class Migration:
         for suffix in ("-wal", "-shm"):
             Path(str(db_path) + suffix).unlink(missing_ok=True)
         conn.execute("INSERT OR REPLACE INTO meta VALUES('db_converted','1')")
+        if plain_sha:
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('db_plain_sha256',?)",
+                         (plain_sha,))
         conn.commit()
         return True
 
@@ -799,21 +887,31 @@ class Migration:
                 "total_files": total_rows, "mode": mode, "problems": problems}
 
 
-def rollback_report(root: Path) -> dict:
-    """读 migration.sqlite，报告可反向解密回明文的 COMMITTED 清单（§2.3 回滚口径）。"""
-    mig = Path(root) / VAULT_DIR / "migration" / "migration.sqlite"
+def rollback_report(root: Path, store: VaultStore | None = None) -> dict:
+    """读 migration.sqlite，报告可反向解密回明文的 COMMITTED 清单（§2.3 回滚口径）。
+
+    V-22：账本已 SQLCipher 化；无 store（CLI 未解锁场景）时若账本是明文仍可读，
+    加密账本则返回 unavailable（需先解锁再 rollback-report）。
+    """
+    root = Path(root)
+    mig = root / VAULT_DIR / "migration" / "migration.sqlite"
     if not mig.is_file():
         return {"available": False}
-    conn = sqlite3.connect(str(mig))
-    groups = conn.execute(
-        "SELECT repr_path, verified_sha, n_paths FROM groups "
-        "WHERE state='COMMITTED'").fetchall()
-    thumbs = conn.execute(
-        "SELECT COUNT(*) FROM thumbs WHERE state='COMMITTED'").fetchone()[0]
-    total_bytes = conn.execute(
-        "SELECT COALESCE(SUM(plain_size),0) FROM groups "
-        "WHERE state='COMMITTED'").fetchone()[0]
-    conn.close()
+    key_hex = store.mig_key_hex() if store is not None and store.unlocked else None
+    if not _ledger_is_plain(mig) and not key_hex:
+        return {"available": False, "needs_unlock": True}
+    conn = _connect_ledger(mig, key_hex)
+    try:
+        groups = conn.execute(
+            "SELECT repr_path, verified_sha, n_paths FROM groups "
+            "WHERE state='COMMITTED'").fetchall()
+        thumbs = conn.execute(
+            "SELECT COUNT(*) FROM thumbs WHERE state='COMMITTED'").fetchone()[0]
+        total_bytes = conn.execute(
+            "SELECT COALESCE(SUM(plain_size),0) FROM groups "
+            "WHERE state='COMMITTED'").fetchone()[0]
+    finally:
+        conn.close()
     return {"available": True, "groups": groups, "thumbs": thumbs,
             "bytes_to_restore": total_bytes}
 
@@ -840,9 +938,9 @@ class Rollback:
 
         self.store.set_state(STATE_ROLLING_BACK,
                              started_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
-        conn = sqlite3.connect(str(self.mig_db))
+        conn = _connect_ledger(self.mig_db, self.store.mig_key_hex())
         stats = {"groups_restored": 0, "thumbs_restored": 0, "db_restored": False,
-                 "bytes": 0}
+                 "bytes": 0, "stripped": [], "kept": []}
         try:
             self._restore_db(conn, stats)
             self._restore_groups(conn, stats, progress)
@@ -856,11 +954,13 @@ class Rollback:
         # 回滚完成后 .vault 必须消失，否则服务仍会当成加密库而拒绝起明文读取。
         # 改名归档而不是删除：万一还要再迁一次，vault.header 里的 salt 还能复用；
         # 也更方便事后审计。
+        # V-11：归档前剥离明文遗留（明文快照 / 明文账本），默认不带走。
         if not keep_vault:
             archived = self.store.vault_dir.with_name(
                 f"{self.store.vault_dir.name}.rolledback-"
                 f"{time.strftime('%Y%m%d-%H%M%S')}")
-            os.replace(self.store.vault_dir, archived)
+            _strip_plain_artifacts(self.store.vault_dir, stats)
+            replace_with_retry(self.store.vault_dir, archived)
             stats["vault_archived_to"] = str(archived)
         return stats
 
@@ -872,17 +972,27 @@ class Rollback:
             return
         if not database.is_vault_db(db_path):
             return  # 迁移没走到 B 库转换这一步，保持原样
-        # 优先用迁移时的明文快照（最省事、最可信）；快照丢了才走 sqlcipher_export
-        snapshot = self.mig_dir / "backup" / "media.sqlite.bak"
-        if snapshot.is_file():
-            self._verify_plain_db(snapshot)
-            replace_with_retry(snapshot, db_path)
+        # V-05：优先用迁移时的**加密**快照（专用密钥），其次兼容旧明文快照，
+        # 都没有才走 sqlcipher_export
+        enc_snapshot = self.mig_dir / "backup" / "media.sqlite.bak.enc"
+        plain_snapshot = self.mig_dir / "backup" / "media.sqlite.bak"
+        tmp = db_path.with_name(DB_NAME + TMP_SUFFIX)
+        tmp.unlink(missing_ok=True)
+        if enc_snapshot.is_file():
+            database.export_plain(enc_snapshot, self.store.db_backup_key_hex(), tmp)
+            self._verify_plain_db(tmp)
+            self._check_plain_sha(conn, tmp)
+            replace_with_retry(tmp, db_path)
+        elif plain_snapshot.is_file():
+            self._verify_plain_db(plain_snapshot)
+            self._check_plain_sha(conn, plain_snapshot)
+            replace_with_retry(plain_snapshot, db_path)
         else:
-            tmp = db_path.with_name(DB_NAME + TMP_SUFFIX)
-            tmp.unlink(missing_ok=True)
             database.export_plain(db_path, self.store.db_key_hex(), tmp)
             self._verify_plain_db(tmp)
+            self._check_plain_sha(conn, tmp)
             replace_with_retry(tmp, db_path)
+        tmp.unlink(missing_ok=True)
         for suffix in ("-wal", "-shm"):
             Path(str(db_path) + suffix).unlink(missing_ok=True)
         stats["db_restored"] = True
@@ -896,6 +1006,96 @@ class Rollback:
             conn.execute("SELECT COUNT(*) FROM files").fetchone()
         finally:
             conn.close()
+
+    @staticmethod
+    def _check_plain_sha(conn, plain_path: Path) -> None:
+        """V-05 第四步：与迁移时记录的 db_plain_sha256 比对，防篡改/漂移。"""
+        want_row = conn.execute(
+            "SELECT value FROM meta WHERE key='db_plain_sha256'").fetchone()
+        want = want_row[0] if want_row else None
+        if not want:
+            return
+        c = sqlite3.connect(str(plain_path))
+        try:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
+            if "path" not in cols:
+                return
+            h = hashlib.sha256()
+            sel = "SELECT rowid, path" + (
+                ", sha256" if "sha256" in cols else "") + (
+                ", size" if "size" in cols else "")
+            for row in c.execute(sel + " FROM files ORDER BY rowid"):
+                h.update("|".join("" if v is None else str(v)
+                                  for v in row).encode("utf-8"))
+            got = h.hexdigest()
+        finally:
+            c.close()
+        if got != want:
+            raise MigrationError(
+                f"回滚出的 B 库行摘要与迁移记录不符（{got} != {want}），中止")
+
+
+def _strip_plain_artifacts(vault_dir: Path, stats: dict | None = None) -> None:
+    """V-11：归档 .vault 前剥离明文遗留（明文 B 快照 / 明文迁移账本）。
+
+    加密快照（.bak.enc）与加密账本不剥离（本身是密文，保留可用于审计/回滚）。
+    """
+    removed: list[str] = []
+    kept: list[str] = []
+    backup = vault_dir / "migration" / "backup"
+    for name in ("media.sqlite.bak",):
+        p = backup / name
+        if p.is_file():
+            p.unlink(missing_ok=True)
+            removed.append(str(p))
+    for p in backup.glob("*"):
+        if p.is_file() and p.name.endswith(".bak.enc"):
+            kept.append(str(p))
+    mig_db = vault_dir / "migration" / "migration.sqlite"
+    if mig_db.is_file() and _ledger_is_plain(mig_db):
+        mig_db.unlink(missing_ok=True)
+        removed.append(str(mig_db))
+    elif mig_db.is_file():
+        kept.append(str(mig_db))
+    if stats is not None:
+        stats.setdefault("stripped", []).extend(removed)
+        stats.setdefault("kept", []).extend(kept)
+
+
+def prune_migration_artifacts(store: VaultStore, *, drop_enc_snapshot: bool = False
+                              ) -> dict:
+    """V-05/V-22：READY 后的迁移残留清理（CLI 与网页端共用）。
+
+    只删「已确认成功」的东西：vault.state != READY 或有未提交组时拒绝。
+    默认删除明文 backup/media.sqlite.bak；加密快照 .bak.enc 默认保留（观察窗兜底）。
+    迁移账本已是 SQLCipher 密文，保留用于回滚/verify。
+    """
+    if store.state != STATE_READY:
+        raise MigrationError("vault.state 不是 READY，拒绝清理迁移残留")
+    mig_dir = store.vault_dir / "migration"
+    mig_db = mig_dir / "migration.sqlite"
+    backup_dir = mig_dir / "backup"
+    removed: list[str] = []
+    if mig_db.is_file():
+        conn = _connect_ledger(mig_db, store.mig_key_hex())
+        try:
+            left = conn.execute(
+                "SELECT COUNT(*) FROM groups WHERE state!='COMMITTED'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        if left:
+            raise MigrationError(f"仍有 {left} 个未提交组，拒绝清理")
+    plain_bak = backup_dir / "media.sqlite.bak"
+    if plain_bak.is_file():
+        plain_bak.unlink(missing_ok=True)
+        removed.append(str(plain_bak))
+    enc_bak = backup_dir / "media.sqlite.bak.enc"
+    if drop_enc_snapshot and enc_bak.is_file():
+        enc_bak.unlink(missing_ok=True)
+        removed.append(str(enc_bak))
+    return {"removed": removed, "kept_enc_snapshot": enc_bak.is_file(),
+            "mig_db": str(mig_db)}
 
     # --------------------------------------------------------------- 媒体
     def _restore_groups(self, conn: sqlite3.Connection, stats: dict,

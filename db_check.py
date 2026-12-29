@@ -297,7 +297,44 @@ def main() -> int:
         if not errors and not warns:
             print("  通过：结构一致，无悬空引用")
         remaining += len(errors)
+    # V-08：只读巡检——加密库内是否存在非豁免明文残留（不自动修）
+    if vault_runtime is not None:
+        for lib in ml.load_libraries()[0]:
+            root = ml.library_out_dir(lib)
+            if vault_runtime.root_of(root) is None:
+                continue
+            try:
+                report = vault_migrate_plain_scan(root)
+            except Exception as exc:
+                print(f"[V-08] {root}\n  巡检失败：{exc}")
+                continue
+            plain = report.get("plain", [])
+            if plain:
+                print(f"[V-08] {root}\n  发现 {len(plain)} 个非豁免明文文件（须重新加密）：")
+                for rel in plain[:20]:
+                    print(f"    {rel}")
+                if len(plain) > 20:
+                    print(f"    … 其余 {len(plain) - 20} 个")
+                print("  处理：停服务后执行 python vault_migrate.py reseal <库根>")
     return 1 if remaining else 0
+
+
+def vault_migrate_plain_scan(root: Path) -> dict:
+    """只读扫描加密库：列出 media/ 下非 PVLT 文件（V-08 巡检用，不自动改）。"""
+    from vault.format import looks_like_vault_file
+    root = Path(root)
+    plain: list[str] = []
+    media_dir = root / "media"
+    if not media_dir.is_dir():
+        return {"plain": plain}
+    for p in media_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        if vault_runtime.is_exempt(p):
+            continue
+        if not looks_like_vault_file(p):
+            plain.append(str(p.relative_to(root)).replace("\\", "/"))
+    return {"plain": plain}
 
 
 if __name__ == "__main__":

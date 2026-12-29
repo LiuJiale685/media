@@ -519,6 +519,16 @@ class ImmersiveView(QWidget):
         run_async(work, on_ok=ok, on_err=self._on_error)
 
     # -- 当前项 ------------------------------------------------------------ #
+    def current_library(self) -> str | None:
+        """V-26：当前正在放映条目所属的库 id（供播放期 keepalive 精准报库）。"""
+        if 0 <= self.index < len(self.items):
+            it = self.items[self.index] or {}
+            lib = it.get("library_id") or (it.get("library") or {}).get("id")
+            if lib:
+                return str(lib)
+        lib = (getattr(self, "filters", None) or {}).get("library")
+        return None if lib in (None, "", "all") else str(lib)
+
     def show_current(self) -> None:
         if not (0 <= self.index < len(self.items)):
             self.stage_layout.setCurrentWidget(self.note)

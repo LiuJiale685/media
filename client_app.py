@@ -20,10 +20,12 @@ from client.async_util import run_async
 from client.browse import PER_PAGE, BrowseView
 from client.images import ImageService
 from client.immersive import ImmersiveView
-from client.login import LoginDialog, UnlockDialog, show_connection_error
+from client.login import (ChangePasswordDialog, LoginDialog, UnlockDialog,
+                          show_connection_error)
 from client.theme import apply_theme
 
 VAULT_POLL_MS = 5000
+KEEPALIVE_MS = 25000   # V-26：播放期心跳间隔（与服务端 25s 节流一致）
 
 
 class ClientWindow(QMainWindow):
@@ -72,6 +74,12 @@ class ClientWindow(QMainWindow):
         self.lock_btn.clicked.connect(self.lock_vault)
         self.lock_btn.setVisible(False)
         tl.addWidget(self.lock_btn)
+        # V-27：修改保险箱密码（需已解锁）
+        self.passwd_btn = QPushButton("修改密码")
+        self.passwd_btn.setToolTip("修改保险箱密码（只重写 vault.header，不重加密媒体）")
+        self.passwd_btn.clicked.connect(self.prompt_change_password)
+        self.passwd_btn.setVisible(False)
+        tl.addWidget(self.passwd_btn)
         root.addWidget(self.topbar)
 
         self.stack = QStackedWidget()
@@ -94,6 +102,11 @@ class ClientWindow(QMainWindow):
         self._poll = QTimer(self)
         self._poll.setInterval(VAULT_POLL_MS)
         self._poll.timeout.connect(self._check_vault)
+        # V-26：播放期 keepalive（仅在确实有媒体在播放时发）
+        self._keepalive = QTimer(self)
+        self._keepalive.setInterval(KEEPALIVE_MS)
+        self._keepalive.timeout.connect(self._send_keepalive)
+        self._keepalive.start()
 
     # -- 流程 -------------------------------------------------------------- #
     def start(self) -> None:
@@ -108,6 +121,8 @@ class ClientWindow(QMainWindow):
         def ok(data: dict):
             locked = self._sync_vault_status(data.get("libraries") or [])
             self.lock_btn.setVisible(bool(self._vaulted_libs))
+            self.passwd_btn.setVisible(bool(self._vaulted_libs)
+                                       and bool(self._unlocked_vault_libs))
             # 库列表与保险箱状态无关：先加载，避免「取消解锁框」后左侧媒体库一直为空
             self.browse.bootstrap()
             if locked:
@@ -160,6 +175,7 @@ class ClientWindow(QMainWindow):
             f"保险箱：{len(self._locked_ids)} 个库已锁定" if self._locked_ids
             else "保险箱：已锁定")
         self.lock_btn.setVisible(False)
+        self.passwd_btn.setVisible(False)
         self.unlock_btn.setVisible(True)
         # 锁定态下继续轮询：对端解锁后可以自动恢复，也用于避免重复弹框
         if not self._poll.isActive():
@@ -170,6 +186,8 @@ class ClientWindow(QMainWindow):
         self.vault_label.setText("保险箱：已解锁" if self._vaulted_libs else "无加密库")
         self.unlock_btn.setVisible(False)
         self.lock_btn.setVisible(bool(self._vaulted_libs))
+        self.passwd_btn.setVisible(bool(self._vaulted_libs)
+                                   and bool(self._unlocked_vault_libs))
 
     def prompt_unlock(self, locked_libs: list[dict]) -> None:
         """弹解锁框；取消后保持锁定态，仍可用顶栏「解锁」再次尝试。"""
@@ -215,6 +233,32 @@ class ClientWindow(QMainWindow):
 
         run_async(work, on_ok=ok, on_err=lambda _e: None)
 
+    def _media_playing(self) -> bool:
+        """V-26：本端是否有媒体在播放（mpv 在跑、未暂停、time-pos 在推进）。"""
+        try:
+            mpv = getattr(self.immersive, "mpv", None)
+            if mpv is not None and mpv.is_playing():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _send_keepalive(self) -> None:
+        """V-26：播放中每 25s 报一次心跳，避免空闲自动锁定打断播放。"""
+        if not self._media_playing():
+            return
+        lib = None
+        try:
+            cur = self.immersive.current_library() if hasattr(
+                self.immersive, "current_library") else None
+            lib = cur or self.browse.library
+        except Exception:
+            lib = self.browse.library
+        if lib and lib in self._vaulted_libs:
+            def work():
+                self.session.vault_keepalive(lib)
+            run_async(work, on_ok=lambda _d: None, on_err=lambda _e: None)
+
     def on_locked(self) -> None:
         """保险箱被锁定（对端锁定或 423）：断流、回浏览页并引导解锁一次。"""
         was_locked = self._locked
@@ -240,6 +284,21 @@ class ClientWindow(QMainWindow):
             self._check_vault()     # 立即同步锁定库标注，不必等下一次轮询
 
         run_async(work, on_ok=ok, on_err=self._on_error)
+
+    def prompt_change_password(self) -> None:
+        """V-27 A 档：修改保险箱密码对话框（需该库已解锁）。"""
+        libs = [{"id": lid, "name": self._vault_names.get(lid) or lid}
+                for lid in self._unlocked_vault_libs_ids()]
+        if not libs:
+            QMessageBox.information(self, "无法修改", "没有已解锁的加密库。")
+            return
+        dlg = ChangePasswordDialog(self.session, libs, self.browse.library, self)
+        if dlg.exec() == ChangePasswordDialog.Accepted:
+            QMessageBox.information(
+                self, "密码已修改",
+                "密码已修改（A 档：只重写 vault.header，媒体与 B 库未变动）。\n"
+                "请用新的 vault.header 替换所有异地备份的旧 header；"
+                "旧 header 配旧密码仍可解开该库。")
 
     # -- 视图切换 ---------------------------------------------------------- #
     def open_immersive(self, item: dict, items: list[dict]) -> None:
@@ -270,6 +329,7 @@ class ClientWindow(QMainWindow):
     # -- 退出 -------------------------------------------------------------- #
     def closeEvent(self, event):
         self._poll.stop()
+        self._keepalive.stop()
         self.immersive.shutdown()
         event.accept()
 

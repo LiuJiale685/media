@@ -23,11 +23,13 @@ from __future__ import annotations
 import json
 import os
 import struct
+import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from . import crypto
+from . import crypto, policy
 
 VAULT_DIR = ".vault"
 HEADER_MAGIC = b"PVLTVA01"  # 8 字节，与 _HEADER_FMT 的 8s 严格对齐
@@ -39,25 +41,34 @@ MIGRATION_DIR = "migration"
 _INFO_WRAP = b"pvlt-wrap-v1"
 _INFO_HEADER = b"pvlt-header-v1"
 _INFO_DB = b"pvlt-db-v1"
+_INFO_DB_BACKUP = b"pvlt-db-backup-v1"   # V-05：加密 B 库快照专用密钥
+_INFO_MIG = b"pvlt-mig-v1"              # V-22：迁移账本 migration.sqlite 专用密钥
 _PURPOSE_DEK_NONCE = b"pvlt-dek-nonce"
 _PURPOSE_HDR_NONCE = b"pvlt-hdr-nonce"
 
 _HEADER_FMT = ">8sH16sII16s72s"  # magic, ver, salt, ops, mem_mib, uuid, wrapped_vmk
 assert struct.calcsize(_HEADER_FMT) == HEADER_FILE_LEN
 
-# 方案 §5.5：库根下**不参与加密**的目录（免登记即豁免）。
+# 方案 §5.5（V-07 细化）：库根下**不参与加密**的目录。
 #
 # 判据：这些目录里的字节流不是媒体内容，加密它们只会让工具链（bz.exe 归档、
 # 网盘同步、用户手动拷包）无法工作，且本身不含隐私：
 #   media/      媒体正文 —— 必须加密
 #   .thumbs/    缩略图 —— 必须加密（会泄露内容）
 #   .vault/     保险箱自身元数据 —— 本身不加密（header 是密钥封装体）
-#   archives/   待上传的归档包（已由 bz 加密过）+ .sha256 —— 无需再加密
 #   restore/    用户从网盘下载的包（已加密），还原中转 —— 无需再加密
 #   .tmp/       迁移/打包中间件 —— 不入库
+#   .cache/ logs/ —— 运行期缓存与日志
+#
+# archives/ 不再整体豁免（V-07）：它是待上传的归档包目录，但 ledger_*.zip 是
+# **明文账本**（含全量 B 库快照），整目录豁免会让它明文长期驻留库内。现在按
+# 后缀白名单放行：只有 bz 加密过的归档包与 .sha256 侧车保持明文，其余一律加密。
 EXEMPT_DIR_NAMES = frozenset({
-    "archives", "restore", ".tmp", ".cache", "logs",
+    "restore", ".tmp", ".cache", "logs",
 })
+EXEMPT_SUFFIX_BY_DIR = {
+    "archives": (".bz", ".bz.sha256", ".sha256"),
+}
 
 
 class VaultError(Exception):
@@ -86,17 +97,24 @@ class VaultCorrupt(VaultError):
 
 @dataclass(frozen=True)
 class VaultKeys:
-    """解锁后驻留内存的派生密钥集合。lock() 时清零。"""
+    """解锁后驻留内存的派生密钥集合。
+
+    V-18：密钥字段用 bytearray，_zero() 才能**原地**清零（此前
+    `bytearray(bytes_obj)` 只是新建副本再清副本，原 bytes 不变）。
+    注意：Python 不保证物理内存被擦除，这里是 best-effort 语义——锁定后
+    不再存在可达引用，残余内容由运行时与 OS 决定。
+    """
     vault_uuid: bytes
-    wrap_key: bytes
-    header_key: bytes
-    db_key: bytes
+    wrap_key: bytearray
+    header_key: bytearray
+    db_key: bytearray
 
     def _zero(self) -> None:
         for name in ("wrap_key", "header_key", "db_key"):
-            b = bytearray(getattr(self, name))
-            for i in range(len(b)):
-                b[i] = 0
+            b = getattr(self, name)
+            if isinstance(b, bytearray):
+                for i in range(len(b)):
+                    b[i] = 0
 
 
 class VaultStore:
@@ -119,6 +137,10 @@ class VaultStore:
         # 纪元，锁定时下一块就抛 VaultLocked —— 方案 §5.6「锁定时取消在飞请求」。
         # 没有它，已经 unwrap 过 DEK 的 reader 在锁定后仍能继续吐明文。
         self._epoch = 0
+        # V-19：在飞 reader 注册表（弱引用，close 时注销）+ 状态锁（只保护 epoch
+        # 与注册表，不覆盖解密 I/O，避免持锁阻塞在慢盘上）
+        self._readers: "weakref.WeakSet" = weakref.WeakSet()
+        self._state_lock = threading.RLock()
 
     # ------------------------------------------------------------------ 状态
     @property
@@ -170,6 +192,13 @@ class VaultStore:
         header_path = self.vault_dir / "vault.header"
         if self.exists:
             raise VaultError(f"vault already exists: {header_path}")
+        err = policy.check_vault_password(password)
+        if err:
+            raise VaultError(err)
+        if not (crypto.KDF_OPS_MIN <= ops <= crypto.KDF_OPS_MAX):
+            raise VaultError(f"unsafe argon2 ops: {ops}")
+        if not (crypto.KDF_MEM_MIN_MIB <= mem_mib <= crypto.KDF_MEM_MAX_MIB):
+            raise VaultError(f"unsafe argon2 mem_mib: {mem_mib}")
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         salt = crypto.random_bytes(16)
         vault_uuid = crypto.random_bytes(16)
@@ -194,6 +223,94 @@ class VaultStore:
         self._keys = self._derive_keys(vmk)
         # 立刻用错误密码验证一次：确保 header 自洽
         self._verify_selftest()
+
+    def change_password(self, old: bytes, new: bytes) -> None:
+        """V-27 A 档：只重写 vault.header（新 salt/nonce 重新封装同一 VMK）。
+
+        - 旧口令完整验证（错 → WrongPassword，原 header 字节不变）；
+        - 新口令走强度策略（不合规 → VaultError，原 header 不变）；
+        - VMK / vault_uuid 不变 ⇒ WrapKey/HeaderKey/DbKey 不变，不触碰任何密文；
+        - 写 .header.tmp + fsync + os.replace 原子替换，替换后用新口令自检；
+        - 成功后更新内存 _header/_keys 并 `_epoch += 1`（在飞 reader 下一块失效）。
+        - 允许在锁定态调用（CLI 停服务场景）：此时只重写 header，不驻留密钥。
+        """
+        was_unlocked = self._keys is not None
+        if not self.exists:
+            raise VaultError(f"no vault at {self.vault_dir}")
+        header = self._read_header_file()
+        # 1) 验证旧口令（与 unlock 同口径：解开 wrapped_vmk 即正确）
+        old_kek = bytearray(crypto.derive_kek(old, header["salt"],
+                                              header["ops"], header["mem_mib"]))
+        try:
+            blob = header["wrapped_vmk"]
+            try:
+                vmk_raw = crypto.aead_decrypt(old_kek, blob[24:], blob[:24],
+                                              HEADER_MAGIC + header["vault_uuid"])
+            except crypto.CryptoFailure as exc:
+                raise WrongPassword("change password failed: wrong old password") from exc
+        finally:
+            for i in range(len(old_kek)):
+                old_kek[i] = 0
+        # V-18：VMK 也用 bytearray 持有，用完原地清零（避免在内存里留不可变 bytes）
+        vmk = bytearray(vmk_raw)
+        try:
+            # 2) 新口令强度（旧口令不校验强度）
+            err = policy.check_vault_password(new)
+            if err:
+                raise VaultError(err)
+            # 3) 新 salt / nonce 重新封装同一 VMK（vault_uuid 不变）
+            salt = crypto.random_bytes(16)
+            nonce = crypto.random_bytes(crypto.NONCE_LEN)
+            new_kek = bytearray(crypto.derive_kek(new, salt, header["ops"],
+                                                  header["mem_mib"]))
+            try:
+                wrapped = crypto.aead_encrypt(new_kek, vmk, nonce,
+                                              HEADER_MAGIC + header["vault_uuid"])
+            finally:
+                for i in range(len(new_kek)):
+                    new_kek[i] = 0
+            data = struct.pack(
+                _HEADER_FMT, HEADER_MAGIC, HEADER_VERSION, salt, header["ops"],
+                header["mem_mib"], header["vault_uuid"], nonce + wrapped)
+            header_path = self.vault_dir / "vault.header"
+            tmp = header_path.with_suffix(".header.tmp")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, header_path)
+            # 4) 替换后用新口令自检（等价 _verify_selftest，但用真实新口令）
+            check = self._read_header_file()
+            chk_kek = bytearray(crypto.derive_kek(new, check["salt"], check["ops"],
+                                                  check["mem_mib"]))
+            try:
+                got = crypto.aead_decrypt(chk_kek, check["wrapped_vmk"][24:],
+                                          check["wrapped_vmk"][:24],
+                                          HEADER_MAGIC + check["vault_uuid"])
+            except crypto.CryptoFailure as exc:
+                raise VaultCorrupt("change password self-check failed") from exc
+            finally:
+                for i in range(len(chk_kek)):
+                    chk_kek[i] = 0
+            if got != vmk:
+                raise VaultCorrupt("change password self-check: VMK mismatch")
+            # 5) 更新内存状态 + 递增 epoch（在飞 reader 下一块抛 VaultLocked）
+            with self._state_lock:
+                if was_unlocked:
+                    if self._keys is not None:
+                        self._keys._zero()
+                    self._header = check
+                    self._keys = self._derive_keys(vmk)
+                self._epoch += 1
+                readers = list(self._readers)
+            for r in readers:
+                try:
+                    r._abort()
+                except Exception:
+                    pass
+        finally:
+            for i in range(len(vmk)):
+                vmk[i] = 0
 
     def _verify_selftest(self) -> None:
         """create 后自检：锁上再用正确密码解锁必须成功。"""
@@ -222,8 +339,10 @@ class VaultStore:
             raise VaultCorrupt("bad vault.header magic")
         if ver != HEADER_VERSION:
             raise VaultCorrupt(f"unsupported vault.header version {ver}")
-        if ops <= 0 or mem_mib <= 0:
-            raise VaultCorrupt("bad argon2 parameters")
+        if not (crypto.KDF_OPS_MIN <= ops <= crypto.KDF_OPS_MAX):
+            raise VaultCorrupt(f"bad argon2 ops: {ops}")
+        if not (crypto.KDF_MEM_MIN_MIB <= mem_mib <= crypto.KDF_MEM_MAX_MIB):
+            raise VaultCorrupt(f"bad argon2 mem_mib: {mem_mib}")
         return {"salt": salt, "ops": ops, "mem_mib": mem_mib,
                 "vault_uuid": vault_uuid, "wrapped_vmk": blob}
 
@@ -236,38 +355,71 @@ class VaultStore:
         if not self.exists:
             raise VaultError(f"no vault at {self.vault_dir}")
         header = self._read_header_file()
-        kek = crypto.derive_kek(password, header["salt"], header["ops"],
-                                header["mem_mib"])
-        blob = header["wrapped_vmk"]
-        nonce, wrapped = blob[:24], blob[24:]
+        kek = bytearray(crypto.derive_kek(password, header["salt"],
+                                          header["ops"], header["mem_mib"]))
         try:
-            vmk = crypto.aead_decrypt(kek, wrapped, nonce,
-                                      HEADER_MAGIC + header["vault_uuid"])
-        except crypto.CryptoFailure as exc:
-            raise WrongPassword("unlock failed: wrong password or corrupt header") from exc
+            blob = header["wrapped_vmk"]
+            nonce, wrapped = blob[:24], blob[24:]
+            try:
+                vmk_raw = crypto.aead_decrypt(kek, wrapped, nonce,
+                                              HEADER_MAGIC + header["vault_uuid"])
+            except crypto.CryptoFailure as exc:
+                raise WrongPassword(
+                    "unlock failed: wrong password or corrupt header") from exc
+        finally:
+            # V-18：KEK 用完即原地清零
+            for i in range(len(kek)):
+                kek[i] = 0
         # 验证通过才替换：先把旧密钥清零，避免两套密钥同时在内存
-        if self._keys is not None:
-            self._keys._zero()
-        self._header = header
-        self._keys = self._derive_keys(vmk)
-        self._epoch += 1     # 新会话：旧的在飞读取立即失效
+        vmk = bytearray(vmk_raw)
+        try:
+            with self._state_lock:
+                if self._keys is not None:
+                    self._keys._zero()
+                self._header = header
+                self._keys = self._derive_keys(vmk)
+                self._epoch += 1     # 新会话：旧的在飞读取立即失效
+        finally:
+            # V-18：VMK 派生完立即原地清零
+            for i in range(len(vmk)):
+                vmk[i] = 0
 
     def lock(self) -> None:
-        """清零内存密钥（VMK 已在 unlock 后丢弃，这里清派生密钥）。"""
-        if self._keys is not None:
-            self._keys._zero()
-        self._keys = None
-        self._header = None
-        self._epoch += 1     # 方案 §5.6：锁定即让在飞读取流下一块就抛 VaultLocked
+        """清零内存密钥（VMK 已在 unlock 后丢弃，这里清派生密钥）。
+
+        V-19：锁内翻转 epoch 并取出在飞 reader 快照，锁外逐个 _abort()
+        （只置标志 + 关句柄，不 join，不阻塞慢盘上的读线程）。
+        """
+        with self._state_lock:
+            if self._keys is not None:
+                self._keys._zero()
+            self._keys = None
+            self._header = None
+            self._epoch += 1     # 方案 §5.6：锁定即让在飞读取流下一块就抛 VaultLocked
+            readers = list(self._readers)
+        for r in readers:
+            try:
+                r._abort()
+            except Exception:
+                pass
 
     def _derive_keys(self, vmk: bytes) -> VaultKeys:
         uuid = self._header["vault_uuid"]
         return VaultKeys(
             vault_uuid=uuid,
-            wrap_key=crypto.hkdf_sha256(vmk, uuid, _INFO_WRAP),
-            header_key=crypto.hkdf_sha256(vmk, uuid, _INFO_HEADER),
-            db_key=crypto.hkdf_sha256(vmk, uuid, _INFO_DB),
+            wrap_key=bytearray(crypto.hkdf_sha256(vmk, uuid, _INFO_WRAP)),
+            header_key=bytearray(crypto.hkdf_sha256(vmk, uuid, _INFO_HEADER)),
+            db_key=bytearray(crypto.hkdf_sha256(vmk, uuid, _INFO_DB)),
         )
+
+    # ------------------------------------------------- V-19 reader 注册表
+    def register_reader(self, reader) -> None:
+        with self._state_lock:
+            self._readers.add(reader)
+
+    def unregister_reader(self, reader) -> None:
+        with self._state_lock:
+            self._readers.discard(reader)
 
     # ------------------------------------------------------------ 对象密钥封装
     def wrap_dek(self, dek: bytes, object_uuid: bytes) -> bytes:
@@ -304,7 +456,17 @@ class VaultStore:
 
     def db_key_hex(self) -> str:
         """B 库 SQLCipher PRAGMA key 用的 hex 字符串（x'...' 里的部分）。"""
-        return self.keys.db_key.hex()
+        return bytes(self.keys.db_key).hex()
+
+    def db_backup_key_hex(self) -> str:
+        """V-05：加密 B 库快照专用密钥（不直接复用 DbKey，隔离密钥用途）。"""
+        return crypto.hkdf_sha256(self.keys.db_key, self.vault_uuid,
+                                  _INFO_DB_BACKUP).hex()
+
+    def mig_key_hex(self) -> str:
+        """V-22：迁移账本 migration.sqlite 的 SQLCipher 密钥（VMK 派生）。"""
+        return crypto.hkdf_sha256(self.keys.db_key, self.vault_uuid,
+                                  _INFO_MIG).hex()
 
     def set_state(self, state: str, **extra) -> None:
         self.vault_dir.mkdir(parents=True, exist_ok=True)

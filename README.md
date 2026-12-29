@@ -90,7 +90,7 @@ python media_service.py --no-auth        :: 临时关闭登录门禁（本次启
 | `export_media.py`                                                                 | 导出/删除内核：标签树映射、导出计划与执行、删除计划（只依赖 `media_store`）         |
 | `db_check.py`                                                                     | 库结构检查 / 修复的固定入口（生产排障用，一次性的库排查代码统一写这里）              |
 | `vault/`                                                                          | 加密保险箱内核：文件格式、XChaCha20-Poly1305、SQLCipher 连接、迁移器、服务集成层 |
-| `vault_migrate.py`                                                                | 保险箱迁移 CLI：`preflight` / `run` / `verify` / `status` / `rollback-report` |
+| `vault_migrate.py`                                                                | 保险箱迁移 CLI：`preflight` / `run` / `verify` / `status` / `rollback-report` / `reseal` / `passwd` |
 | `web/`                                                                            | 浏览/归档/登录前端（`app.css`、`app-common.js` 为共用资产，**以本仓为准**） |
 | `tests/`                                                                          | 单测、契约黄金样本、冷归档端到端脚本                                    |
 
@@ -105,15 +105,33 @@ pip install -r requirements-vault.txt        :: PyNaCl / cryptography / sqlciphe
 python vault_migrate.py preflight "H:\Sky Mirror\test"   :: 只体检，不改数据
 python vault_migrate.py run "H:\Sky Mirror\test"         :: 建保险箱并迁移（可断点续跑）
 python vault_migrate.py verify "H:\Sky Mirror\test"      :: 全量解密校验
+python vault_migrate.py reseal "H:\Sky Mirror\test"      :: 巡检非豁免明文残留并就地补加密（先加 --dry-run）
+python vault_migrate.py passwd "H:\Sky Mirror\test"      :: 修改保险箱密码（A 档，不重加密媒体）
 ```
 
 迁移前必须先停媒体服务与下载端 ingest。迁移完成后：
 
 - 服务启动即 **LOCKED**，页面会弹出解锁框；`/api/vault/unlock|lock` 是唯一入口，
   密码只走 POST body，不落命令行、不落日志、不落 `libraries.json`。
+- **口令策略**：保险箱口令至少 12 位且含 3 类字符（小写/大写/数字/符号）；只作用于
+  新建、重新加密与改密码，已有旧口令仍可解锁。
 - 锁定期间 `/media/*`、`/thumb/*`、`/api/*` 一律 423，**绝不回落明文**。
+- **全路径 fail-closed**：库根存在 `.vault/` 时，B 库必须是 SQLCipher、`media/` 下非豁免文件
+  必须是 PVLT；发现明文一律拒绝（服务端 500 提示执行 `reseal`，`db_check.py` 巡检报告，
+  不自动降级）。启动前必须已创建登录账号（`--set-user`），否则拒绝启动。
+- **空闲自动锁定**：默认 30 分钟无业务操作自动上锁；轮询/静态资源不计活动，播放中与长任务
+  期间不锁；`vault_idle_seconds`（及 `vault_pause_grace`）在库配置里可调，`0` 关闭。
+- **修改密码（V-27 A 档）**：网页侧边栏 / 客户端「修改密码」/ `vault_migrate.py passwd`。
+  只重写 `.vault/vault.header`（新 salt/nonce 重新封装同一 VMK），**不重加密媒体与 B 库**，
+  修改后可立即解锁；但旧 `vault.header` 备份配旧口令仍能解开该库，因此修改后必须用新 header
+  替换所有异地备份。若旧口令已泄漏且存在旧 header 备份，A 档不足以吊销访问权，需走 B 档
+  （轮换 VMK + 重写全部密文；本轮只设计未实现）。
+- **临时文件**：归档/账本临时快照落库内 `.tmp/`（豁免加密），启动自动清扫历史 `tg_*` 残留，
+  亦可用 `python media_service.py --wipe-temp` 手动清理系统 `%TEMP%`。
 - 加密库里的 `size` / `mtime` 两列仍是**明文语义**，`sha256` 永远是明文 sha。
 - 导出、转移、归档出库一律解密为明文；入库（导入 / 回灌 / 还原）一律落密文。
+- 归档目录 `archives/` 仅豁免归档包（`.bz` / `.bz.sha256` / `.sha256`）；加密库导出账本
+  备份改写到库外 `<库名>-ledger-export/`，不再在库内留下明文 `ledger_*.zip`。
 
 ## 数据契约（与下载端共享）
 

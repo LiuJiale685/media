@@ -15,24 +15,38 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
 from . import database
 from .encrypted_io import (EncryptResult, EncryptedFileReader, encrypt_path,
                            replace_with_retry)
-from .format import HEADER_LEN, MAGIC, looks_like_vault_file, unpack_header
-from .vaultstore import (EXEMPT_DIR_NAMES, VAULT_DIR, VaultBusy, VaultLocked,
-                         VaultStore, WrongPassword)
+from .format import (HEADER_LEN, MAGIC, VaultFormatError, looks_like_vault_file,
+                     unpack_header)
+from .vaultstore import (EXEMPT_DIR_NAMES, EXEMPT_SUFFIX_BY_DIR, VAULT_DIR,
+                         VaultCorrupt, VaultBusy, VaultLocked, VaultStore,
+                         WrongPassword)
 
 _HEADER = Path(VAULT_DIR) / "vault.header"
 
 _stores: dict[str, VaultStore] = {}
 _roots: dict[str, Optional[Path]] = {}   # resolved path str -> 所属库根（None=明文）
+_roots_checked: dict[str, float] = {}     # V-17：None 判定最近一次复核时间（TTL）
 _guard = threading.RLock()
+_ROOTS_TTL = 5.0                          # 秒：明文命中超过 TTL 重新 stat 复核
 # 正在进程内加密（迁移）的库根（resolved str 小写）。此期间该库的 B 库与媒体可能
 # 一新一旧，任何业务读写都必须被拒绝（见 VaultBusy）；其它库不受影响。
 _sealing: set[str] = set()
+# V-03：每库一把 KDF 锁 + 进程级信号量 1（Argon2id 256MiB × N 并发会瞬时打爆内存）
+_kdf_locks: dict[str, threading.Lock] = {}
+_kdf_sem = threading.Semaphore(1)
+# V-26：空闲自动锁定——每库最近活动时间、在飞播放计数、活跃长任务计数
+_last_activity: dict[str, float] = {}
+_playing: dict[str, int] = {}
+_active_tasks: dict[str, int] = {}
+_idle_seconds: float = 1800.0     # 0 = 关闭空闲自动锁定
+_idle_grace: float = 1800.0       # 暂停/未播放多久算空闲（默认同 idle）
 
 
 def _key_of(root) -> str:
@@ -96,7 +110,9 @@ def is_vault_db(db_path) -> bool:
 def root_of(path) -> Optional[Path]:
     """向上找最近的、含 .vault/vault.header 的祖先目录；没找到返回 None。
 
-    结果按目录缓存（同一目录下成千上万个文件只做一次判断），逐级回填。
+    V-17：结果按目录缓存（同一目录下成千上万个文件只做一次判断），但「None=明文」
+    的命中超过 TTL（5s）后会重新向上 stat 复核一次，避免运维在服务运行期用 CLI
+    加密某库后本进程仍按明文服务（缓存永远不会失效）。
     """
     p = Path(path)
     try:
@@ -107,11 +123,18 @@ def root_of(path) -> Optional[Path]:
     found: Optional[Path] = None
     with _guard:
         cur = p if p.is_dir() else p.parent
+        now = time.monotonic()
         while True:
             key = str(cur)
             if key in _roots:
-                found = _roots[key]
-                break
+                cached = _roots[key]
+                if cached is not None:
+                    found = cached
+                    break
+                if _roots_checked.get(key, 0.0) + _ROOTS_TTL > now:
+                    found = None
+                    break
+                # 过期 None：当作未命中，继续向上找
             chain.append(key)
             if (cur / _HEADER).is_file():
                 found = cur
@@ -122,6 +145,7 @@ def root_of(path) -> Optional[Path]:
             cur = cur.parent
         for key in chain:
             _roots[key] = found
+            _roots_checked[key] = now
     return found
 
 
@@ -130,22 +154,30 @@ def is_vaulted(path) -> bool:
 
 
 def is_exempt(path) -> bool:
-    """方案 §5.5：库根下一层的敏感/工具目录不参与加密（archives/、restore/ 等）。
+    """方案 §5.5 + V-07：库根下一层的工具目录不参与加密；archives/ 按后缀白名单。
 
-    只判「相对库根的第一层目录名」，不做深层豁免，避免把 media/archives/ 之类
-    的真实媒体目录误豁免。库外路径一律 True（本来就不加密）。
+    只判「相对库根的第一层目录名」（+ archives/ 的后缀白名单），不做深层豁免，
+    避免把 media/archives/ 之类的真实媒体目录误豁免。库外路径一律 True。
     """
     root = root_of(path)
     if root is None:
         return True
+    path = Path(path)
     try:
-        rel = Path(path).resolve().relative_to(root)
+        rel = path.resolve().relative_to(root)
     except (OSError, ValueError):
         return True
     parts = rel.parts
     if not parts:
         return True
-    return parts[0].lower() in EXEMPT_DIR_NAMES
+    head = parts[0].lower()
+    if head in EXEMPT_DIR_NAMES:
+        return True
+    suffixes = EXEMPT_SUFFIX_BY_DIR.get(head)
+    if suffixes:
+        name = path.name.lower()
+        return any(name.endswith(suf) for suf in suffixes)
+    return False
 
 
 def should_seal(path) -> bool:
@@ -202,14 +234,60 @@ def require_unlocked(path) -> None:
         raise VaultLocked(f"保险箱未解锁: {root}")
 
 
-def unlock(path, password: bytes) -> VaultStore:
-    """解锁 path 所属的库。密码错误抛 WrongPassword（不会短路通过）。"""
+def unlock(path, password: bytes, *, timeout: float = 15.0) -> VaultStore:
+    """解锁 path 所属的库。密码错误抛 WrongPassword（不会短路通过）。
+
+    V-03：同一库串行 + 全进程同一时刻只允许一个 Argon2 在算；等不到抛 VaultBusy。
+    """
     root = root_of(path)
     if root is None:
         raise VaultLocked(f"该路径不在任何加密库内: {path}")
-    st = store(root)
-    st.unlock(password)     # 已解锁时同样走完整验证（方案 §5.6）
-    return st
+    key = _key_of(root)
+    with _guard:
+        lock = _kdf_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _kdf_locks[key] = lock
+    if not lock.acquire(timeout=timeout):
+        raise VaultBusy("该库正在解锁，请稍后重试")
+    try:
+        if not _kdf_sem.acquire(timeout=timeout):
+            raise VaultBusy("系统正在处理其他解锁请求，请稍后重试")
+        try:
+            st = store(root)
+            st.unlock(password)     # 已解锁时同样走完整验证（方案 §5.6）
+            return st
+        finally:
+            _kdf_sem.release()
+    finally:
+        lock.release()
+
+
+def change_password(path, old: bytes, new: bytes, *, timeout: float = 15.0) -> None:
+    """V-27 A 档：更换 path 所属库的口令（只重写 vault.header，不重加密媒体）。
+
+    复用 V-03 的每库 KDF 锁与进程级信号量，避免改密码时并发 Argon2id 打满内存。
+    """
+    root = root_of(path)
+    if root is None:
+        raise VaultLocked(f"该路径不在任何加密库内: {path}")
+    key = _key_of(root)
+    with _guard:
+        lock = _kdf_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _kdf_locks[key] = lock
+    if not lock.acquire(timeout=timeout):
+        raise VaultBusy("该库正在处理密钥操作，请稍后重试")
+    try:
+        if not _kdf_sem.acquire(timeout=timeout):
+            raise VaultBusy("系统正在处理其他密钥操作，请稍后重试")
+        try:
+            store(root).change_password(old, new)
+        finally:
+            _kdf_sem.release()
+    finally:
+        lock.release()
 
 
 def lock(path) -> None:
@@ -226,6 +304,165 @@ def lock_all() -> None:
     for st in stores:
         st.lock()
         _fire_lock(st.root)
+    with _guard:
+        _last_activity.clear()
+        _playing.clear()
+
+
+# --------------------------------------------------------------------------- #
+# V-26：空闲自动锁定
+# --------------------------------------------------------------------------- #
+def configure_idle(seconds: float, panic: float | None = None) -> None:
+    """设置空闲阈值（0 或负数=关闭）。panic/grace 缺省与 seconds 相同。"""
+    global _idle_seconds, _idle_grace
+    with _guard:
+        _idle_seconds = float(seconds or 0)
+        _idle_grace = float(panic if panic is not None else seconds or 0)
+
+
+def idle_config() -> dict:
+    with _guard:
+        return {"idle_seconds": _idle_seconds, "grace_seconds": _idle_grace}
+
+
+def touch(path) -> None:
+    """记一次业务活动（只对加密库生效；排除轮询请求由调用方保证）。"""
+    root = root_of(path)
+    if root is None:
+        return
+    with _guard:
+        _last_activity[_key_of(root)] = time.monotonic()
+
+
+def begin_play(path) -> None:
+    """媒体传输/播放开始：期间不计空闲（serve_file / keepalive）。"""
+    root = root_of(path)
+    if root is None:
+        return
+    with _guard:
+        k = _key_of(root)
+        _playing[k] = _playing.get(k, 0) + 1
+        _last_activity[k] = time.monotonic()
+
+
+def end_play(path) -> None:
+    root = root_of(path)
+    if root is None:
+        return
+    with _guard:
+        k = _key_of(root)
+        n = _playing.get(k, 0)
+        if n <= 1:
+            _playing.pop(k, None)
+        else:
+            _playing[k] = n - 1
+        _last_activity[k] = time.monotonic()
+
+
+def begin_task(root) -> None:
+    """长任务（归档/补图/视觉/缩略图体检）开始：持有活跃 CancelToken 期间不自动锁定。"""
+    if root is None:
+        return
+    with _guard:
+        k = _key_of(root)
+        _active_tasks[k] = _active_tasks.get(k, 0) + 1
+
+
+def end_task(root) -> None:
+    if root is None:
+        return
+    with _guard:
+        k = _key_of(root)
+        n = _active_tasks.get(k, 0)
+        if n <= 1:
+            _active_tasks.pop(k, None)
+        else:
+            _active_tasks[k] = n - 1
+
+
+def idle_snapshot(path) -> dict:
+    """给前端/客户端的状态：limit 与距锁定还剩多少秒。"""
+    root = root_of(path)
+    with _guard:
+        limit = _idle_seconds
+        grace = _idle_grace
+        if root is None:
+            return {"idle_seconds": limit, "idle_limit": limit, "will_lock_in": None}
+        k = _key_of(root)
+        last = _last_activity.get(k, 0.0)
+        playing = _playing.get(k, 0) > 0
+    if limit <= 0:
+        return {"idle_seconds": limit, "idle_limit": limit, "will_lock_in": None}
+    if playing or last <= 0:
+        return {"idle_seconds": limit, "idle_limit": limit, "will_lock_in": None}
+    remain = int(max(0.0, grace - (time.monotonic() - last)))
+    return {"idle_seconds": limit, "idle_limit": limit, "will_lock_in": remain}
+
+
+def lock_idle(now: float | None = None) -> list[str]:
+    """V-26：遍历已解锁且非加密中的库，空闲超过阈值的锁定。返回被锁库根列表。
+
+    跳过：未解锁、正在加密（sealing）或迁移中、有在飞播放、有活跃长任务。
+    """
+    with _guard:
+        limit = _idle_seconds
+        grace = _idle_grace
+        sealing = set(_sealing)
+        stores = list(_stores.items())
+    if limit <= 0:
+        return []
+    now = time.monotonic() if now is None else now
+    locked: list[str] = []
+    for key, st in stores:
+        if not st.unlocked:
+            continue
+        # _stores 的键是未小写的 resolve 路径，活动/播放/任务计数一律用 _key_of 小写键
+        k = _key_of(st.root)
+        if k in sealing:
+            continue
+        if st.state not in (None, "READY"):
+            continue
+        with _guard:
+            if _playing.get(k, 0) > 0:
+                continue
+            if _active_tasks.get(k, 0) > 0:
+                continue
+            last = _last_activity.get(k, 0.0)
+        if last <= 0:
+            # 解锁后没有任何业务活动：以解锁时刻起算
+            with _guard:
+                _last_activity[k] = now
+            continue
+        if now - last >= grace:
+            st.lock()
+            _fire_lock(st.root)
+            with _guard:
+                _last_activity.pop(k, None)
+                _playing.pop(k, None)
+            locked.append(str(st.root))
+    return locked
+
+
+_idle_thread: Optional[threading.Thread] = None
+
+
+def start_idle_watcher(interval: float = 20.0) -> None:
+    """启动后台空闲清扫线程（daemon，一次创建；异常不外抛）。"""
+    global _idle_thread
+    with _guard:
+        if _idle_thread is not None and _idle_thread.is_alive():
+            return
+        def _loop():
+            while True:
+                try:
+                    time.sleep(interval)
+                    if _idle_seconds > 0:
+                        lock_idle()
+                except Exception:
+                    pass
+        _idle_thread = threading.Thread(target=_loop, daemon=True,
+                                        name="vault-idle-watcher")
+        _idle_thread.start()
 
 
 # --------------------------------------------------------------------------- #
@@ -257,9 +494,10 @@ class CancelToken:
     任务结束时务必 token.close() 注销，避免回调里持有已死的任务对象。
     """
 
-    def __init__(self):
+    def __init__(self, root=None):
         self._stopped = threading.Event()
         self._closed = False
+        self._root = root
         runtime_self = self
 
         def _cb(_root):
@@ -268,6 +506,9 @@ class CancelToken:
         self._cb = _cb
         with _guard:
             _lock_listeners.append(_cb)
+        # V-26：有活跃长任务的库在任务期间不被自动锁定
+        if root is not None:
+            begin_task(root)
 
     @property
     def stopped(self) -> bool:
@@ -285,6 +526,8 @@ class CancelToken:
                 _lock_listeners.remove(self._cb)
             except ValueError:
                 pass
+        if self._root is not None:
+            end_task(self._root)
 
 
 def forget_paths(root) -> None:
@@ -302,6 +545,7 @@ def forget_paths(root) -> None:
         for k in list(_roots):
             if str(k).lower().startswith(prefix):
                 _roots.pop(k, None)
+                _roots_checked.pop(k, None)
 
 
 def forget(root) -> None:
@@ -322,27 +566,39 @@ def forget(root) -> None:
                     or (_roots[k] is not None
                         and str(_roots[k]).lower().startswith(prefix))):
                 _roots.pop(k, None)
+                _roots_checked.pop(k, None)
 
 
 # --------------------------------------------------------------------------- #
 # B 库连接
 # --------------------------------------------------------------------------- #
-def open_db(db_path, *, timeout: float = 10, row_factory: bool = True):
-    """打开 B 库：已 SQLCipher 化的库走加密连接（须已解锁），明文库走普通 sqlite3。
+def _plain_connect(db_path, *, timeout: float = 10, row_factory: bool = True):
+    import sqlite3
+    conn = sqlite3.connect(str(db_path), timeout=timeout)
+    if row_factory:
+        conn.row_factory = sqlite3.Row
+    return conn
 
-    按**文件头**判定而不是按库根判定：方案 §5.8 明确 A 库 index.sqlite 在加密库内
-    仍保持明文，不能因为它在 .vault 下就要求解锁。
+
+def open_db(db_path, *, timeout: float = 10, row_factory: bool = True):
+    """打开 B 库：V-06 改为「库根事实 + 角色白名单」，不再用文件头嗅探降级。
+
+    - 库根无 .vault → 明文库，普通 sqlite3；
+    - 库根有 .vault → 只有 A 库 index.sqlite（按文件名白名单）允许明文；
+      B 库必须是 SQLCipher。缺失/空文件/被换成明文 SQLite 一律抛 VaultCorrupt，
+      绝不回落明文打开（否则 _upgrade_b_schema 会建出明文 B 库）。
     """
     require_not_sealing(db_path)   # 加密中的库：B 库可能还是明文但媒体已是密文
-    if not database.is_vault_db(db_path):
-        import sqlite3
-        conn = sqlite3.connect(str(db_path), timeout=timeout)
-        if row_factory:
-            conn.row_factory = sqlite3.Row
-        return conn
     root = root_of(db_path)
     if root is None:
-        raise VaultLocked(f"加密库不在任何保险箱内: {db_path}")
+        return _plain_connect(db_path, timeout=timeout, row_factory=row_factory)
+    # 方案 §5.8：A 库 index.sqlite 在加密库内保持明文——按文件名白名单放行
+    if Path(db_path).name.lower() == "index.sqlite":
+        return _plain_connect(db_path, timeout=timeout, row_factory=row_factory)
+    if not database.is_vault_db(db_path):
+        raise VaultCorrupt(
+            f"B 库缺失或已被替换为明文库：{db_path}\n"
+            "拒绝降级打开。请从备份恢复，或运行 python db_check.py 排查。")
     st = store(root)
     if not st.unlocked:
         raise VaultLocked(f"保险箱未解锁: {root}")
@@ -361,10 +617,18 @@ def is_vault_file(path) -> bool:
 
 
 def plain_size(path) -> int:
-    """明文大小（加密文件读头，明文文件读 stat）。HEAD/Content-Length 用。"""
+    """明文大小（加密文件读头，明文文件读 stat）。HEAD/Content-Length 用。
+
+    V-09：先解锁后读头；加密库内非豁免、非 PVLT 文件抛 VaultFormatError。
+    """
+    require_not_sealing(path)
     st = store_for_path(path)
-    if st is None or not looks_like_vault_file(path):
+    if st is None or is_exempt(path):
         return Path(path).stat().st_size
+    if not st.unlocked:
+        raise VaultLocked(f"保险箱未解锁: {st.root}")
+    if not looks_like_vault_file(path):
+        raise VaultFormatError(f"加密库内非密文文件: {path}")
     with open(path, "rb") as fh:
         return unpack_header(fh.read(HEADER_LEN)).plain_size
 
@@ -373,30 +637,42 @@ def plain_stat(path) -> tuple[int, float]:
     """明文语义的 (size, mtime)：加密文件 size 取头里的 plain_size，mtime 已由写入侧回写。
 
     方案 §5.4：B 库 size/mtime 两列必须保持明文语义，幂等快路径才能命中。
+    V-09：同 plain_size，锁定状态不得旁路读头元数据。
     """
     path = Path(path)
-    st = path.stat()
+    require_not_sealing(path)
+    st = store_for_path(path)
+    stat = path.stat()
+    if st is None or is_exempt(path):
+        return stat.st_size, stat.st_mtime
+    if not st.unlocked:
+        raise VaultLocked(f"保险箱未解锁: {st.root}")
     if not looks_like_vault_file(path):
-        return st.st_size, st.st_mtime
+        raise VaultFormatError(f"加密库内非密文文件: {path}")
     with open(path, "rb") as fh:
-        return unpack_header(fh.read(HEADER_LEN)).plain_size, st.st_mtime
+        return unpack_header(fh.read(HEADER_LEN)).plain_size, stat.st_mtime
 
 
 def sha256_plain_file(path) -> str:
-    """明文内容的 sha256（加密文件解密流计算，明文文件直接读）。"""
+    """明文内容的 sha256（加密文件解密流计算，明文文件直接读）。
+
+    V-08：加密库内非豁免明文 → fail-closed（先判解锁再判格式）。
+    """
     import hashlib
     path = Path(path)
-    if not looks_like_vault_file(path):
+    require_not_sealing(path)
+    st = store_for_path(path)
+    if st is None or is_exempt(path):
         h = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                 h.update(chunk)
         return h.hexdigest()
-    st = store_for_path(path)
-    if st is None:
-        raise VaultLocked(f"加密文件不在已登记的库内: {path}")
     if not st.unlocked:
         raise VaultLocked(f"保险箱未解锁: {st.root}")
+    if not looks_like_vault_file(path):
+        raise VaultFormatError(
+            f"加密库内发现非密文文件（拒绝明文降级读取）: {path}")
     with EncryptedFileReader(path, st) as rd:
         return rd.sha256_plain()
 
@@ -404,16 +680,18 @@ def sha256_plain_file(path) -> str:
 def open_media(path) -> Optional[object]:
     """返回可 read/readinto/seek/tell 的对象；明文库返回普通文件对象。
 
-    加密库未解锁 → VaultLocked；调用方必须 close()。
+    加密库未解锁 → VaultLocked；加密库内非豁免明文 → VaultFormatError
+    （V-08：先判解锁，再判格式，绝不把库内明文按明文返回）。调用方必须 close()。
     """
     require_not_sealing(path)
     st = store_for_path(path)
-    if st is None:
+    if st is None or is_exempt(path):
         return open(path, "rb")
-    if not looks_like_vault_file(path):
-        return open(path, "rb")   # 库已加密但该文件仍是明文（迁移未覆盖），按明文读
     if not st.unlocked:
         raise VaultLocked(f"保险箱未解锁: {st.root}")
+    if not looks_like_vault_file(path):
+        raise VaultFormatError(
+            f"加密库内发现非密文文件（拒绝明文降级读取）: {path}")
     return EncryptedFileReader(path, st)
 
 

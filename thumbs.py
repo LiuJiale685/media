@@ -89,6 +89,22 @@ def _close_quietly(obj) -> None:
         pass
 
 
+def sweep_thumb_tmp(thumb_dir: Path) -> list[str]:
+    """V-13：清扫缩略图目录里异常退出遗留的 *.tmp（抽帧被强杀、断电后的明文半成品）。"""
+    removed: list[str] = []
+    d = Path(thumb_dir)
+    if not d.is_dir():
+        return removed
+    for p in d.glob("*.tmp"):
+        try:
+            if p.is_file():
+                p.unlink(missing_ok=True)
+                removed.append(str(p))
+        except OSError:
+            pass
+    return removed
+
+
 def _av_extract(src: Path, dest: Path, seek: float,
                 seal: bool = True) -> tuple[bool, str]:
     """PyAV 抽帧 → JPEG（方案 §2.1：让 ffmpeg 子进程彻底退场）。

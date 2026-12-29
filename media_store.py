@@ -382,7 +382,8 @@ def save_config(cfg: dict, path: Path | str | None = None) -> None:
 
 # 媒体端独占配置（libraries.json）：库列表 / 活跃库 / 归档密码。
 _MEDIA_CONFIG_KEYS = ("libraries", "active_library", "archive_password",
-                      "telegram_source_dir")
+                      "telegram_source_dir", "vault_idle_seconds",
+                      "vault_pause_grace")
 _config_split_done = False
 
 
@@ -1038,7 +1039,13 @@ def open_a_db(path: Path) -> sqlite3.Connection:
 
     媒体端在迁移/同步等只读或补齐场景偶尔需要开 A；A 库仍由下载端写入，
     此处只按 A_SCHEMA 结构建库，不涉及任何业务列。
+
+    V-20：只接受 index.sqlite（A 库角色断言）——A 库在加密库内按设计保持明文，
+    误传 media.sqlite 会以明文打开加密库路径并触发建表。
     """
+    path = Path(path)
+    if path.name.lower() != "index.sqlite":
+        raise ValueError(f"open_a_db 只接受 index.sqlite，收到: {path.name}")
     conn = sqlite3.connect(path, timeout=10)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -1079,7 +1086,7 @@ def open_b_db(path: Path) -> sqlite3.Connection:
         from vault.vaultstore import VaultBusy
         raise VaultBusy(f"媒体库正在加密中: {path}")
     if vault_runtime is not None and vault_runtime.root_of(path) is not None:
-        # 方案 §5.8：库内 B 库必须先解锁；锁定状态下绝不打开（含迁移中的半状态），
+        # 方案 §5.8 + V-06：库内 B 库必须先解锁；锁定状态下绝不打开（含迁移中的半状态），
         # 避免「.vault 存在但服务回落明文读」的降级路径。
         conn = vault_runtime.open_db(path, timeout=10)
         try:
@@ -1119,10 +1126,13 @@ def connect_read(db_path: Path) -> sqlite3.Connection:
     media_service 里的 `_connect` 指向本函数（连接层按库判定，方案 §2.2）。
     """
     # 加密中的库：媒体与 B 库可能一新一旧，任何查询都必须拒绝（→ 409 sealing）
-    if vault_runtime is not None and vault_runtime.is_sealing(db_path):
+    if vault_runtime is None:
+        return connect_db(db_path)
+    # V-20：is_sealing 对新连接也须拒绝；V-06：是否加密库按库根判定（不按文件头）
+    if vault_runtime.is_sealing(db_path):
         from vault.vaultstore import VaultBusy
         raise VaultBusy(f"媒体库正在加密中: {db_path}")
-    if vault_runtime.is_vault_db(db_path):
+    if vault_runtime.root_of(db_path) is not None:
         return vault_runtime.open_db(db_path, timeout=5)
     return connect_db(db_path)
 

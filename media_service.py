@@ -41,14 +41,22 @@ import migrate_library
 import media_store as ml
 import visual_dedup
 
+class _BodyRejected(Exception):
+    """V-14：read_json 已发出 415，调用栈直接 unwind 回 do_POST。"""
+
+
 try:  # 保险箱（方案 docs/plans/媒体库加密保险箱方案.md）是可选能力
     from vault import migrate as vault_migrate
+    from vault import policy as vault_policy
     from vault import runtime as vault
-    from vault.vaultstore import (VaultBusy, VaultError, VaultLocked,
-                                  WrongPassword)
+    from vault.format import VaultFormatError
+    from vault.vaultstore import (VaultBusy, VaultCorrupt, VaultError,
+                                  VaultLocked, WrongPassword)
 except Exception:  # pragma: no cover - 缺依赖时纯明文库照常工作
     vault = None
+    vault_policy = None
     vault_migrate = None
+    VaultCorrupt = VaultError
 
     class VaultLocked(Exception):
         pass
@@ -60,6 +68,9 @@ except Exception:  # pragma: no cover - 缺依赖时纯明文库照常工作
         pass
 
     class WrongPassword(VaultError):
+        pass
+
+    class VaultFormatError(Exception):
         pass
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -2232,7 +2243,7 @@ def run_thumb_repair(lib: dict) -> None:
             THUMB_REPAIR_JOB.finish("保险箱已锁定，请先解锁")
             return
         try:
-            cancel = vault.CancelToken() if vault else None
+            cancel = vault.CancelToken(lib_root) if vault else None
             try:
                 summary = thumbs.repair_missing_thumbs(
                     lib_root, conn, cfg, emit=THUMB_REPAIR_JOB.update,
@@ -2301,7 +2312,7 @@ def run_visual_scan(lib: dict) -> None:
             VISUAL_JOB.finish("保险箱已锁定，请先解锁")
             return
         try:
-            cancel = vault.CancelToken() if vault else None
+            cancel = vault.CancelToken(lib_root) if vault else None
             try:
                 summary = visual_dedup.scan_library(
                     lib_root, conn, cfg, emit=VISUAL_JOB.update, cancel=cancel)
@@ -3473,31 +3484,131 @@ def vault_status(library_id: str | None) -> dict:
             "locked": bool(vroot is not None and not vault.store(vroot).unlocked),
             "state": vault.store(vroot).state if vroot is not None else None,
         })
+    idle = vault.idle_snapshot(root) if exists else {}
     return {
         "vaulted": exists,
         "locked": bool(st is not None and not st.unlocked),
         "state": st.state if st is not None else None,
         "supported": True,
         "libraries": libs,
+        # V-26：空闲自动锁定可见性（limit=0 表示关闭）
+        **idle,
     }
 
 
-def _vault_unlock(library_id: str | None, password: str) -> tuple[dict, int]:
-    """解锁。已解锁状态下同样走完整密码验证（错密码 401，不得短路通过）。"""
+# V-03：解锁失败限速（键 = (client_ip, root_key)），与 auth._fails 分开计数。
+UNLOCK_MAX_FAILS = 5
+UNLOCK_LOCK_SECONDS = 300
+_unlock_fails: dict[tuple[str, str], tuple[int, float]] = {}
+_unlock_fails_lock = threading.Lock()
+
+
+def _unlock_root_key(root: Path) -> str:
+    try:
+        return str(root.resolve()).lower()
+    except OSError:
+        return str(root.absolute()).lower()
+
+
+def _unlock_blocked_seconds(client: str, key: str) -> int:
+    """返回还需等待的秒数；0 表示未限速（窗口已过则顺带清零）。"""
+    now = time.time()
+    with _unlock_fails_lock:
+        count, last_ts = _unlock_fails.get((client, key), (0, 0.0))
+        if count >= UNLOCK_MAX_FAILS:
+            remain = int(UNLOCK_LOCK_SECONDS - (now - last_ts)) + 1
+            if remain > 0:
+                return remain
+            _unlock_fails.pop((client, key), None)
+    return 0
+
+
+def _unlock_record_fail(client: str, key: str) -> None:
+    now = time.time()
+    with _unlock_fails_lock:
+        count, last_ts = _unlock_fails.get((client, key), (0, 0.0))
+        if now - last_ts > UNLOCK_LOCK_SECONDS:
+            count = 0
+        _unlock_fails[(client, key)] = (count + 1, now)
+
+
+def _unlock_clear_fails(client: str, key: str) -> None:
+    with _unlock_fails_lock:
+        _unlock_fails.pop((client, key), None)
+
+
+def _vault_unlock(library_id: str | None, password: str,
+                  client: str = "?") -> tuple[dict, int, list[tuple[str, str]] | None]:
+    """解锁。已解锁状态下同样走完整密码验证（错密码 401，不得短路通过）。
+
+    V-03：限速在进 KDF 之前判断（避免被限速的请求还去抢锁）；成功清零。
+    """
     if vault is None:
-        return {"ok": False, "error": "当前环境未安装保险箱依赖"}, 501
+        return {"ok": False, "error": "当前环境未安装保险箱依赖"}, 501, None
     root = _lib_root_or_active(library_id)
     if vault.root_of(root) is None:
-        return {"ok": False, "error": "该库不是加密库"}, 400
+        return {"ok": False, "error": "该库不是加密库"}, 400, None
+    rkey = _unlock_root_key(root)
+    remain = _unlock_blocked_seconds(client, rkey)
+    if remain:
+        return ({"ok": False,
+                 "error": f"密码错误次数过多，请 {remain} 秒后再试"}, 429,
+                [("Retry-After", str(remain))])
     if not password:
-        return {"ok": False, "error": "密码不能为空"}, 400
+        return {"ok": False, "error": "密码不能为空"}, 400, None
     try:
         vault.unlock(root, password.encode("utf-8"))
     except WrongPassword:
-        return {"ok": False, "error": "密码错误"}, 401
+        _unlock_record_fail(client, rkey)
+        return {"ok": False, "error": "密码错误"}, 401, None
+    except VaultBusy as exc:
+        return {"ok": False, "error": str(exc) or "系统正在处理其他解锁请求，请稍后重试"}, 503, None
     except VaultError as exc:
-        return {"ok": False, "error": str(exc)}, 400
-    return {"ok": True, "locked": False}, 200
+        return {"ok": False, "error": str(exc)}, 400, None
+    _unlock_clear_fails(client, rkey)
+    if vault is not None:
+        vault.touch(root)
+    return {"ok": True, "locked": False}, 200, None
+
+
+def _vault_change_password(library_id: str | None, old_password: str,
+                           new_password: str, client: str = "?"
+                           ) -> tuple[dict, int, list[tuple[str, str]] | None]:
+    """V-27 A 档：修改保险箱密码（只重写 vault.header，不重加密媒体）。"""
+    if vault is None:
+        return {"ok": False, "error": "当前环境未安装保险箱依赖"}, 501, None
+    root = _lib_root_or_active(library_id)
+    if vault.root_of(root) is None:
+        return {"ok": False, "error": "该库不是加密库"}, 400, None
+    st = vault.store(root)
+    if not st.unlocked:
+        return {"ok": False, "error": "保险箱已锁定，请先解锁"}, 423, None
+    rkey = _unlock_root_key(root)
+    remain = _unlock_blocked_seconds(client, rkey)
+    if remain:
+        return ({"ok": False,
+                 "error": f"密码错误次数过多，请 {remain} 秒后再试"}, 429,
+                [("Retry-After", str(remain))])
+    if not old_password:
+        return {"ok": False, "error": "旧密码不能为空"}, 400, None
+    if not new_password:
+        return {"ok": False, "error": "新密码不能为空"}, 400, None
+    try:
+        vault.change_password(root, old_password.encode("utf-8"),
+                              new_password.encode("utf-8"))
+    except WrongPassword:
+        _unlock_record_fail(client, rkey)
+        return {"ok": False, "error": "旧密码错误"}, 401, None
+    except VaultBusy as exc:
+        return {"ok": False, "error": str(exc) or "系统忙，请稍后重试"}, 503, None
+    except VaultError as exc:
+        return {"ok": False, "error": str(exc)}, 400, None
+    _unlock_clear_fails(client, rkey)
+    return {
+        "ok": True,
+        "notice": "密码已修改。请用新的 .vault/vault.header 替换所有异地备份的旧 header；"
+                  "旧 header 配旧密码仍可解开该库（A 档）。",
+    }, 200, None
 
 
 def _vault_lock(library_id: str | None) -> tuple[bool, str | None]:
@@ -3708,8 +3819,9 @@ def start_seal_job(lib_id: str | None, password: str,
         raise ValueError(f"库「{lib['name']}」已经是加密库")
     if not password:
         raise ValueError("密码不能为空")
-    if len(password) < 8:
-        raise ValueError("密码至少 8 个字符")
+    err = vault_policy.check_vault_password(password) if vault_policy else None
+    if err:
+        raise ValueError(err)
 
     SEAL_JOB.begin(lib, root)
     pw = password.encode("utf-8")
@@ -3737,6 +3849,12 @@ def start_seal_job(lib_id: str | None, password: str,
             # 本次 create/unlock 出来，不能清，否则用户要再输一次密码。
             vault.forget_paths(root)
             SEAL_JOB.summary = stats
+            # V-05：与 CLI --prune 共用清理逻辑（仅 READY 且无未提交组时生效）
+            if store.state == vault_migrate.STATE_READY:
+                try:
+                    vault_migrate.prune_migration_artifacts(store)
+                except Exception:
+                    pass
             SEAL_JOB.finish()
         except BaseException as exc:      # noqa: BLE001 - 后台任务必须兜住一切
             SEAL_JOB.finish(str(exc) or exc.__class__.__name__)
@@ -3771,6 +3889,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "MediaService/1.0"
     # 见上方 AUTH_DISABLED_BY_DEFAULT；由 main() 按启动参数写入。
     AUTH_DISABLED = AUTH_DISABLED_BY_DEFAULT
+    # V-14：由 main() 按 --https 写入；为 True 时会话 Cookie 加 Secure
+    HTTPS_ENABLED = False
 
     def log_message(self, fmt, *args):
         pass
@@ -3797,13 +3917,55 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def read_json(self) -> dict:
+        # V-14：带请求体的 POST 必须声明 application/json（含 ; charset=utf-8），否则 415。
+        # 无请求体（Content-Length 为 0/缺失）的接口（pick-folder / activate / logout）
+        # 不要求 Content-Type —— 它们没有可被 CSRF 篡改的负载，且前后端都不发这个头。
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
             return {}
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self.send_error_json("Content-Type 必须为 application/json", 415)
+            raise _BodyRejected()
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return {}
+
+    # V-26：不计入空闲的路径（否则 1.5s 轮询会让计时永不推进）
+    IDLE_EXEMPT_PREFIXES = ("/api/status", "/api/vault/status", "/api/vault/seal/status",
+                            "/api/auth/session", "/api/vault/keepalive",
+                            "/api/libraries", "/api/migrate/status")
+
+    def _note_vault_activity(self, path: str, query: dict | None = None) -> None:
+        """V-26：业务请求记账为活动；只对加密库生效，轮询/静态资源不计。"""
+        if vault is None or path.startswith(self.IDLE_EXEMPT_PREFIXES):
+            return
+        if path.startswith("/api/vault/"):
+            return          # 保险箱自身状态查询不续命（解锁本身单独处理）
+        if path.startswith(("/media/", "/thumb/", "/.thumbs/")):
+            return          # 媒体传输由 serve_file 的 begin_play/end_play 计时
+        if not path.startswith("/api/"):
+            return          # 静态资源
+        lib_id = None
+        if query:
+            lib_id = (query.get("library", [""])[0] or None)
+        try:
+            root = _lib_root_or_active(lib_id)
+            vault.touch(root)
+        except Exception:
+            pass
+
+    def _check_origin(self) -> bool:
+        """V-14：状态变更接口校验 Origin（缺失退回 Referer，都缺则放行非浏览器客户端）。"""
+        host = self.headers.get("Host") or ""
+        origin = self.headers.get("Origin")
+        if origin:
+            return urllib.parse.urlparse(origin).netloc.lower() == host.lower()
+        referer = self.headers.get("Referer")
+        if referer:
+            return urllib.parse.urlparse(referer).netloc.lower() == host.lower()
+        return True
 
     def _lib_from_body(self, body: dict) -> dict | None:
         """POST 请求里按 library_id 取库；缺省/不存在时回退活跃库。"""
@@ -3854,14 +4016,17 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _set_session_cookie(self, token: str, ttl: int) -> list[tuple[str, str]]:
+        # V-14：仅 --https 部署时加 Secure（HTTP 下强制加会让登录完全失效）
+        secure = "; Secure" if Handler.HTTPS_ENABLED else ""
         return [("Set-Cookie",
                  f"{auth_mod.SESSION_COOKIE}={token}; Path=/; Max-Age={ttl}; "
-                 "HttpOnly; SameSite=Strict")]
+                 f"HttpOnly; SameSite=Strict{secure}")]
 
     def _clear_session_cookie(self) -> list[tuple[str, str]]:
+        secure = "; Secure" if Handler.HTTPS_ENABLED else ""
         return [("Set-Cookie",
                  f"{auth_mod.SESSION_COOKIE}=; Path=/; Max-Age=0; "
-                 "HttpOnly; SameSite=Strict")]
+                 f"HttpOnly; SameSite=Strict{secure}")]
 
     # -- 路由 ------------------------------------------------------------ #
     def send_sealing_json(self) -> None:
@@ -3882,6 +4047,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self._handle_post()
+        except _BodyRejected:
+            return          # V-14：read_json 已发出 415 响应
         except VaultBusy:
             self.send_sealing_json()
         except VaultLocked:
@@ -3894,6 +4061,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if self._deny(path):
             return
+
+        self._note_vault_activity(path, query)
 
         if path == "/api/auth/session":
             user = self.current_user()
@@ -4212,6 +4381,11 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_post(self):
         path = urllib.parse.urlparse(self.path).path
 
+        # V-14：所有 POST 先校验 Origin/Referer（login/logout 也在内）
+        if not self._check_origin():
+            self.send_error_json("跨站请求被拒绝（Origin/Referer 不匹配）", 403)
+            return
+
         if path == "/api/auth/login":
             body = self.read_json()
             try:
@@ -4233,11 +4407,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/auth/logout":
             self.send_json({"ok": True}, headers=self._clear_session_cookie())
             return
+
+        if self._deny(path):
+            return
+
+        self._note_vault_activity(path)
+
+        # V-02：四个 vault 接口一律在 _deny 之后处理（此前在鉴权前，可免凭据爆破/劫持）
         if path == "/api/vault/unlock":
             body = self.read_json()
-            data, status = _vault_unlock(body.get("library_id"),
-                                         str(body.get("password") or ""))
-            self.send_json(data, status)
+            data, status, headers = _vault_unlock(
+                body.get("library_id"), str(body.get("password") or ""),
+                client=self._client())
+            self.send_json(data, status, headers=headers)
             return
         if path == "/api/vault/lock":
             body = self.read_json()
@@ -4248,8 +4430,33 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json({"ok": True, "locked": True})
             return
+        if path == "/api/vault/password":
+            # V-27 A 档：需登录（在 _deny 之后）、需已解锁、旧密码错误计入 V-03 限速
+            body = self.read_json()
+            data, status, headers = _vault_change_password(
+                body.get("library_id"), str(body.get("old_password") or ""),
+                str(body.get("new_password") or ""), client=self._client())
+            self.send_json(data, status, headers=headers)
+            return
+        if path == "/api/vault/keepalive":
+            # V-26：播放/活跃心跳（需登录，见 _deny；保持解锁直到停止心跳）
+            body = self.read_json()
+            if vault is not None:
+                try:
+                    root = _lib_root_or_active(body.get("library_id"))
+                    if vault.root_of(root) is not None:
+                        vault.touch(root)
+                        vault.begin_play(root)
+                        vault.end_play(root)
+                except Exception:
+                    pass
+            self.send_json({"ok": True, "locked": False})
+            return
         if path == "/api/vault/seal/start":
             body = self.read_json()
+            if str(body.get("confirm") or "") != "SEAL":
+                self.send_error_json("缺少确认字段（confirm 需为 SEAL）", 400)
+                return
             try:
                 snap = start_seal_job(body.get("library_id"),
                                       str(body.get("password") or ""),
@@ -4268,9 +4475,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json(str(exc), 400)
                 return
             self.send_json(data)
-            return
-
-        if self._deny(path):
             return
 
         if path == "/api/archive/password":
@@ -5050,6 +5254,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urllib.parse.urlparse(self.path).path
+        # V-14：DELETE 同样校验 Origin/Referer
+        if not self._check_origin():
+            self.send_error_json("跨站请求被拒绝（Origin/Referer 不匹配）", 403)
+            return
         if self._deny(path):
             return
         if path.startswith("/api/libraries/"):
@@ -5094,7 +5302,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        # V-12：加密库缩略图不得被浏览器缓存（锁定后缓存仍可见）；明文库去掉 public
+        if vault and vault.is_vaulted(path):
+            self.send_header("Cache-Control", "private, no-store")
+        else:
+            self.send_header("Cache-Control", "private, max-age=31536000, immutable")
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -5116,8 +5328,13 @@ class Handler(BaseHTTPRequestHandler):
         except VaultLocked:
             self.send_error_json("保险箱已锁定", 423)
             return
+        except VaultFormatError as exc:
+            # V-08：加密库内非密文/头损坏 → 500 + 明确提示（不是 404，避免误判为文件消失）
+            self.send_error_json(
+                f"{exc}\n请运行 python vault_migrate.py reseal <库根> 巡检并重新加密明文残留",
+                500)
+            return
         except Exception:
-            # 密文头不合法（VaultFormatError）或文件已不在，都按找不到处理
             self.send_error(404)
             return
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -5147,18 +5364,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-cache" if path.suffix.lower() in
-                         (".html", ".css", ".js") else "public, max-age=3600")
+        # V-12：加密库资源 private, no-store（保留 ETag/Last-Modified 供 304）；
+        # 非加密库 private, max-age=3600（不再带 public）
+        if vault and vault.is_vaulted(path):
+            cache = "private, no-store"
+        elif path.suffix.lower() in (".html", ".css", ".js"):
+            cache = "no-cache"
+        else:
+            cache = "private, max-age=3600"
+        self.send_header("Cache-Control", cache)
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
 
         try:
             fh = vault.open_media(path) if vault else path.open("rb")
-        except (VaultLocked, VaultBusy):
-            return          # 发头之后才被锁定/开始加密：直接断流（不泄漏明文字节）
-        except OSError:
-            return
+        except (VaultLocked, VaultBusy, VaultFormatError):
+            return          # 发头之后才被锁定/开始加密/发现非密文：直接断流（不泄漏明文字节）
+        except (OSError, ValueError):
+            return          # V-19：reader 已被 _abort() 关闭句柄时读会抛 ValueError
+        # V-26：传输/播放期间不计空闲，结束后重新计时
+        if vault is not None:
+            vault.begin_play(path)
         try:
             fh.seek(start)
             remaining = length
@@ -5168,8 +5395,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
-        except (VaultLocked, VaultBusy):
-            pass            # 流式解密中途锁定/加密：立即停止，已发部分不可撤回
+        except (VaultLocked, VaultBusy, VaultFormatError, ValueError):
+            pass            # 流式解密中途锁定/加密/reader 被中止：立即停止，已发部分不可撤回
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
         finally:
@@ -5177,6 +5404,8 @@ class Handler(BaseHTTPRequestHandler):
                 fh.close()
             except Exception:
                 pass
+            if vault is not None:
+                vault.end_play(path)
 
 
 # --------------------------------------------------------------------------- #
@@ -5330,6 +5559,26 @@ def archive_confirm_cli(out_dir: Path, archive_id: str) -> None:
     if result["missing"]:
         print(f"注意：staging 中未找到 {result['missing']}（可能已被移动）。")
     print(f"已确认 {archive_id} 上传，staging 清理完成：{result['deleted']}。")
+
+
+def wipe_system_temp_leftovers() -> None:
+    """V-13：清理系统临时目录下历史遗留的 tg_* 明文临时目录（--wipe-temp）。"""
+    import shutil
+    import tempfile
+    base = Path(tempfile.gettempdir())
+    removed = 0
+    for pat in ("tg_archive_*", "tg_ledger_*", "tg_verify_*", "tg_manifest_*"):
+        for p in base.glob(pat):
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                removed += 1
+            elif p.is_file():
+                try:
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    print(f"已清扫系统临时目录 {base} 下 tg_* 遗留 {removed} 项")
 
 
 def export_ledger_cli(out_dir: Path, library_id: str) -> None:
@@ -5517,6 +5766,21 @@ def _assert_library_ready(lib: dict, db_path: Path) -> None:
         return
     state = vault.store(root).state
     if state in (None, "READY"):
+        # V-05：READY 库若遗留旧版明文快照，启动期只告警（不自动删）
+        legacy = root / ".vault" / "migration" / "backup" / "media.sqlite.bak"
+        if legacy.is_file():
+            print(f"  ! 库「{lib['name']}」遗留明文 B 库快照：{legacy}\n"
+                  "    确认无需回滚后请执行：python vault_migrate.py run <库根> --prune")
+        # V-06：.vault 存在 ⇒ B 库必须存在且为 SQLCipher；缺失/明文一律拒绝启动
+        if not db_path.exists():
+            raise SystemExit(
+                f"库「{lib['name']}」已有 .vault 但 B 库缺失：{db_path}\n"
+                "拒绝以明文模式启动。恢复路径：python vault_migrate.py rollback <库根>"
+                "，或 python media_service.py --rebuild-from-package <zip>")
+        if not vault.is_vault_db(db_path):
+            raise SystemExit(
+                f"库「{lib['name']}」已有 .vault 但 B 库不是 SQLCipher（可能被替换为明文）："
+                f"{db_path}\n拒绝降级启动。请从备份恢复，或运行 python db_check.py 排查。")
         return
     hint = {
         "MIGRATING": "迁移进行中，请等 vault_migrate.py run 跑完（中断则重跑续跑）",
@@ -5570,7 +5834,16 @@ def main() -> None:
                         help="回填历史已处置视觉判重组的组内统一标签（默认仅预览，配 --apply 才写库）")
     parser.add_argument("--apply", action="store_true",
                         help="配合 --backfill-dedup-tags 实际写入数据库")
+    parser.add_argument("--wipe-temp", action="store_true",
+                        help="清理系统 %%TEMP%% 下遗留的 tg_* 明文临时目录后退出")
+    parser.add_argument("--https", action="store_true",
+                        help="V-14：经 HTTPS 反代部署时启用，会话 Cookie 加 Secure")
     args = parser.parse_args()
+    Handler.HTTPS_ENABLED = bool(args.https)
+
+    if args.wipe_temp:
+        wipe_system_temp_leftovers()
+        return
 
     if run_cli(args):
         return
@@ -5582,6 +5855,22 @@ def main() -> None:
             ml.library_out_dir(lib).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             print(f"  ! 库「{lib['name']}」当前不可用（{exc}），按离线处理")
+            continue
+        # V-13：清扫上次异常退出遗留的 .tmp/tg_* 明文临时目录
+        try:
+            swept = cold_archive.sweep_temp_leftovers(ml.library_out_dir(lib))
+        except Exception:
+            swept = []
+        if swept:
+            print(f"  · 库「{lib['name']}」清扫遗留临时目录 {len(swept)} 项")
+        # V-13：缩略图目录里的 *.tmp 明文半成品（抽帧被强杀/断电残留）
+        try:
+            import thumbs as _thumbs
+            tt = _thumbs.sweep_thumb_tmp(ml.thumbs_dir_of(ml.library_out_dir(lib)))
+        except Exception:
+            tt = []
+        if tt:
+            print(f"  · 库「{lib['name']}」清扫缩略图 .tmp 残留 {len(tt)} 项")
 
     # Windows 的 SO_REUSEADDR 允许两个进程同时绑定同端口，启动前探测一次。
     # 监听 0.0.0.0 时用 127.0.0.1 探测，避免把通配地址当目标去连。
@@ -5600,9 +5889,10 @@ def main() -> None:
     # 结构升级推迟到解锁后的第一次连接（open_b_db 内含同一套升级）。
     for lib in ml.load_libraries()[0]:
         db_path = ml.library_db_path(lib)
+        # V-06：.vault 存在但 B 库缺失/为明文时，必须在「db 不存在就跳过」之前拦截
+        _assert_library_ready(lib, db_path)
         if not db_path.exists():
             continue
-        _assert_library_ready(lib, db_path)
         if vault is not None and vault.is_vault_db(db_path):
             print(f"  · 库「{lib['name']}」为加密库：启动即锁定，请先在页面解锁")
             continue
@@ -5619,6 +5909,30 @@ def main() -> None:
         print("  ! 检测到加密库，已强制启用登录门禁（忽略 --no-auth）")
         args.no_auth = False
         args.auth = True
+    # V-04：加密库 + 无登录账号 → 无人能登录也就无法解锁，直接拒绝启动
+    if vaulted_libs and not auth_mod.has_user():
+        raise SystemExit(
+            "检测到加密媒体库，但尚未创建登录账号。\n"
+            "请先执行：python media_service.py --set-user\n"
+            "（否则无人能登录，也就无法解锁保险箱）")
+    if vaulted_libs:
+        names = "、".join(f"「{lib['name']}」" for lib in vaulted_libs)
+        print(f"  加密库（需登录并解锁）：{names}")
+    # V-26：空闲自动锁定配置（默认 1800s，0 关闭）+ 后台清扫线程
+    if vault is not None:
+        scfg = ml.service_config()
+        try:
+            idle_s = float(scfg.get("vault_idle_seconds", 1800) or 0)
+        except (TypeError, ValueError):
+            idle_s = 1800.0
+        try:
+            grace_s = float(scfg.get("vault_pause_grace", idle_s) or idle_s)
+        except (TypeError, ValueError):
+            grace_s = idle_s
+        vault.configure_idle(idle_s, grace_s)
+        if idle_s > 0 and vaulted_libs:
+            vault.start_idle_watcher()
+            print(f"  空闲自动锁定：{int(idle_s)} 秒无操作（0 可关闭 vault_idle_seconds）")
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     # 0.0.0.0 不能直接当浏览器地址，本机用 127.0.0.1，另列出局域网地址供其他设备访问。

@@ -75,6 +75,7 @@ function parseTags(text){
 async function postTags(items, add, remove){
   const targets=items.map(it=>({library_id:it.library_id, sha256:it.sha256}));
   const r=await fetch("/api/tags",{method:"POST",
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({targets, add, remove})});
   return r.json();
 }
@@ -547,6 +548,7 @@ async function restoreFiles(items){
   const coldItems=items.filter(x=>x.state==="cold"||x.state==="restoring");
   if(!coldItems.length){ toast("所选文件都不是冷文件（已在本地）"); return; }
   const r=await fetch("/api/restore/start",{method:"POST",
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({msg_ids:ids})});
   const d=await r.json();
   if(d.need_download){
@@ -749,6 +751,7 @@ async function modalRemoveTag(tag){
 async function postCollections(items, add, remove){
   const targets=items.map(it=>({library_id:it.library_id, sha256:it.sha256}));
   const r=await fetch("/api/collections/update",{method:"POST",
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({targets, add, remove})});
   return r.json();
 }
@@ -894,6 +897,7 @@ async function dismissSuggestion(i){
   const s=sugItems[i];
   if(!s) return;
   const r=await fetch("/api/tag-suggestions/dismiss",{method:"POST",
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({ids:[s.id]})});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"弃用失败"); return; }
@@ -912,6 +916,7 @@ $("sugList").addEventListener("click",e=>{
 $("sugRestore").onclick=async()=>{
   const lib=viewer.state.library||"";
   const r=await fetch("/api/tag-suggestions/restore",{method:"POST",
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({library:lib})});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"恢复失败"); return; }
@@ -995,8 +1000,10 @@ async function openHistory(){
 
 async function doRestore(){
   if(!pendingRestore) return;
-  const r=await fetch("/api/tag-restore",{method:"POST",body:JSON.stringify({
-    library_id:pendingRestore.library_id, version:pendingRestore.version})});
+  const r=await fetch("/api/tag-restore",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      library_id:pendingRestore.library_id, version:pendingRestore.version})});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"恢复失败"); return; }
   toast(`已恢复该版本的标签（回滚 ${d.restored||0} 项）`);
@@ -1061,11 +1068,13 @@ async function reparentTag(tag){
   if(!p){ toast("上级标签不能为空"); return; }
   const lib=viewer.state.library||"";
   const pre=await fetch("/api/tags/reparent",{method:"POST",
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({library:lib, tag, parent:p, confirm:false})}).then(r=>r.json());
   if(!pre.ok){ toast(pre.error||"预演失败"); return; }
   if(!pre.affected){ toast("没有内容带这个标签，无需迁移"); return; }
   if(!confirm(`将把「${tag}」及其子标签整体挂到「${p}」下：\n影响 ${pre.affected} 项内容 / 来自 ${pre.groups} 个分组。\n执行可在标签历史里回滚。确认继续？`)) return;
   const d=await fetch("/api/tags/reparent",{method:"POST",
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({library:lib, tag, parent:p, confirm:true})}).then(r=>r.json());
   if(!d.ok){ toast(d.error||"迁移失败"); return; }
   toast(`已把「${tag}」挂到「${p}」下，影响 ${d.affected} 项`);
@@ -1080,8 +1089,10 @@ async function openTagManager(){
 
 async function deleteTag(tag,count){
   if(!confirm(`删除标签「${tag}」？\n共 ${count} 项内容会移除该标签。\n其余子标签会去掉前缀升为根级（如 ${tag}/子级 → 子级）。\n只删除标签，不会删除任何媒体文件。`)) return;
-  const r=await fetch("/api/tags/delete",{method:"POST",body:JSON.stringify({
-    library:viewer.state.library||"", tag})});
+  const r=await fetch("/api/tags/delete",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      library:viewer.state.library||"", tag})});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"删除失败"); return; }
   const extra=d.children?`，${d.children} 个子标签已升为根级`:"";
@@ -1120,8 +1131,10 @@ async function createCollection(){
   if((viewer.state.library||"")==="all"){ toast("请先选择一个具体的媒体库"); return; }
   const name=$("newCollName").value.trim();
   if(!name){ toast("请填写收藏夹名称"); return; }
-  const r=await fetch("/api/collections/create",{method:"POST",body:JSON.stringify({
-    library:viewer.state.library||"", name})});
+  const r=await fetch("/api/collections/create",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      library:viewer.state.library||"", name})});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"创建失败"); return; }
   $("newCollName").value="";
@@ -1131,8 +1144,10 @@ async function createCollection(){
 
 async function deleteCollection(id,name,count){
   if(!confirm(`删除收藏夹「${name}」？\n共 ${count} 项内容会移出该收藏夹。\n只删除收藏关系，不会删除任何媒体文件。`)) return;
-  const r=await fetch("/api/collections/delete",{method:"POST",body:JSON.stringify({
-    library:viewer.state.library||"", id})});
+  const r=await fetch("/api/collections/delete",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      library:viewer.state.library||"", id})});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"删除失败"); return; }
   toast(`已删除收藏夹「${name}」`);

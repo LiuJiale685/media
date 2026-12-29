@@ -36,6 +36,9 @@ HEADER_LEN = 120
 HEADER_BODY_LEN = 104  # 字段区长度（header_tag 的 AAD 覆盖对象）
 VERSION = 1
 CHUNK_SIZE = 1024 * 1024
+# V-23：头字段上界收紧（写入侧只产出 CHUNK_SIZE 分块；plain_size 上界 64 GiB）
+ALLOWED_CHUNK_SIZES = (CHUNK_SIZE,)
+MAX_PLAIN_SIZE = 64 * 1024 * 1024 * 1024
 WRAPPED_DEK_LEN = 48  # 32B DEK 密文 + 16B tag
 DEK_LEN = 32
 UUID_LEN = 16
@@ -119,9 +122,10 @@ def unpack_header(data: bytes) -> FileHeader:
         raise VaultFormatError(f"unsupported header length {hdr_len}")
     if version != VERSION:
         raise VaultFormatError(f"unsupported version {version}")
-    if chunk_size <= 0 or chunk_size > 64 * 1024 * 1024:
-        raise VaultFormatError(f"bad chunk_size {chunk_size}")
-    if plain_size > (1 << 50):
+    if chunk_size not in ALLOWED_CHUNK_SIZES:
+        raise VaultFormatError(
+            f"unsupported chunk_size {chunk_size} (expected {CHUNK_SIZE})")
+    if plain_size > MAX_PLAIN_SIZE:
         raise VaultFormatError(f"bad plain_size {plain_size}")
     if len(object_uuid) != UUID_LEN or len(nonce_prefix) != 16:
         raise VaultFormatError("uuid/nonce_prefix length error")

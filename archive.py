@@ -308,7 +308,10 @@ def pack_archive(bz_exe: Path, plan: dict, library_root: Path,
     # 方案 §5.5：bz.exe 只接受路径，加密库必须先把待归档成员解密到受控临时目录，
     # 打包结束后临时目录随 TemporaryDirectory 一并删除（不长期落明文）。
     vaulted = vault_runtime is not None and vault_runtime.is_vaulted(library_root)
-    with tempfile.TemporaryDirectory(prefix="tg_archive_") as td:
+    # V-13：临时目录放在库内 .tmp/（豁免目录、与 archives 同卷），不再落系统 %TEMP%
+    tmp_root = library_root / ".tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tg_archive_", dir=str(tmp_root)) as td:
         pack_root = library_root
         if vaulted:
             pack_root = Path(td) / "plain"
@@ -334,7 +337,7 @@ def pack_archive(bz_exe: Path, plan: dict, library_root: Path,
     _run_bz([bz_exe, "t", "-y", f"-p:{password}", zip_path], staging_dir)
 
     # 回读核对：从包里解出 manifest，与打包前生成的内容逐字比对
-    with tempfile.TemporaryDirectory(prefix="tg_verify_") as td:
+    with tempfile.TemporaryDirectory(prefix="tg_verify_", dir=str(tmp_root)) as td:
         _run_bz([bz_exe, "x", "-y", "-aoa", f"-p:{password}",
                  f"-o:{td}", zip_path, "manifest.json"], Path(td))
         readback = json.loads((Path(td) / "manifest.json").read_text("utf-8"))
@@ -643,6 +646,25 @@ def list_archives(conn: sqlite3.Connection) -> list[dict]:
     keys = ("id", "name", "month", "size", "sha256", "file_count", "status",
             "created_at", "uploaded_at")
     return [dict(zip(keys, r)) for r in rows]
+
+
+def sweep_temp_leftovers(library_root: Path) -> list[str]:
+    """V-13：清扫库内 .tmp/ 下遗留的 tg_* 临时目录（进程被强杀后的残留）。"""
+    removed: list[str] = []
+    tmp_root = Path(library_root) / ".tmp"
+    if not tmp_root.is_dir():
+        return removed
+    for pat in ("tg_archive_*", "tg_ledger_*", "tg_verify_*", "tg_manifest_*"):
+        for p in tmp_root.glob(pat):
+            try:
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink(missing_ok=True)
+                removed.append(str(p))
+            except OSError:
+                pass
+    return removed
 
 
 def ledger_backup_files(library_root: Path) -> list[dict]:
@@ -1123,10 +1145,21 @@ def export_ledger_backup(library_root: Path, conn: sqlite3.Connection, cfg: dict
     name = f"{LEDGER_PREFIX}{_safe_name_part(library_id)}_{stamp}.zip"
     staging_dir = library_root / ARCHIVES_DIR_NAME
     staging_dir.mkdir(parents=True, exist_ok=True)
+    is_vaulted = vault_runtime is not None and vault_runtime.is_vaulted(library_root)
     zip_path = staging_dir / name
+    if is_vaulted:
+        # V-07：账本包是明文（含 B 库解密快照），加密库内改写到库外导出目录，
+        # 避免 ledger_*.zip 明文长期驻留在库内 archives/
+        out_dir = library_root.parent / (library_root.name + "-ledger-export")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = out_dir / name
+        staging_dir = out_dir
 
     members: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="tg_ledger_") as td:
+    # V-13：临时快照放库内 .tmp/，不再落系统 %TEMP%
+    tmp_root = library_root / ".tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tg_ledger_", dir=str(tmp_root)) as td:
         tmp = Path(td)
         # B：业务库是账本核心，必须独立备份（不可从 A 重建，方案 §325）
         snap_b = tmp / MEDIA_DB_NAME

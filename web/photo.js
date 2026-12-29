@@ -578,6 +578,7 @@ async function ensureDefaultCollection(libId){
   let c = (S.collections || []).find(x=>x.name === FAV_COLLECTION && x.library_id === lib);
   if(c) return c;
   const r = await fetch("/api/collections/create", {method: "POST",
+    headers: {"Content-Type": "application/json"},
     body: JSON.stringify({library: lib, name: FAV_COLLECTION})});
   const d = await r.json();
   if(!d.ok){ say(d.error || "创建收藏夹失败"); return null; }
@@ -599,6 +600,7 @@ async function toggleFav(){
   const favs = collsOf(it).filter(c=>c.name === FAV_COLLECTION);
   if(favs.length){
     const r = await fetch("/api/collections/update", {method: "POST",
+      headers: {"Content-Type": "application/json"},
       body: JSON.stringify({targets: [{library_id: it.library_id, sha256: it.sha256}],
                             add: [], remove: favs.map(c=>c.id)})});
     const d = await r.json();
@@ -610,6 +612,7 @@ async function toggleFav(){
     const c = await ensureDefaultCollection(it.library_id);
     if(!c) return;
     const r = await fetch("/api/collections/update", {method: "POST",
+      headers: {"Content-Type": "application/json"},
       body: JSON.stringify({targets: [{library_id: it.library_id, sha256: it.sha256}],
                             add: [c.id], remove: []})});
     const d = await r.json();
@@ -750,6 +753,7 @@ async function startRestore(msgId, btn){
   const it = S.items.find(x=>String(x.msg_id) === String(msgId));
   btn.disabled = true; btn.textContent = "正在请求…";
   const r = await fetch("/api/restore/start", {method: "POST",
+    headers: {"Content-Type": "application/json"},
     body: JSON.stringify({msg_ids: [msgId], library_id: it ? it.library_id : undefined})});
   const d = await r.json();
   if(d.need_download){

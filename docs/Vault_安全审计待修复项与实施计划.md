@@ -115,10 +115,13 @@ Vault 是本项目为媒体库提供的静态加密能力：密码经 Argon2id �
 | V-24 | Nonce 唯一性复核（结论：无问题，仅记录） | — | 已确认 | `vault/crypto.py:75-81`、`vault/encrypted_io.py:66-71` | — |
 | V-25 | 历史明文物理残留（旧数据块 / 快照 / 备份 / swap / pagefile / SSD） | 边界 | 已确认 | 系统层，非代码 | 机密性（不可由 Vault 保证） |
 | V-26 | 缺空闲自动锁定：解锁后长期无操作仍保持解锁 | P2 | 设计项（无实现） | `media_service.py:3869,4190,3491`、`vault/runtime.py:215-228`、`web/app-media.js:65`、`client_app.py:27,198` | 机密性（暴露窗口） |
+| V-27 | 缺修改密码（口令轮换）能力：换口令只能"回滚 + 重新加密" | P2 | 设计项（无实现） | `vault/vaultstore.py:167-261`、`media_service.py:3485-3500,4212-4274`、`vault_migrate.py:235-261`、`web/app-media.js:56-70`、`client/login.py:93-161` | 可用性/运维 |
 
-**优先级分布**：P0 共 6 项（V-01～V-06），P1 共 5 项（V-07～V-11），P2 共 7 项（V-12～V-17、V-26），P3 共 7 项（V-18～V-23 及 V-25 的代码相关部分），另有 V-24 为"已核实无问题"记录项。
+**优先级分布**：P0 共 6 项（V-01～V-06），P1 共 5 项（V-07～V-11），P2 共 8 项（V-12～V-17、V-26、V-27），P3 共 7 项（V-18～V-23 及 V-25 的代码相关部分），另有 V-24 为"已核实无问题"记录项。
 
 > V-26 不是现有代码的缺陷，而是**尚未实现的能力**：当前只有显式 `POST /api/vault/lock` 与登出/重启才会解锁态失效，解锁后无论多久不操作都会一直保持解锁。
+
+> V-27 同样不是现有代码的缺陷，而是**尚未实现的能力**：全仓无 `rekey` / `change_password`，`vault.header` 创建后无法用新密码重新封装。另需注意：**加密库解锁（unlock）能力已实现**（内核 `VaultStore.unlock`、HTTP `/api/vault/unlock`、网页解锁框、客户端 `UnlockDialog`、CLI），V-02/V-03/V-04 是对解锁入口的鉴权/限速/启动门禁加固，不是"缺少解锁功能"。
 
 ---
 
@@ -193,7 +196,7 @@ Vault 是本项目为媒体库提供的静态加密能力：密码经 Argon2id �
 **兼容性与回滚风险**
 
 - 加严后**已有库不受影响**（口令只在 `create` 时校验，存量库不解锁校验强度）。
-- 但"重置口令"能力当前**不存在**（全仓无 `rekey` / `change_password`），因此无法强制老用户升级口令。建议把"口令强度校验"同时作为 `seal_preflight` 的可见提示项（不阻断），并在文档中给出"重新加密 = rollback + 重新 seal"的操作路径。
+- 但"重置口令"能力当前**不存在**（全仓无 `rekey` / `change_password`，见 V-27），因此无法强制老用户升级口令。建议把"口令强度校验"同时作为 `seal_preflight` 的可见提示项（不阻断），并在文档中给出"重新加密 = rollback + 重新 seal"的操作路径；实现 V-27 后改为"用修改密码入口升级为强口令（无需重加密媒体）"。
 - 前端文案变更属纯 UI，可独立回滚。
 
 ---
@@ -1108,6 +1111,67 @@ def _read_slice(self, start, length):
 
 ---
 
+### V-27 缺修改密码（口令轮换 / rekey）能力
+
+**证据等级**：设计项（当前**无任何实现**，不是既有缺陷；属功能补齐）
+
+**现状**
+
+- 全仓无 `rekey` / `change_password` / `rotate` 实现；`vault.header` 创建后只在 `create()` 写一次（`vault/vaultstore.py:167-196`），之后无法用新口令重新封装。
+- `vault.header`（122 B）只保存 `salt / ops / mem_mib / vault_uuid / wrapped_vmk`（`vault/vaultstore.py:11-18`）；口令正确性**唯一**通过 `wrapped_vmk` 的 AEAD 认证判断（`vault/vaultstore.py:230-253`）。
+- 换口令当前只能"回滚（`vault_migrate.py rollback` 解密回明文）+ 重新 `run` 加密"——1.2 TB 级生产库代价与停机窗口都不可接受。
+- 解锁（unlock）能力本身已具备：`VaultStore.unlock` / `/api/vault/unlock` / 网页解锁框 / 客户端 `UnlockDialog` / CLI `vault_migrate.py`，**本项不涉及新增解锁功能**；仅复用同一口令校验与强度策略。
+
+**实现口径（已确认，两档方案，默认采用第一档）**
+
+| 档位 | 做法 | 重加密范围 | 代价 | 适用 |
+|---|---|---|---|---|
+| **A（推荐，默认）** | 只重写 `vault.header`：用旧口令解出 VMK，换新 salt/nonce 重新封装**同一 VMK** | 无（媒体/缩略图/B 库都不动） | 仅一次 Argon2id（约 0.44 s）+ 原子替换 header | 常态修改密码、旧口令升级为强口令 |
+| B（可选，成本高） | 轮换 VMK：重新生成 VMK，重写每个 PVLT 文件头的 `wrapped_dek` / `header_tag`，并对 B 库 `PRAGMA rekey` | 1.2 TB 媒体 + 全部缩略图 + B 库 | 与一次全量迁移同量级 | 旧口令/旧 `vault.header` 备份已泄漏、需要真正吊销旧密钥 |
+
+A 档的关键前提：VMK 不变 ⇒ `WrapKey` / `HeaderKey` / `DbKey` 不变（`vault/vaultstore.py:263-270` 的 HKDF 只依赖 VMK 与 `vault_uuid`），因此**无需触碰任何密文**。但这也意味着：**若旧 `vault.header` 已异地备份，旧备份配旧口令仍能解出同一 VMK**；换密码后必须同步用新 header 替换所有异地备份，销毁旧 header 备份。若旧口令已泄漏且存在旧备份，A 档不足以吊销访问权，必须走 B 档。
+
+**涉及位置**
+
+- `vault/vaultstore.py:167-196`（`create`，新增 `change_password` 同文件）
+- `vault/vaultstore.py:230-253`（`unlock`，复用口令验证与 `_derive_keys`）
+- `vault/vaultstore.py:211-228`（header 读写/参数校验）
+- `vault/runtime.py:205-212`（`unlock`，新增/复用 `change_password`）
+- `media_service.py:3485-3500,4212-4274`（新增 `_vault_change_password` 与 `POST /api/vault/password`；位置须在 V-02 的 `_deny` 之后）
+- `vault_migrate.py:31-43,235-261`（CLI 新增 `passwd` 子命令）
+- `web/app-media.js:56-70,420-451`（侧边栏保险箱区增加"修改密码"入口与弹窗）
+- `client/api.py:128-140` + `client/login.py:93-161` + `client_app.py`（客户端入口）
+- `vault/policy.py`（V-01 新增的 `check_vault_password`，新密码强度复用）
+
+**设计口径**
+
+1. **接口语义（HTTP）**：`POST /api/vault/password`，需登录（放在 `_deny` 之后，与 V-02 一致）；body `{library_id, old_password, new_password}`；该库必须已解锁（未解锁返回 423，避免未解锁时改 header）；先校验旧口令（错误返回 401，并计入 V-03 的失败限速键 `(client_ip, root_key)`），再校验新口令强度（不满足返回 400），最后原子替换 header。
+2. **CLI 语义**：`python vault_migrate.py passwd <库根>`，旧/新口令一律 `getpass` 或 `--password-stdin`，二次确认新口令；不依赖 HTTP 服务（服务停机时也可执行；运行中执行需重启/重新解锁该库）。
+3. **`VaultStore.change_password(old, new)`**：完整验证旧口令 → `check_vault_password(new)` → 生成新 salt（16B）与新 nonce（24B）→ `derive_kek(new, salt, ops, mem_mib)` → 封装同一 VMK → 写 `vault.header.tmp` + `fsync` + `os.replace` → 用新口令自检一次（等价 `_verify_selftest`）→ 更新内存 `_header` / `_keys`，并 `self._epoch += 1`（让在飞 reader 下一块失效重开，避免新旧口令切换期间继续吐出用旧会话打开的流）。
+4. **失败保持原状态**：任何一步失败（旧密码错误、新密码不达标、写盘失败）都不得改动现有 `vault.header`；旧 header 只在 `os.replace` 原子替换的一刻被替换，替换前不得先删/先截断。
+5. **新密码强度**：复用 V-01 的 `check_vault_password`（≥12 位 + ≥3 类字符）；旧口令**不校验强度**（存量弱口令必须能迁移到新口令）。
+6. **`vault_uuid` 保持不换**（A 档）：所有 PVLT 文件头与 B 库的 `vault_uuid` 绑定保持不变，否则全部密文失效。只有 B 档才轮换 VMK 且（可选）轮换 `vault_uuid`。
+7. **备份提示**：成功后 UI/CLI 必须明确提示"请用新的 `vault.header` 替换之前异地备份的旧 header；旧 header 配旧密码仍可解开该库（A 档）"，并在文档里写明该边界。
+
+**兼容性与回滚风险**
+
+- A 档不改 PVLT 格式与 B 库格式，无数据兼容问题；回滚代码版本后旧 `vault.header` 布局不变（仍 122 B），原本的 `unlock` 照常工作（只是口令已是新口令）。
+- **运维风险**：用户改完密码忘记新密码 = 库永久不可读（与现有"密码无法找回"一致），必须二次确认 + 强口令提示。
+- **备份残留风险**：旧 header 的异地备份若未替换，A 档下仍可被旧口令解开；需在验收与文档里显式约束。
+- B 档涉及全量密文重写与 B 库 `rekey`，必须走"演练 → 抽样校验 → 切换"流程，且需停服务/隔离写入，不在本轮默认范围。
+
+**验收标准**
+
+- 旧口令 `old`、新口令 `new`（满足强度）执行 A 档后：`unlock(old)` 失败（401/WrongPassword），`unlock(new)` 成功；期间媒体与缩略图文件字节**零变化**（抽样 sha/大小前后一致），B 库可正常打开。
+- 旧口令错误时返回 401 且 `vault.header` 字节不变；新口令不满足强度返回 400 且 header 不变。
+- 该库锁定状态下调用 `/api/vault/password` 返回 423（不泄露 header/不产生副作用）。
+- 未登录调用 `/api/vault/password` 返回 401（与 T-01 同口径）。
+- 修改密码后，旧 `epoch` 的在飞 `EncryptedFileReader` 下一块抛 `VaultLocked`（与 V-19 一致），不再继续吐明文。
+- CLI `passwd` 用 `--password-stdin` 可完成修改；密码不出现在命令行参数/日志。
+- 旧 `vault.header` 备份存在时，新 header 未替换备份的场景在文档与提示中明确标注（属已知边界，不算测试失败项）。
+
+---
+
 ## 7. P3 待修复问题
 
 ### V-18 DEK / VMK / KEK / 派生密钥的"清零"只清副本
@@ -1426,7 +1490,7 @@ AAD 绑定的是"对象身份 + 版本 + 块位置 + 长度"，**没有绑定业
 1. **把"空账号启动门禁（V-04）"并入阶段 1**——它不是独立问题，而是 V-02 的**上线前置条件**，分开做会导致服务不可用窗口。
 2. **把 V-10（Argon2 参数校验）提前到阶段 1**——它与 V-03 的 KDF 并发控制改的是同一段 `unlock` 路径，分开改会二次返工。
 
-调整后 5 个阶段：
+调整后阶段划分：
 
 | 阶段 | 主题 | 问题编号 |
 |---|---|---|
@@ -1436,8 +1500,11 @@ AAD 绑定的是"对象身份 + 版本 + 块位置 + 长度"，**没有绑定业
 | 阶段 4 | 明文白名单、临时文件、归档目录、缓存头 | V-07、V-12、V-13 |
 | 阶段 5 | Reader 并发安全、密钥清零、参数与边界校验、健壮性 | V-14、V-15、V-16、V-18、V-19、V-20、V-21、V-23 |
 | 阶段 6 | 空闲自动锁定（新增能力，非缺陷修复） | V-26 |
+| 阶段 7 | 修改密码（口令轮换，新增能力，非缺陷修复） | V-27 |
 
 > 阶段 6 与阶段 1–5 无依赖关系，可以在任一阶段之后独立排期；但它依赖阶段 5 的 reader 注册表（判断"是否在传输中"）与 `lock()` 的 `_state_lock`，因此建议放在阶段 5 之后实现。
+
+> 阶段 7（V-27）依赖阶段 1 的 `check_vault_password`、V-02 的接口收权顺序与 V-03 的失败限速键；与阶段 6 无相互依赖，可并行或单独排期。默认只做 A 档（只换口令、不重加密媒体），B 档（轮换 VMK）作为旧密钥已泄漏时的可选升级路径，不在本轮范围。
 
 ### 8.2 阶段 1：访问控制与密钥派生防护
 
@@ -1764,6 +1831,57 @@ AAD 绑定的是"对象身份 + 版本 + 块位置 + 长度"，**没有绑定业
 
 ---
 
+### 8.8 阶段 7：修改密码（V-27）
+
+**修复目标**：让用户在不重加密媒体的前提下安全更换保险箱密码（A 档）；旧密码/旧 header 备份已泄漏时保留 B 档（轮换 VMK）作为可选升级路径。这是**新增能力**，不是修补既有缺陷。
+
+**涉及问题**：V-27
+
+**修改模块**
+
+| 模块 | 改动 |
+|---|---|
+| `vault/vaultstore.py` | 新增 `change_password(old, new)`：旧口令完整验证 → 新口令强度 → 新 salt/nonce 重新封装同一 VMK → 临时文件 + fsync + `os.replace` → 自检 → 更新内存密钥与 `_epoch` |
+| `vault/runtime.py` | 新增 `change_password(path, old, new)`（复用 `store(root)`，可选接入每库 KDF 锁） |
+| `media_service.py` | 新增 `_vault_change_password()` 与 `POST /api/vault/password`（须在 `_deny` 之后）；校验已解锁（423）、失败计入 V-03 限速 |
+| `vault_migrate.py` | 新增 `passwd` 子命令（`getpass` / `--password-stdin`，二次确认新口令） |
+| `web/app-media.js` | 侧边栏保险箱区增加"修改密码"入口与弹窗（旧密码 + 新密码 + 确认；成功后提示替换旧 header 备份） |
+| `client/api.py` / `client/login.py` / `client_app.py` | 客户端"修改保险箱密码"对话框与 API 方法 |
+| `vault/policy.py`（V-01 新增） | 新密码复用 `check_vault_password`；旧密码不校验强度 |
+| 文档（`README.md` / 操作手册） | 写明 A 档不重加密媒体、旧 header 备份必须同步替换、B 档适用场景 |
+
+**实施步骤**
+
+1. 在 `vaultstore` 实现 `change_password(old, new)`（A 档），保证失败原状态不变（校验先于替换，`vault.header.tmp` + `fsync` + `os.replace`），替换后自检一次新口令可解封并更新 `_epoch`。
+2. 在 `runtime` 增加 `change_password` 入口；复用 V-03 的 KDF 并发控制，避免改密码时并发 KDF 打满内存。
+3. HTTP 层新增 `POST /api/vault/password`：放在 `_deny` 之后；校验该库已解锁（否则 423）；旧密码错误返回 401 并计入失败限速；新密码不满足强度返回 400；成功后返回 `{"ok": true}` 与"记得替换旧 header 备份"提示。
+4. CLI 新增 `passwd` 子命令：旧/新口令走 `getpass` 或 `--password-stdin`（不进命令行参数/日志），新口令二次确认。
+5. 网页与客户端增加入口与弹窗，成功后给出"请替换异地备份的旧 header"提示；客户端修改后若 `_epoch` 失效，按既有 423 / `on_locked()` 路径处理。
+6. （可选，B 档）另立任务：轮换 VMK + 重写各 PVLT 文件头 + B 库 `PRAGMA rekey`，走停机/隔离与全量校验流程；本轮只设计不默认实施。
+
+**可能影响**
+
+- A 档无媒体/B 库格式变化；但改密码会递增该库 `_epoch`，在飞 reader 会中止（用户正在播放时需重新请求，与锁定/解锁一致）。
+- 用户忘记新密码 = 库永久不可读；必须强口令提示 + 二次确认。
+- 旧 `vault.header` 备份未替换时，旧口令 + 旧备份仍可解开该库（A 档边界），需在 UI/CLI/文档明确提示。
+- 多端同时改密码时后写者生效；建议成功响应里带提示，并依赖现有 `/api/vault/status` 轮询同步锁定状态。
+
+**验收标准**
+
+- 满足 T-53 ～ T-58（见第 9 章）。
+- 旧口令 `unlock` 失败（401）、新口令 `unlock` 成功；前后抽样媒体/缩略图字节不变；B 库可正常打开。
+- 失败路径（旧密码错、新密码弱、未登录、未解锁、写盘失败）均不改动现有 `vault.header`。
+- 修改后旧 `epoch` 的在飞 reader 下一块抛 `VaultLocked`。
+- CLI 与 HTTP 两条入口均不把密码写入命令行参数/日志。
+
+**回滚注意事项**
+
+- 代码回滚简单（纯新增接口与命令，无格式变化）；但**已修改的密码不会回退**，回滚版本后仍需用新密码解锁。
+- 若需"回到旧密码"，只能用当前密码再次执行修改密码。
+- B 档若实施，需单独立项与回滚演练（全量密文重写不可轻率回滚）。
+
+---
+
 ## 9. 验收测试清单
 
 以下用例可直接映射为 `tests/` 下的单测或 e2e。命名约定：`test_vault_sec_<编号>_<场景>`。
@@ -1822,6 +1940,12 @@ AAD 绑定的是"对象身份 + 版本 + 块位置 + 长度"，**没有绑定业
 | T-50 | V-26 | 该库有活跃 `CancelToken`（补图/归档） | 本轮顺延，任务结束后才可能锁定 | 同上 |
 | T-51 | V-26 | `vault_idle_seconds=0` | 不做任何自动锁定 | 同上 |
 | T-52 | V-26 | keepalive 停止 5 分钟后再次到达空闲阈值 | 视为"未播放"，正常锁定（不因历史 keepalive 永久豁免） | 同上 |
+| T-53 | V-27 | A 档修改密码：旧 `unlock(old)` / 新 `unlock(new)` | 旧口令失败（WrongPassword/401），新口令成功；媒体与缩略图抽样字节不变，B 库可正常打开 | `tests/test_vault_runtime.py` |
+| T-54 | V-27 | 旧口令错误时改密码 | 返回 401，`vault.header` 字节不变（先校验后替换） | 同上 |
+| T-55 | V-27 | 新口令不满足强度（如 `12345678`） | 返回 400，`vault.header` 字节不变 | 同上 |
+| T-56 | V-27 | 锁定状态调用 `POST /api/vault/password` / 未登录调用 | 分别返回 423 / 401，且不产生任何副作用 | `tests/e2e_vault_service.py` |
+| T-57 | V-27 | 改密码后旧 `epoch` 的在飞 `EncryptedFileReader` | 下一块抛 `VaultLocked`，不再吐明文 | `tests/test_vault_runtime.py` |
+| T-58 | V-27 | CLI `passwd --password-stdin` 完成修改 | 成功；密码不出现在命令行参数/日志 | 同上 |
 
 ---
 
@@ -1870,6 +1994,8 @@ python db_check.py --a
 | V-19 reader 注册表 | 否 | 否 | 否 | 低 |
 | V-20 健壮性 | 否 | 否 | 否 | 低 |
 | V-26 空闲自动锁定 | 否 | 否 | 否 | 低（`vault_idle_seconds=0` 即停用） |
+| V-27 修改密码（A 档） | 否（`vault.header` 布局不变） | 否（仅换口令） | 否 | 低（纯新增接口/命令；但密码改动本身不回退） |
+| V-27 修改密码（B 档，可选） | 否（重写文件头 `wrapped_dek` / `header_tag`） | 否（全量重写需校验） | 是（等同一次全量迁移） | 高 |
 
 ### 10.3 SQLCipher 迁移方案的验证要求（重要）
 
@@ -1940,6 +2066,7 @@ PY
 | 锁定后 HTTP 资源不可读（423） | ✅ 保证 |
 | 锁定后不再有可达的密钥引用 | ✅ 保证（但非物理擦除，见 11.2） |
 | 空闲自动锁定（默认 30 分钟无操作） | ❌ 当前版本不提供（V-26）；实现后为 ⚠️ 尽力而为（服务端计时，无法感知"关页面"与"暂停"的语义差异） |
+| 修改保险箱密码（口令轮换，不重加密媒体） | ❌ 当前版本不提供（V-27）；实现后为 ✅ 保证（A 档）；旧 header 备份泄漏场景需 B 档 |
 | 迁移过程"解密回读校验通过才删明文" | ✅ 保证 |
 | nonce 不复用 | ✅ 保证（V-24） |
 
@@ -2011,10 +2138,11 @@ PY
 - [ ] **V-22**：`migration.sqlite` 删除或加密。
 - [ ] **V-23**：`chunk_size` / `plain_size` 上界收紧（先统计生产库）。
 - [ ] **V-26**：空闲自动锁定生效，默认 30 分钟；轮询/静态资源不计活动；播放中及传输中不锁；暂停后从暂停时刻计时；`vault_idle_seconds=0` 可完全停用；T-45～T-52 通过。
+- [ ] **V-27**：`vaultstore/runtime` 提供 `change_password`（A 档，只重写 `vault.header`，VMK 与 `vault_uuid` 不变）；HTTP `POST /api/vault/password`（`_deny` 之后，需解锁，失败计入 V-03 限速）与 CLI `passwd` 可用；网页与客户端有入口；新口令复用 `check_vault_password`、旧口令不校验强度；成功后提示替换旧 header 备份；T-53～T-58 通过。
 
 ### 12.2 测试层完成标准
 
-- [ ] 第 9 章 T-01 ～ T-52 全部实现并通过。
+- [ ] 第 9 章 T-01 ～ T-58 全部实现并通过。
 - [ ] 新增用例纳入 CI（或至少纳入发版前手工清单）。
 - [ ] 每个阶段的"回滚演练"（10.4）至少完成一轮。
 
@@ -2045,7 +2173,8 @@ PY
 | 本地写权限者可替换密文 | 低（模型外） | AAD 不绑路径（V-21）；需 manifest 才能闭环 |
 | 进程内存可被读取 | 低（模型外） | Python 无法物理擦除 |
 | 历史明文物理残留 | 中 | 必须依赖全盘加密 |
-| 无口令轮换能力 | 中 | 当前无 `rekey`；换口令需"回滚 + 重新加密" |
+| 无口令轮换能力（未实现 V-27 时） | 中 | 当前无 `rekey`；换口令需"回滚 + 重新加密"；实现 V-27 A 档后改为"只重写 header、不重加密媒体" |
+| 修改密码后旧 `vault.header` 备份仍可用旧口令解开（V-27 A 档边界） | 中 | A 档 VMK 不变，旧 header 备份配旧密码仍可解开；换密码后须同步替换全部异地备份；旧口令已泄漏且存在旧备份时需 B 档（轮换 VMK） |
 | 备份介质若为明文 | 用户责任 | `ledger_*.zip` / 旧 `.bak` 若被复制到外部明文位置 |
 | 无空闲自动锁定（未实现 V-26 时） | 中 | 解锁后离开工位，明文可被任何能访问该浏览器/客户端/局域网入口的人读取，直到手动锁定 |
 | 自动锁定无法感知"关闭页面" | 低 | 服务端只能靠空闲计时；关标签页后到阈值前仍为解锁态 |
@@ -2082,6 +2211,7 @@ PY
 | V-24 | C-4 | 记录项（无问题） |
 | V-25 | — | **新增**：系统层历史残留边界 |
 | V-26 | — | **新增**（非审计发现）：空闲自动锁定能力缺失，属功能补齐 |
+| V-27 | — | **新增**（非审计发现）：修改密码 / 口令轮换能力缺失，属功能补齐；解锁能力已存在，见第 3 章说明 |
 
 ## 附录 B：证据等级分布
 
@@ -2090,7 +2220,7 @@ PY
 | 已确认 | V-01、V-02、V-03、V-04、V-05、V-06、V-07、V-08、V-09、V-10、V-11、V-12、V-14、V-15、V-16、V-18、V-19、V-20、V-21、V-22、V-23、V-24、V-25 |
 | 代码推断 | V-13（异常退出残留未实际构造）、V-17（依赖运维在服务运行期用 CLI 加密） |
 | 待验证 | V-05 的 SQLCipher 明文直通导出（10.3）；V-01 的 GPU 猜测速率 |
-| 设计项 | V-26（能力缺失，非既有缺陷） |
+| 设计项 | V-26（能力缺失，非既有缺陷）、V-27（修改密码能力缺失，非既有缺陷） |
 
 ## 附录 C：常用排查命令
 
@@ -2120,4 +2250,7 @@ python vault_migrate.py reseal H:\lib
 # 登录账号管理
 python media_service.py --set-user
 python media_service.py --list-users
+
+# 修改保险箱密码（阶段 7 新增；A 档只重写 vault.header，不重加密媒体）
+python vault_migrate.py passwd H:\lib
 ```

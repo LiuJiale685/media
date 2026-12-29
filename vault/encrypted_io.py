@@ -21,9 +21,16 @@ from .format import (
     build_chunk_aad, build_chunk_nonce, chunk_cipher_offset, chunk_plain_len,
     pack_header, pack_header_body, unpack_header,
 )
-from .vaultstore import VaultStore
+from .vaultstore import VaultLocked, VaultStore
 
 _READ_BUF = 1024 * 1024
+
+
+def _wipe(buf) -> None:
+    """V-18：原地清零 bytearray（best-effort，Python 不保证物理内存擦除）。"""
+    if isinstance(buf, bytearray):
+        for i in range(len(buf)):
+            buf[i] = 0
 
 
 def replace_with_retry(src, dst, attempts: int = 6, delay: float = 0.05) -> None:
@@ -63,11 +70,14 @@ def encrypt_path(src: Path, dst: Path, store: VaultStore,
     src, dst = Path(src), Path(dst)
     if dst.exists():
         raise FileExistsError(f"dst already exists: {dst}")
+    if chunk_size != CHUNK_SIZE:
+        # V-23：写入侧固定 1 MiB 分块（读侧按白名单校验）
+        raise ValueError(f"unsupported chunk_size {chunk_size}")
     keys = store.keys
     plain_size = src.stat().st_size
     object_uuid = crypto.random_bytes(16)
     nonce_prefix = crypto.random_bytes(16)
-    dek = crypto.random_key()
+    dek = bytearray(crypto.random_key())   # V-18：bytearray 便于原地清零
     wrapped_dek = store.wrap_dek(dek, object_uuid)
 
     header = FileHeader(plain_size=plain_size, chunk_size=chunk_size, version=1,
@@ -111,6 +121,8 @@ def encrypt_path(src: Path, dst: Path, store: VaultStore,
         except OSError:
             pass
         raise
+    finally:
+        _wipe(dek)   # V-18：DEK 用完即原地清零
     return EncryptResult(object_uuid=object_uuid, plain_size=plain_size,
                          sha256_hex=sha.hexdigest())
 
@@ -159,23 +171,33 @@ class EncryptedFileReader:
     def __init__(self, path, store: VaultStore):
         self.path = Path(path)
         self.store = store
+        self._aborted = False
         keys = store.keys
         self._fh = open(self.path, "rb")
         try:
             raw = self._fh.read(HEADER_LEN)
             self.header = unpack_header(raw)
             h = self.header
+            # V-15：文件实际长度必须与头推导出的 ciphertext_size 一致
+            # （截断已被短读兜住，但尾部追加/拼接此前会被静默忽略）
+            st = os.fstat(self._fh.fileno())
+            if st.st_size != h.ciphertext_size:
+                raise VaultFormatError(
+                    f"ciphertext size mismatch: file={st.st_size} "
+                    f"expected={h.ciphertext_size}")
             body = pack_header_body(h.plain_size, h.object_uuid, h.nonce_prefix,
                                     h.wrapped_dek, h.chunk_size, h.version)
             if not store.verify_header_tag(body, h.object_uuid, h.header_tag):
                 raise crypto.CryptoFailure("header tag verification failed")
-            self._dek = store.unwrap_dek(h.object_uuid, h.wrapped_dek)
+            # V-18：DEK 存 bytearray，close 时原地清零
+            self._dek = bytearray(store.unwrap_dek(h.object_uuid, h.wrapped_dek))
             self._pos = 0
             self._keys = keys
             self._epoch = store.epoch   # 方案 §5.6：锁定/重解锁后本流立即失效
         except Exception:
             self._fh.close()
             raise
+        store.register_reader(self)   # V-19：登记到 store，lock() 时可立即中止
 
     # ------------------------------------------------------------ 基本属性
     @property
@@ -192,21 +214,46 @@ class EncryptedFileReader:
 
     def iter_range(self, start: int, length: Optional[int] = None,
                    out_chunk: int = 256 * 1024) -> Iterator[bytes]:
-        """流式迭代明文区间，产出 ≤ out_chunk 的片段（serve_file 用）。"""
+        """流式迭代明文区间，产出 ≤ out_chunk 的片段（serve_file 用）。
+
+        V-16：out_chunk <= 0 直接抛 ValueError（此前 take=0 会死循环）。
+        length<0 按 None 处理（读到明文末尾），length==0 返回空。
+        """
+        if out_chunk <= 0:
+            raise ValueError(f"out_chunk must be positive, got {out_chunk}")
         h = self.header
         size = h.plain_size
         if start < 0:
             raise ValueError("negative start")
         if start >= size or length == 0:
             return
+        if length is not None and length < 0:
+            length = None
         end = size if length is None else min(start + length, size)
         pos = start
         while pos < end:
             take = min(out_chunk, end - pos)
-            yield self._read_slice(pos, take)
+            chunk = self._read_slice(pos, take)
+            # V-19：yield 前再查一次中止标志，尽量压缩返回窗口
+            if self._aborted:
+                raise VaultLocked("vault locked (reader aborted)")
+            yield chunk
             pos += take
 
+    def _abort(self) -> None:
+        """V-19：锁定瞬间由 store.lock() 调用：只置标志 + 关句柄，不等待线程。"""
+        self._aborted = True
+        try:
+            self._fh.close()
+        except Exception:
+            pass
+
     def _read_slice(self, start: int, length: int) -> bytes:
+        # V-16：length<=0 直接返回空，避免无意义解密
+        if length <= 0:
+            return b""
+        if self._aborted:
+            raise VaultLocked("vault locked (reader aborted)")
         h = self.header
         idx = start // h.chunk_size
         off_in_chunk = start % h.chunk_size
@@ -216,6 +263,8 @@ class EncryptedFileReader:
             if idx >= h.n_chunks:
                 break
             # 每块校验纪元：锁定时立即中止（已发出的字节无法收回，但不会再吐新的）
+            if self._aborted:
+                raise VaultLocked("vault locked (reader aborted)")
             self.store.assert_epoch(self._epoch)
             cipher_len = chunk_plain_len(h, idx)
             self._fh.seek(chunk_cipher_offset(h, idx))
@@ -293,9 +342,9 @@ class EncryptedFileReader:
         self.close()
 
     def close(self) -> None:
+        self.store.unregister_reader(self)   # V-19：先注销，再关句柄
         if not self._fh.closed:
             self._fh.close()
-        b = bytearray(self._dek)
-        for i in range(len(b)):
-            b[i] = 0
-        self._dek = b""
+        # V-18：原地清零（此前 bytearray(self._dek) 只清了副本）
+        _wipe(self._dek)
+        self._dek = bytearray()
