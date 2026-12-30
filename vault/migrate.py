@@ -1034,69 +1034,6 @@ class Rollback:
             raise MigrationError(
                 f"回滚出的 B 库行摘要与迁移记录不符（{got} != {want}），中止")
 
-
-def _strip_plain_artifacts(vault_dir: Path, stats: dict | None = None) -> None:
-    """V-11：归档 .vault 前剥离明文遗留（明文 B 快照 / 明文迁移账本）。
-
-    加密快照（.bak.enc）与加密账本不剥离（本身是密文，保留可用于审计/回滚）。
-    """
-    removed: list[str] = []
-    kept: list[str] = []
-    backup = vault_dir / "migration" / "backup"
-    for name in ("media.sqlite.bak",):
-        p = backup / name
-        if p.is_file():
-            p.unlink(missing_ok=True)
-            removed.append(str(p))
-    for p in backup.glob("*"):
-        if p.is_file() and p.name.endswith(".bak.enc"):
-            kept.append(str(p))
-    mig_db = vault_dir / "migration" / "migration.sqlite"
-    if mig_db.is_file() and _ledger_is_plain(mig_db):
-        mig_db.unlink(missing_ok=True)
-        removed.append(str(mig_db))
-    elif mig_db.is_file():
-        kept.append(str(mig_db))
-    if stats is not None:
-        stats.setdefault("stripped", []).extend(removed)
-        stats.setdefault("kept", []).extend(kept)
-
-
-def prune_migration_artifacts(store: VaultStore, *, drop_enc_snapshot: bool = False
-                              ) -> dict:
-    """V-05/V-22：READY 后的迁移残留清理（CLI 与网页端共用）。
-
-    只删「已确认成功」的东西：vault.state != READY 或有未提交组时拒绝。
-    默认删除明文 backup/media.sqlite.bak；加密快照 .bak.enc 默认保留（观察窗兜底）。
-    迁移账本已是 SQLCipher 密文，保留用于回滚/verify。
-    """
-    if store.state != STATE_READY:
-        raise MigrationError("vault.state 不是 READY，拒绝清理迁移残留")
-    mig_dir = store.vault_dir / "migration"
-    mig_db = mig_dir / "migration.sqlite"
-    backup_dir = mig_dir / "backup"
-    removed: list[str] = []
-    if mig_db.is_file():
-        conn = _connect_ledger(mig_db, store.mig_key_hex())
-        try:
-            left = conn.execute(
-                "SELECT COUNT(*) FROM groups WHERE state!='COMMITTED'"
-            ).fetchone()[0]
-        finally:
-            conn.close()
-        if left:
-            raise MigrationError(f"仍有 {left} 个未提交组，拒绝清理")
-    plain_bak = backup_dir / "media.sqlite.bak"
-    if plain_bak.is_file():
-        plain_bak.unlink(missing_ok=True)
-        removed.append(str(plain_bak))
-    enc_bak = backup_dir / "media.sqlite.bak.enc"
-    if drop_enc_snapshot and enc_bak.is_file():
-        enc_bak.unlink(missing_ok=True)
-        removed.append(str(enc_bak))
-    return {"removed": removed, "kept_enc_snapshot": enc_bak.is_file(),
-            "mig_db": str(mig_db)}
-
     # --------------------------------------------------------------- 媒体
     def _restore_groups(self, conn: sqlite3.Connection, stats: dict,
                         progress) -> None:
@@ -1177,6 +1114,69 @@ def prune_migration_artifacts(store: VaultStore, *, drop_enc_snapshot: bool = Fa
             stats["thumbs_restored"] += 1
             if progress:
                 progress(i, len(rows), rel)
+
+
+def _strip_plain_artifacts(vault_dir: Path, stats: dict | None = None) -> None:
+    """V-11：归档 .vault 前剥离明文遗留（明文 B 快照 / 明文迁移账本）。
+
+    加密快照（.bak.enc）与加密账本不剥离（本身是密文，保留可用于审计/回滚）。
+    """
+    removed: list[str] = []
+    kept: list[str] = []
+    backup = vault_dir / "migration" / "backup"
+    for name in ("media.sqlite.bak",):
+        p = backup / name
+        if p.is_file():
+            p.unlink(missing_ok=True)
+            removed.append(str(p))
+    for p in backup.glob("*"):
+        if p.is_file() and p.name.endswith(".bak.enc"):
+            kept.append(str(p))
+    mig_db = vault_dir / "migration" / "migration.sqlite"
+    if mig_db.is_file() and _ledger_is_plain(mig_db):
+        mig_db.unlink(missing_ok=True)
+        removed.append(str(mig_db))
+    elif mig_db.is_file():
+        kept.append(str(mig_db))
+    if stats is not None:
+        stats.setdefault("stripped", []).extend(removed)
+        stats.setdefault("kept", []).extend(kept)
+
+
+def prune_migration_artifacts(store: VaultStore, *, drop_enc_snapshot: bool = False
+                              ) -> dict:
+    """V-05/V-22：READY 后的迁移残留清理（CLI 与网页端共用）。
+
+    只删「已确认成功」的东西：vault.state != READY 或有未提交组时拒绝。
+    默认删除明文 backup/media.sqlite.bak；加密快照 .bak.enc 默认保留（观察窗兜底）。
+    迁移账本已是 SQLCipher 密文，保留用于回滚/verify。
+    """
+    if store.state != STATE_READY:
+        raise MigrationError("vault.state 不是 READY，拒绝清理迁移残留")
+    mig_dir = store.vault_dir / "migration"
+    mig_db = mig_dir / "migration.sqlite"
+    backup_dir = mig_dir / "backup"
+    removed: list[str] = []
+    if mig_db.is_file():
+        conn = _connect_ledger(mig_db, store.mig_key_hex())
+        try:
+            left = conn.execute(
+                "SELECT COUNT(*) FROM groups WHERE state!='COMMITTED'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        if left:
+            raise MigrationError(f"仍有 {left} 个未提交组，拒绝清理")
+    plain_bak = backup_dir / "media.sqlite.bak"
+    if plain_bak.is_file():
+        plain_bak.unlink(missing_ok=True)
+        removed.append(str(plain_bak))
+    enc_bak = backup_dir / "media.sqlite.bak.enc"
+    if drop_enc_snapshot and enc_bak.is_file():
+        enc_bak.unlink(missing_ok=True)
+        removed.append(str(enc_bak))
+    return {"removed": removed, "kept_enc_snapshot": enc_bak.is_file(),
+            "mig_db": str(mig_db)}
 
 
 def _sha256_file(path: Path) -> str:

@@ -1886,66 +1886,77 @@ AAD 绑定的是"对象身份 + 版本 + 块位置 + 长度"，**没有绑定业
 
 以下用例可直接映射为 `tests/` 下的单测或 e2e。命名约定：`test_vault_sec_<编号>_<场景>`。
 
-| 用例 ID | 对应问题 | 测试场景 | 断言要点 | 建议位置 |
+**实现与运行状态**：T-01～T-58 全部已实现并纳入发版前清单（`tests/test_vault_sec.py` 单元/集成层 + `tests/test_vault_sec_e2e.py` HTTP/进程层；T-32 为前端静态断言）。运行：
+
+```powershell
+python -m unittest tests.test_vault_sec tests.test_vault_sec_e2e -v
+python -m unittest discover -s tests -p "test_*.py"
+python tests/e2e_vault_service.py
+python tools/vault_header_stats.py <根目录> --json   # T-44 发布前统计
+```
+
+| 用例 ID | 对应问题 | 测试场景 | 断言要点 | 实现位置 |
 |---|---|---|---|---|
-| T-01 | V-02 | 未登录访问 `/api/vault/unlock`、`lock`、`seal/start`、`seal/cleanup-links` | 全部返回 401，且**不产生**任何副作用（不创建 `.vault`、不锁定） | `tests/e2e_vault_service.py` |
+| T-01 | V-02 | 未登录访问 `/api/vault/unlock`、`lock`、`seal/start`、`seal/cleanup-links` | 全部返回 401，且**不产生**任何副作用（不创建 `.vault`、不锁定） | `tests/test_vault_sec_e2e.py::VaultAuthE2E` |
 | T-02 | V-02 | 未登录 `POST /api/vault/seal/start` 指向未加密库 | 401；库目录下无 `.vault` 生成 | 同上 |
-| T-03 | V-04 | 存在 `.vault` 且 `auth.json` 无账号 | `main()` 抛出 `SystemExit`，退出码非 0，含 `--set-user` 提示 | `tests/test_media_core.py` |
-| T-04 | V-01 | `12345678` / `abcdefgh` / `Password1` 在三个入口创建 Vault | 全部被拒，提示"至少 12 位 / 3 类字符" | `tests/test_vault_runtime.py` |
+| T-03 | V-04 | 存在 `.vault` 且 `auth.json` 无账号 | `main()` 抛出 `SystemExit`，退出码非 0，含 `--set-user` 提示 | `tests/test_vault_sec_e2e.py::NoAccountGateE2E` |
+| T-04 | V-01 | `12345678` / `abcdefgh` / `Password1` 在三个入口创建 Vault | 全部被拒，提示"至少 12 位 / 3 类字符" | `tests/test_vault_sec.py::PasswordPolicySec` |
 | T-05 | V-01 | 存量库用旧弱口令 `unlock` | **必须成功**（强度只约束新建） | 同上 |
-| T-06 | V-03 | 连续 5 次错误口令 `unlock` | 第 6 次返回 429 + `Retry-After`；换 IP 不受影响 | `tests/e2e_vault_service.py` |
-| T-07 | V-03 | 并发 10 路 `unlock`（mock `derive_kek` 计数） | 同时进入 KDF 的线程数 ≤1；其余要么排队要么 503 | `tests/test_vault_runtime.py` |
-| T-08 | V-10 | `ops=0xFFFFFFFF` 的 header | `unlock` 在 100 ms 内抛 `VaultCorrupt`，不分配大内存 | 同上 |
+| T-06 | V-03 | 连续 5 次错误口令 `unlock` | 第 6 次返回 429 + `Retry-After`；换 IP 不受影响 | `tests/test_vault_sec_e2e.py::UnlockThrottleE2E` |
+| T-07 | V-03 | 并发 10 路 `unlock`（mock `derive_kek` 计数） | 同时进入 KDF 的线程数 ≤1；其余要么排队要么 503 | `tests/test_vault_sec.py::KdfConcurrencySec` |
+| T-08 | V-10 | `ops=0xFFFFFFFF` 的 header | `unlock` 在 100 ms 内抛 `VaultCorrupt`，不分配大内存 | `tests/test_vault_sec.py::Argon2HeaderSec` |
 | T-09 | V-10 | `mem_mib=0xFFFFFFFF` 的 header | 同上 | 同上 |
 | T-10 | V-10 | `ops=0` / `mem_mib=0` | 抛 `VaultCorrupt` | 同上 |
-| T-11 | V-06 | `.vault` 存在，`media.sqlite` 替换为明文 SQLite | `open_b_db` 抛 `VaultCorrupt`；目录下**不新增**任何 sqlite 文件 | `tests/test_vault_runtime.py` |
+| T-11 | V-06 | `.vault` 存在，`media.sqlite` 替换为明文 SQLite | `open_b_db` 抛 `VaultCorrupt`；目录下**不新增**任何 sqlite 文件 | `tests/test_vault_sec.py::BDbMandatoryCipherSec` |
 | T-12 | V-06 | `.vault` 存在，`media.sqlite` 被删除 | 启动被拒绝；`open_b_db` 抛错 | 同上 |
 | T-13 | V-06 | `.vault` 存在，`media.sqlite` 为空文件 | 抛错，不建明文库 | 同上 |
 | T-14 | V-06 | 加密库内 `index.sqlite` 明文打开 | 成功（A 库白名单） | 同上 |
-| T-15 | V-08 | 锁定状态下 `open_media` 读库内明文文件 | 抛 `VaultLocked` | 同上 |
+| T-15 | V-08 | 锁定状态下 `open_media` 读库内明文文件 | 抛 `VaultLocked` | `tests/test_vault_sec.py::OpenMediaOrderSec` |
 | T-16 | V-08 | 解锁后 `open_media` 读库内明文文件 | 抛 `VaultFormatError` | 同上 |
 | T-17 | V-08 | 锁定/解锁状态下 `open_media` 读豁免目录文件 | 均成功（白名单） | 同上 |
-| T-18 | V-09 | 锁定状态下 `plain_size` / `plain_stat` | 抛 `VaultLocked` | 同上 |
-| T-19 | V-09 | 锁定状态下 `GET /media/...`、`GET /thumb/...` | 423；`GET /api/status` 正常但**不泄漏**文件大小 | `tests/e2e_vault_service.py` |
-| T-20 | V-05 | 网页端加密一个测试库至 READY | `.vault/migration/backup/` 下无 `media.sqlite.bak`（或仅 `.bak.enc`） | `tests/e2e_vault_service.py` |
-| T-21 | V-05 | CLI `run` 与网页 `seal/start` 产出的目录结构 | 目录 diff 为空 | `tests/test_vault_runtime.py` |
-| T-22 | V-05 | 迁移中途强杀进程（模拟 `os._exit`）后重启 | `state=FAILED` 或 `MIGRATING`，服务拒绝启动；续跑可完成 | `tests/e2e_vault_service.py` |
-| T-23 | V-05 | 迁移完成后执行 `rollback` | 成功还原为明文；不依赖明文快照 | `tests/test_vault_runtime.py` |
+| T-18 | V-09 | 锁定状态下 `plain_size` / `plain_stat` | 抛 `VaultLocked` | `tests/test_vault_sec.py::PlainStatSec` |
+| T-19 | V-09 | 锁定状态下 `GET /media/...`、`GET /thumb/...` | 423；`GET /api/status` 正常但**不泄漏**文件大小 | `tests/test_vault_sec_e2e.py::LockedHttpE2E` |
+| T-20 | V-05 | 网页端加密一个测试库至 READY | `.vault/migration/backup/` 下无 `media.sqlite.bak`（或仅 `.bak.enc`） | `tests/test_vault_sec_e2e.py::WebSealE2E` |
+| T-21 | V-05 | CLI `run` 与网页 `seal/start` 产出的目录结构 | 目录 diff 为空 | `tests/test_vault_sec.py::MigrationSec` |
+| T-22 | V-05 | 迁移中途强杀进程（模拟 `os._exit`）后重启 | `state=FAILED` 或 `MIGRATING`，服务拒绝启动；续跑可完成 | `tests/test_vault_sec_e2e.py::WebSealE2E` |
+| T-23 | V-05 | 迁移完成后执行 `rollback` | 成功还原为明文；不依赖明文快照 | `tests/test_vault_sec.py::MigrationSec` |
 | T-24 | V-11 | `rollback` 完成后检查 `.vault.rolledback-*` | 内不含明文 `media.sqlite.bak` 与明文 `migration.sqlite` | 同上 |
 | T-25 | V-22 | READY 库检查 `migration.sqlite` | 不存在，或为 SQLCipher 库 | 同上 |
-| T-26 | V-13 | 打包时 `os._exit` 强杀，重启后检查 | 库内 `.tmp/` 的历史 `tg_*` 被清扫；系统 `%TEMP%` 下无新增 | `tests/e2e_cold_archive.py` |
-| T-27 | V-13 | `preflight` 遇 `*.plain.tmp` | 报告为问题并拒绝迁移 | `tests/test_vault_runtime.py` |
-| T-28 | V-07 | 加密库执行 `--export-ledger` | `archives/` 下无明文 `ledger_*.zip` | `tests/e2e_cold_archive.py` |
-| T-29 | V-07 | `archives/` 下的 `*.bz` | 仍不加密（`looks_like_vault_file` 为假，且工具链可读） | 同上 |
-| T-30 | V-12 | 加密库 `GET /media/...` 响应头 | 含 `private, no-store`；不含 `public` / `immutable` | `tests/e2e_vault_service.py` |
+| T-26 | V-13 | 打包时 `os._exit` 强杀，重启后检查 | 库内 `.tmp/` 的历史 `tg_*` 被清扫；系统 `%TEMP%` 下无新增 | `tests/test_vault_sec_e2e.py::TempSweepE2E` |
+| T-27 | V-13 | `preflight` 遇 `*.plain.tmp` | 报告为问题并拒绝迁移 | `tests/test_vault_sec.py::PreflightTmpSec` |
+| T-28 | V-07 | 加密库执行 `--export-ledger` | `archives/` 下无明文 `ledger_*.zip` | `tests/test_vault_sec_e2e.py::WebSealE2E` |
+| T-29 | V-07 | `archives/` 下的 `*.bz` | 仍不加密（`looks_like_vault_file` 为假，且工具链可读） | `tests/test_vault_sec.py::ArchiveWhitelistSec` |
+| T-30 | V-12 | 加密库 `GET /media/...` 响应头 | 含 `private, no-store`；不含 `public` / `immutable` | `tests/test_vault_sec_e2e.py::CacheHeaderE2E` |
 | T-31 | V-12 | 非加密库 `GET /media/...` 响应头 | 不含 `public` | 同上 |
-| T-32 | V-12 | lock 后前端检查（浏览器） | `video/img` 的 `src` 被清；URL 含 `locked=1` | 手工/浏览器自动化 |
-| T-33 | V-15 | 密文尾部追加 1 字节 / 截断 1 字节 | 均抛 `VaultFormatError` | `tests/test_vault_crypto.py` |
+| T-32 | V-12 | lock 后前端检查（浏览器） | `video/img` 的 `src` 被清；URL 含 `locked=1` | `tests/test_vault_sec_e2e.py::CacheHeaderE2E.test_t32`（静态断言） |
+| T-33 | V-15 | 密文尾部追加 1 字节 / 截断 1 字节 | 均抛 `VaultFormatError` | `tests/test_vault_sec.py::CryptoIoBoundsSec` |
 | T-34 | V-16 | `iter_range(0, 100, out_chunk=0)` | 抛 `ValueError`，10 s 内返回 | 同上 |
 | T-35 | V-16 | `iter_range(0, 100, out_chunk=-1)` / `length=-1` | 抛错或按文档语义处理，不挂死 | 同上 |
-| T-36 | V-19 | 读取过程中调用 `lock()`（多线程 + 事件同步） | 最多再返回 ≤256 KiB（HTTP 路径）；随后抛 `VaultLocked`；无 500 | `tests/test_vault_runtime.py` |
+| T-36 | V-19 | 读取过程中调用 `lock()`（多线程 + 事件同步） | 最多再返回 ≤256 KiB（HTTP 路径）；随后抛 `VaultLocked`；无 500 | `tests/test_vault_sec.py::ReaderAbortSec` |
 | T-37 | V-19 | `lock()` 时 `serve_file` 已阻塞在慢 I/O | `lock()` 在 100 ms 内返回（不被 I/O 阻塞） | 同上 |
-| T-38 | V-20 | 未安装 vault 依赖时 `connect_read` | 不抛 `AttributeError` | `tests/test_media_core.py` |
+| T-38 | V-20 | 未安装 vault 依赖时 `connect_read` | 不抛 `AttributeError` | `tests/test_vault_sec.py::MediaStoreGuardsSec` |
 | T-39 | V-20 | `open_a_db` 传 `media.sqlite` | 抛 `ValueError` | 同上 |
-| T-40 | V-14 | `POST /api/vault/unlock` 带跨站 `Origin` | 403 | `tests/e2e_vault_service.py` |
+| T-40 | V-14 | `POST /api/vault/unlock` 带跨站 `Origin` | 403 | `tests/test_vault_sec_e2e.py::OriginContentTypeE2E` |
 | T-41 | V-14 | `POST` 带 `Content-Type: text/plain` | 415 | 同上 |
-| T-42 | V-17 | 进程内先缓存"明文"，再用 CLI 创建 `.vault` | 下一次 `root_of` 识别为加密库（TTL 内或复核生效） | `tests/test_vault_runtime.py` |
-| T-43 | V-23 | `chunk_size=64 MiB` 的 header | 按新白名单被拒（或按新上限处理） | `tests/test_vault_crypto.py` |
-| T-44 | V-01 | 全库 header 参数统计脚本 | 输出分布，确认全部在允许区间内 | 发布前一次性执行 |
-| T-45 | V-26 | 解锁后只轮询 `/api/status`（1.5 s / 5 s），不发业务请求 | 计时正常推进，到阈值锁定（轮询不计活动） | `tests/e2e_vault_service.py` |
+| T-42 | V-17 | 进程内先缓存"明文"，再用 CLI 创建 `.vault` | 下一次 `root_of` 识别为加密库（TTL 内或复核生效） | `tests/test_vault_sec.py::RootCacheTtlSec` |
+| T-43 | V-23 | `chunk_size=64 MiB` 的 header | 按新白名单被拒（或按新上限处理） | `tests/test_vault_sec.py::ChunkSizeSec` |
+| T-44 | V-01 | 全库 header 参数统计脚本 | 输出分布，确认全部在允许区间内 | `tools/vault_header_stats.py` + `tests/test_vault_sec_e2e.py::HeaderParamStatsE2E` |
+| T-45 | V-26 | 解锁后只轮询 `/api/status`（1.5 s / 5 s），不发业务请求 | 计时正常推进，到阈值锁定（轮询不计活动） | `tests/test_vault_sec_e2e.py::IdleHttpE2E` |
 | T-46 | V-26 | 播放中持续 keepalive 超过 2× 空闲阈值 | 不锁定；`/api/vault/status` 的 `will_lock_in` 持续为满 | 同上 |
 | T-47 | V-26 | 播放中暂停，之后不再发请求 | 从暂停时刻起计时，满阈值锁定；媒体请求转 423 | 同上 |
-| T-48 | V-26 | `serve_file` 正在传输时触发 `lock_idle` | 本轮跳过该库；传输 `end_play` 后重新计时 | `tests/test_vault_runtime.py` |
+| T-48 | V-26 | `serve_file` 正在传输时触发 `lock_idle` | 本轮跳过该库；传输 `end_play` 后重新计时 | `tests/test_vault_sec.py::IdleLockUnitSec` |
 | T-49 | V-26 | 该库处于 `mark_sealing` 状态 | `lock_idle` 跳过，不打断迁移 | 同上 |
 | T-50 | V-26 | 该库有活跃 `CancelToken`（补图/归档） | 本轮顺延，任务结束后才可能锁定 | 同上 |
 | T-51 | V-26 | `vault_idle_seconds=0` | 不做任何自动锁定 | 同上 |
 | T-52 | V-26 | keepalive 停止 5 分钟后再次到达空闲阈值 | 视为"未播放"，正常锁定（不因历史 keepalive 永久豁免） | 同上 |
-| T-53 | V-27 | A 档修改密码：旧 `unlock(old)` / 新 `unlock(new)` | 旧口令失败（WrongPassword/401），新口令成功；媒体与缩略图抽样字节不变，B 库可正常打开 | `tests/test_vault_runtime.py` |
+| T-53 | V-27 | A 档修改密码：旧 `unlock(old)` / 新 `unlock(new)` | 旧口令失败（WrongPassword/401），新口令成功；媒体与缩略图抽样字节不变，B 库可正常打开 | `tests/test_vault_sec.py::ChangePasswordSec` |
 | T-54 | V-27 | 旧口令错误时改密码 | 返回 401，`vault.header` 字节不变（先校验后替换） | 同上 |
 | T-55 | V-27 | 新口令不满足强度（如 `12345678`） | 返回 400，`vault.header` 字节不变 | 同上 |
-| T-56 | V-27 | 锁定状态调用 `POST /api/vault/password` / 未登录调用 | 分别返回 423 / 401，且不产生任何副作用 | `tests/e2e_vault_service.py` |
-| T-57 | V-27 | 改密码后旧 `epoch` 的在飞 `EncryptedFileReader` | 下一块抛 `VaultLocked`，不再吐明文 | `tests/test_vault_runtime.py` |
+| T-56 | V-27 | 锁定状态调用 `POST /api/vault/password` / 未登录调用 | 分别返回 423 / 401，且不产生任何副作用 | `tests/test_vault_sec_e2e.py::ChangePasswordHttpE2E` |
+| T-57 | V-27 | 改密码后旧 `epoch` 的在飞 `EncryptedFileReader` | 下一块抛 `VaultLocked`，不再吐明文 | `tests/test_vault_sec.py::ChangePasswordSec` |
 | T-58 | V-27 | CLI `passwd --password-stdin` 完成修改 | 成功；密码不出现在命令行参数/日志 | 同上 |
+
+**回滚演练（§10.4）**：已实现为 `tests/test_vault_sec.py::MigrationSec.test_rollback_drill_full_loop`，覆盖"加密 → 校验 → 回滚 → 校验明文 → 再加密 → 再回滚"完整闭环：每轮 sha256 与 B 库记录一致、`.vault.rolledback-*` 无明文遗留、无 `.plain.tmp`/`.pvlt.tmp` 残留。详见 §10.4 完成记录。
 
 ---
 
@@ -2051,6 +2062,16 @@ PY
 - 迁移中断（强杀）后续跑能完成，且不产生重复组；
 - 无任何 `.plain.tmp` / `.pvlt.tmp` / `tg_*` 残留。
 
+**演练完成记录（2026-12-30，自动化用例）**：`tests/test_vault_sec.py::MigrationSec.test_rollback_drill_full_loop` 已覆盖完整闭环并录得通过：
+
+1. 加密：`Migration.run` → `READY`，媒体为 PVLT 密文、B 库记录 sha256 仍为原明文 sha，无 `.plain.tmp`/`.pvlt.tmp` 残留；
+2. 校验：迁移器内部逐组解密回读 + 账本 `migration.sqlite` 非明文 SQLite；
+3. 回滚 #1：`Rollback.run` → 媒体还原为明文、sha256 与原数据一致、生成 `.vault.rolledback-*` 且归档内无明文 `media.sqlite.bak`；
+4. 再加密：重建 `.vault` 后再次 `Migration.run` → `READY`，B 库 sha 一致；
+5. 再回滚 #2：再次还原明文、sha 一致、两轮归档均存在。
+
+迁移中断续跑由 `tests/test_vault_sec_e2e.py::WebSealE2E.test_t22_*` 覆盖（强杀 → 服务拒绝启动 → 续跑至 `READY`）。
+
 ---
 
 ## 11. Vault 安全能力边界及全盘加密建议
@@ -2115,44 +2136,44 @@ PY
 
 以下全部满足才算"整改完成"：
 
-- [ ] **V-01**：`vaultstore.create` / `start_seal_job` / `vault_migrate.cmd_run` 三处都调用 `check_vault_password`；存量库解锁不受影响。
-- [ ] **V-02**：四个 vault POST 接口全部位于 `_deny` 之后；`tests/e2e_vault_service.py` 的 T-01/T-02 通过。
-- [ ] **V-03**：`_vault_unlock` 有失败限速（5/300s）与 `VaultBusy` → 503；`runtime.unlock` 有每库锁 + 进程信号量。
-- [ ] **V-04**：`main()` 对"加密库 + 无账号"抛 `SystemExit`。
-- [ ] **V-05**：`_convert_db` 不落明文快照（或只落加密快照）；`start_seal_job` 与 `vault_migrate` 共用 `prune_migration_artifacts`。
-- [ ] **V-06**：`open_db` / `open_b_db` 以"库根有 `.vault` ⇒ 必须 SQLCipher"判定；A 库按文件名放行。
-- [ ] **V-07**：`EXEMPT_DIR_NAMES` 不含 `archives`；`archives/` 按后缀白名单放行。
-- [ ] **V-08**：`open_media` / `sha256_plain_file` 先判解锁、再判格式；库内非豁免明文抛 `VaultFormatError`。
-- [ ] **V-09**：`plain_size` / `plain_stat` 有 `require_not_sealing` + `require_unlocked`。
-- [ ] **V-10**：`_read_header_file` 与 `derive_kek` 双层参数校验。
-- [ ] **V-11**：回滚归档前剥离明文备份与明文账本（或保留加密版本）。
-- [ ] **V-12**：加密库资源 `private, no-store`；非加密库去掉 `public`；前端 lock 清理。
-- [ ] **V-13**：临时目录移入库内 `.tmp/`；启动清扫；`preflight` 拦截 `*.plain.tmp`。
-- [ ] **V-14**：状态变更接口校验 `Origin` + `Content-Type`。
-- [ ] **V-15**：`EncryptedFileReader.__init__` 校验 `ciphertext_size == st_size`。
-- [ ] **V-16**：`iter_range` 对 `out_chunk <= 0` 抛 `ValueError`。
-- [ ] **V-17**：`root_of` 缓存有 TTL 或库根复核。
-- [ ] **V-18**：`VaultKeys` / reader `_dek` 改 `bytearray` 原地清零；注释更正。
-- [ ] **V-19**：reader 注册表 + `_abort()`；`serve_file` 补捕获；T-36/T-37 通过。
-- [ ] **V-20**：`connect_read` 有 `None` 保护；`open_a_db` 有文件名断言。
-- [ ] **V-22**：`migration.sqlite` 删除或加密。
-- [ ] **V-23**：`chunk_size` / `plain_size` 上界收紧（先统计生产库）。
-- [ ] **V-26**：空闲自动锁定生效，默认 30 分钟；轮询/静态资源不计活动；播放中及传输中不锁；暂停后从暂停时刻计时；`vault_idle_seconds=0` 可完全停用；T-45～T-52 通过。
-- [ ] **V-27**：`vaultstore/runtime` 提供 `change_password`（A 档，只重写 `vault.header`，VMK 与 `vault_uuid` 不变）；HTTP `POST /api/vault/password`（`_deny` 之后，需解锁，失败计入 V-03 限速）与 CLI `passwd` 可用；网页与客户端有入口；新口令复用 `check_vault_password`、旧口令不校验强度；成功后提示替换旧 header 备份；T-53～T-58 通过。
+- [x] **V-01**：`vaultstore.create` / `start_seal_job` / `vault_migrate.cmd_run` 三处都调用 `check_vault_password`；存量库解锁不受影响。
+- [x] **V-02**：四个 vault POST 接口全部位于 `_deny` 之后；`tests/test_vault_sec_e2e.py` 的 T-01/T-02 通过。
+- [x] **V-03**：`_vault_unlock` 有失败限速（5/300s）与 `VaultBusy` → 503；`runtime.unlock` 有每库锁 + 进程信号量。
+- [x] **V-04**：`main()` 对"加密库 + 无账号"抛 `SystemExit`。
+- [x] **V-05**：`_convert_db` 不落明文快照（或只落加密快照）；`start_seal_job` 与 `vault_migrate` 共用 `prune_migration_artifacts`。
+- [x] **V-06**：`open_db` / `open_b_db` 以"库根有 `.vault` ⇒ 必须 SQLCipher"判定；A 库按文件名放行。
+- [x] **V-07**：`EXEMPT_DIR_NAMES` 不含 `archives`；`archives/` 按后缀白名单放行。
+- [x] **V-08**：`open_media` / `sha256_plain_file` 先判解锁、再判格式；库内非豁免明文抛 `VaultFormatError`。
+- [x] **V-09**：`plain_size` / `plain_stat` 有 `require_not_sealing` + `require_unlocked`。
+- [x] **V-10**：`_read_header_file` 与 `derive_kek` 双层参数校验。
+- [x] **V-11**：回滚归档前剥离明文备份与明文账本（或保留加密版本）。
+- [x] **V-12**：加密库资源 `private, no-store`；非加密库去掉 `public`；前端 lock 清理。
+- [x] **V-13**：临时目录移入库内 `.tmp/`；启动清扫；`preflight` 拦截 `*.plain.tmp`。
+- [x] **V-14**：状态变更接口校验 `Origin` + `Content-Type`。
+- [x] **V-15**：`EncryptedFileReader.__init__` 校验 `ciphertext_size == st_size`。
+- [x] **V-16**：`iter_range` 对 `out_chunk <= 0` 抛 `ValueError`。
+- [x] **V-17**：`root_of` 缓存有 TTL 或库根复核。
+- [x] **V-18**：`VaultKeys` / reader `_dek` 改 `bytearray` 原地清零；注释更正。
+- [x] **V-19**：reader 注册表 + `_abort()`；`serve_file` 补捕获；T-36/T-37 通过（`tests/test_vault_sec.py::ReaderAbortSec`）。
+- [x] **V-20**：`connect_read` 有 `None` 保护；`open_a_db` 有文件名断言。
+- [x] **V-22**：`migration.sqlite` 删除或加密。
+- [x] **V-23**：`chunk_size` / `plain_size` 上界收紧（先统计生产库）。
+- [x] **V-26**：空闲自动锁定生效，默认 30 分钟；轮询/静态资源不计活动；播放中及传输中不锁；暂停后从暂停时刻计时；`vault_idle_seconds=0` 可完全停用；T-45～T-52 通过（`tests/test_vault_sec_e2e.py::IdleHttpE2E` + `tests/test_vault_sec.py::IdleLockUnitSec`）。
+- [x] **V-27**：`vaultstore/runtime` 提供 `change_password`（A 档，只重写 `vault.header`，VMK 与 `vault_uuid` 不变）；HTTP `POST /api/vault/password`（`_deny` 之后，需解锁，失败计入 V-03 限速）与 CLI `passwd` 可用；网页与客户端有入口；新口令复用 `check_vault_password`、旧口令不校验强度；成功后提示替换旧 header 备份；T-53～T-58 通过（`tests/test_vault_sec.py::ChangePasswordSec` + `tests/test_vault_sec_e2e.py::ChangePasswordHttpE2E`）。
 
 ### 12.2 测试层完成标准
 
-- [ ] 第 9 章 T-01 ～ T-58 全部实现并通过。
-- [ ] 新增用例纳入 CI（或至少纳入发版前手工清单）。
-- [ ] 每个阶段的"回滚演练"（10.4）至少完成一轮。
+- [x] 第 9 章 T-01 ～ T-58 全部实现并通过（`tests/test_vault_sec.py` 40 条 + `tests/test_vault_sec_e2e.py` 19 条，全绿）。
+- [x] 新增用例纳入 CI（或至少纳入发版前手工清单）。发版前执行：`python -m unittest tests.test_vault_sec tests.test_vault_sec_e2e`、`python -m unittest discover -s tests -p "test_*.py"`、`python tests/e2e_vault_service.py`、`python tools/vault_header_stats.py <根目录>`。
+- [x] 每个阶段的"回滚演练"（10.4）至少完成一轮（`tests/test_vault_sec.py::MigrationSec.test_rollback_drill_full_loop`）。
 
 ### 12.3 文档层完成标准
 
-- [ ] README / 部署文档写明：**全盘加密是使用前提**。
-- [ ] 启动输出列出"需登录解锁的库"与"未建账号"提示。
-- [ ] UI 明确提示"账本包为明文，请自行加密后上传"（或改为库外导出）。
-- [ ] 写明"锁定不回收浏览器缓存"。
-- [ ] 写明"Vault 不保证历史明文物理擦除"。
+- [x] README / 部署文档写明：**全盘加密是使用前提**。
+- [x] 启动输出列出"需登录解锁的库"与"未建账号"提示。
+- [x] UI 明确提示"账本包为明文，请自行加密后上传"（或改为库外导出）。
+- [x] 写明"锁定不回收浏览器缓存"。
+- [x] 写明"Vault 不保证历史明文物理擦除"。
 
 ### 12.4 发布门禁
 

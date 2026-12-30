@@ -21,7 +21,7 @@ from vault.migrate import (Migration, PreflightReport, preflight,
                            remove_outside_links)
 
 PW = b"unit-test-password-0123456789"
-PW2 = b"another-password-abcdefghij"
+PW2 = b"Another-Test-Pass-0123"      # V-01：≥12 位且含 3 类字符
 
 
 def _sha(data: bytes) -> str:
@@ -108,7 +108,8 @@ class CryptoRoundtrip(unittest.TestCase):
         raw = bytearray(dst.read_bytes())
         raw[104] ^= 0xFF  # 改 header_tag
         dst.write_bytes(raw)
-        with self.assertRaises(crypto.CryptoFailure):
+        # V-15：header 被改后 ciphertext_size 校验可能先抛 VaultFormatError
+        with self.assertRaises((crypto.CryptoFailure, VaultFormatError)):
             EncryptedFileReader(dst, self.store).read_at(0, 10)
 
     def test_truncation(self):
@@ -241,9 +242,10 @@ class MigrationFlowTest(unittest.TestCase):
         c.execute(f"PRAGMA key = \"x'{self.store.db_key_hex()}'\"")
         self.assertEqual(c.execute("SELECT COUNT(*) FROM files").fetchone()[0], 4)
         c.close()
-        # 备份存在且是明文
-        bak = self.root / ".vault" / "migration" / "backup" / "media.sqlite.bak"
-        self.assertTrue(bak.is_file())
+        # V-05：不落明文快照，只保留加密快照 .bak.enc（观察窗兜底）
+        bak_dir = self.root / ".vault" / "migration" / "backup"
+        self.assertFalse((bak_dir / "media.sqlite.bak").is_file())
+        self.assertTrue((bak_dir / "media.sqlite.bak.enc").is_file())
         # vault.state
         self.assertEqual(self.store.state, "READY")
 

@@ -86,7 +86,7 @@ function renderLedgers(list){
   const box = $("ledgerHint");
   if(!list.length){ box.style.display = "none"; box.textContent = ""; return; }
   box.style.display = "";
-  box.innerHTML = "账本备份（同样需要上传网盘）："
+  box.innerHTML = "账本备份（<b>明文 SQLite 快照</b>，请自行加密后再上传网盘）："
     + list.map(p => `<b>${escapeHtml(p.name)}</b>（${fmtSize(p.size)}）`).join("、");
 }
 
@@ -287,7 +287,7 @@ async function exportLedger(){
   try {
     const d = await postJSON("/api/ledger/export", {library_id: arc.libId});
     if(!d.ok){ toast(d.error || "导出失败", 6000); return; }
-    toast(`账本已导出：${d.name}（${fmtSize(d.size)}），请与归档包一起上传网盘`, 6000);
+    toast(`账本已导出：${d.name}（${fmtSize(d.size)}）。注意：账本包为明文，请自行加密后再上传网盘`, 6000);
     loadStatus();
   } finally {
     btn.disabled = false;

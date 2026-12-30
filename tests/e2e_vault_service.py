@@ -97,6 +97,16 @@ def seed(lib: Path) -> bytes:
     p.write_bytes(data)
     runtime.unlock(lib, b"e2e-http-password-123")
     runtime.encrypt_if_vaulted(p, sha_hint=sha)
+    # V-06：库根已有 .vault ⇒ B 库必须是 SQLCipher（先建密文库，再写入行）
+    from sqlcipher3 import dbapi2 as sc
+    st = runtime.store(lib)
+    db = Path(ml.library_db_path({"path": str(lib)}))
+    if not db.exists() or db.stat().st_size == 0:
+        c = sc.connect(str(db))
+        c.execute(f"PRAGMA key = \"x'{st.db_key_hex()}'\"")
+        c.execute("CREATE TABLE IF NOT EXISTS _init(x)")
+        c.commit()
+        c.close()
 
     from PIL import Image
     import io

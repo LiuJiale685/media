@@ -71,7 +71,7 @@ class VaultRuntimeBase(unittest.TestCase):
     def _unlock(self):
         runtime.unlock(self.root, PW)
 
-    # --- 共用 fixture：造一个「A 库 + B 库行 + 密文文件」的库内对象 ---
+    # --- 共用 fixture：造一个「A 库 + 密文 B 库行 + 密文文件」的库内对象 ---
     def _mk_library_file(self, rel, data, sha):
         p = self.root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +87,8 @@ class VaultRuntimeBase(unittest.TestCase):
             a.commit()
         finally:
             a.close()
-        b = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
+        # V-06：库根已有 .vault ⇒ B 库必须是 SQLCipher（open_b_db 拒绝明文降级）
+        b = self._open_b_cipher()
         try:
             b.execute("INSERT OR REPLACE INTO files "
                       "(path, sha256, name, size, kind, msg_id, date) "
@@ -99,28 +100,42 @@ class VaultRuntimeBase(unittest.TestCase):
             b.close()
         runtime.encrypt_if_vaulted(p)
 
-    def _cipherize_b_db(self):
-        """把库内 B 库真转成 SQLCipher（与迁移同路径：明文直连 + ATTACH 带 KEY）。"""
+    def _open_b_cipher(self):
+        """打开当前库的 B 库；不存在/空时建为 SQLCipher（V-06 要求）。"""
         import sqlcipher3.dbapi2 as sc
         db = self.root / ml.MEDIA_DB_NAME
-        if vault_db.is_vault_db(db):
+        if not db.exists() or db.stat().st_size == 0:
+            conn = sc.connect(str(db))
+            conn.execute(f"PRAGMA key = \"x'{self.store.db_key_hex()}'\"")
+            conn.execute("CREATE TABLE IF NOT EXISTS _init(x)")
+            conn.commit()
+            conn.close()
+        return ml.open_b_db(db)
+
+    def _cipherize_b_db(self):
+        """把库内明文 B 库转成 SQLCipher（与迁移同路径）；已是密文/不存在则直接建。"""
+        import sqlcipher3.dbapi2 as sc
+        db = self.root / ml.MEDIA_DB_NAME
+        if db.exists() and db.stat().st_size > 0:
+            if vault_db.is_vault_db(db):
+                return
+            enc = self.root / "_enc.sqlite"
+            enc.unlink(missing_ok=True)
+            key = self.store.db_key_hex()
+            raw = sc.connect(str(db))
+            try:
+                raw.execute(
+                    f"ATTACH DATABASE '{enc.as_posix()}' AS enc KEY \"x'{key}'\"")
+                raw.execute("SELECT sqlcipher_export('enc')")
+                raw.execute("DETACH DATABASE enc")
+                raw.commit()
+            finally:
+                raw.close()
+            for x in self.root.glob("media.sqlite-*"):
+                x.unlink(missing_ok=True)
+            enc.replace(db)
             return
-        conn = ml.open_b_db(db)
-        conn.close()
-        enc = self.root / "_enc.sqlite"
-        enc.unlink(missing_ok=True)
-        key = self.store.db_key_hex()
-        raw = sc.connect(str(db))
-        try:
-            raw.execute(f"ATTACH DATABASE '{enc.as_posix()}' AS enc KEY \"x'{key}'\"")
-            raw.execute("SELECT sqlcipher_export('enc')")
-            raw.execute("DETACH DATABASE enc")
-            raw.commit()
-        finally:
-            raw.close()
-        for x in self.root.glob("media.sqlite-*"):
-            x.unlink(missing_ok=True)
-        enc.replace(db)
+        self._open_b_cipher().close()
 
 
 class RootDetection(VaultRuntimeBase):
@@ -136,6 +151,7 @@ class RootDetection(VaultRuntimeBase):
         self.assertFalse(runtime.is_locked(outside))
 
     def test_locked_refuses_reads(self):
+        """V-09：锁定状态 plain_size 也必须抛 VaultLocked（此前可读头元数据）。"""
         p = self._write("media/a.bin", os.urandom(5000))
         self._unlock()
         runtime.seal_inplace(p, runtime.store(self.root))  # 直接加密（store 已解锁）
@@ -153,8 +169,9 @@ class RootDetection(VaultRuntimeBase):
             runtime.open_media(p)
         with self.assertRaises(VaultLocked):
             ml.open_b_db(db)                             # B 库：锁定即拒绝
-        # 明文大小只需读头（头本身不加密），锁定状态下仍可安全取得
-        self.assertEqual(runtime.plain_size(p), 5000)
+        # V-09：锁定状态下 plain_size 也不得读头元数据
+        with self.assertRaises(VaultLocked):
+            runtime.plain_size(p)
 
     def test_unlock_and_roundtrip(self):
         data = os.urandom(3 * 1024 * 1024 + 17)
@@ -203,8 +220,9 @@ class DatabaseLayer(VaultRuntimeBase):
             rconn.close()
 
     def test_plain_db_unchanged(self):
-        db = self.root / "plain.sqlite"
-        conn = runtime.open_db(db)   # A 库在加密库内也保持明文，不需要解锁
+        # V-06：库根有 .vault 时，只有 index.sqlite（A 库）允许明文直连
+        db = self.root / ml.DB_NAME
+        conn = runtime.open_db(db)
         try:
             self.assertIs(conn.row_factory, sqlite3.Row)
         finally:
@@ -217,7 +235,16 @@ class IndexFileSemantics(VaultRuntimeBase):
     def setUp(self):
         super().setUp()
         self._unlock()
-        self.conn = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
+        # V-06：加密库内 B 库必须是 SQLCipher，先建一个空的口令库再打开
+        db = self.root / ml.MEDIA_DB_NAME
+        if not vault_db.is_vault_db(db):
+            from sqlcipher3 import dbapi2 as sc
+            c = sc.connect(str(db))
+            c.execute(f"PRAGMA key = \"x'{self.store.db_key_hex()}'\"")
+            c.execute("CREATE TABLE IF NOT EXISTS _init(x)")
+            c.commit()
+            c.close()
+        self.conn = ml.open_b_db(db)
 
     def tearDown(self):
         self.conn.close()
@@ -425,8 +452,9 @@ class ExemptDirs(VaultRuntimeBase):
 
     def test_exempt_dirs_are_not_sealed(self):
         self._unlock()
-        for rel in ("archives/pkg.zip", "restore/pkg.zip",
-                    ".cache/x.tmp", "logs/run.log"):
+        # V-07：archives/ 仅 .bz/.bz.sha256/.sha256 豁免；其余目录仍整目录豁免
+        for rel in ("archives/pkg.bz", "archives/pkg.bz.sha256",
+                    "restore/pkg.zip", ".cache/x.tmp", "logs/run.log"):
             p = self._write(rel, b"plain-bytes")
             self.assertTrue(runtime.is_vaulted(p))
             self.assertTrue(runtime.is_exempt(p), rel)
@@ -449,7 +477,7 @@ class ExemptDirs(VaultRuntimeBase):
         self._unlock()
         src = self._write("media/a.bin", b"x" * 1000)
         runtime.encrypt_if_vaulted(src)
-        dst = self.root / "archives" / "a.bin"
+        dst = self.root / "archives" / "a.bz"
         dst.parent.mkdir(parents=True, exist_ok=True)
         runtime.copy_file(src, dst)
         self.assertFalse(looks_like_vault_file(dst))
@@ -458,12 +486,13 @@ class ExemptDirs(VaultRuntimeBase):
     def test_preflight_registers_exempt_dirs(self):
         from vault import migrate as vm
         (self.root / "archives").mkdir()
-        (self.root / "archives" / "p.zip").write_bytes(b"z")
+        (self.root / "archives" / "p.bz").write_bytes(b"z")
         (self.root / "restore").mkdir()
         report = vm.preflight(self.root)
         names = {d["name"] for d in report.exempt_dirs}
-        self.assertIn("archives", names)
+        # V-07：EXEMPT_DIR_NAMES 不再含 archives（仅后缀白名单放行）
         self.assertIn("restore", names)
+        self.assertNotIn("archives", names)
         # 豁免目录里的文件不会被当成待加密对象
         for g in report.groups:
             for p in g.paths:
@@ -592,6 +621,9 @@ class SealingIsolation(VaultRuntimeBase):
         try:
             self.assertEqual(runtime.root_of(p), self.other.resolve())
             self.assertTrue(runtime.store(self.other).unlocked)
+            # V-08：加密库内不允许明文读取；加密后再读
+            runtime.encrypt_if_vaulted(p)
+            self.assertTrue(looks_like_vault_file(p))
             self.assertEqual(runtime.read_bytes(p), b"z" * 10)
         finally:
             st.lock()
@@ -606,6 +638,8 @@ class Workflows(VaultRuntimeBase):
     """
 
     def _b(self):
+        # V-06：库内 B 库必须是 SQLCipher，首次调用先建密文库
+        self._open_b_cipher().close()
         return ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
 
     def _seed(self, n=3, tag="旅行"):
@@ -763,6 +797,8 @@ class Workflows(VaultRuntimeBase):
     def test_ingest_download_seals_media_and_thumb(self):
         import sync_to_media as sm
         self._unlock()
+        # V-06：加密库内 B 库必须先建为 SQLCipher（生产里是已迁移库）
+        self._open_b_cipher().close()
         src = self.tmp / "tdlib_down"
         src.mkdir()
         data = b"JPEG" + b"\x00" * 5000
@@ -833,6 +869,25 @@ class Workflows(VaultRuntimeBase):
 class Tooling(VaultRuntimeBase):
     """加密库上的运维工具：库迁移 / 账本备份 / 排障 / 明文专用工具拒绝。"""
 
+    def _init_cipher_target(self, root: Path) -> VaultStore:
+        """建目标加密库：先建 .vault，再把 B 库初始化成 SQLCipher（V-06 要求）。"""
+        st = runtime.store(root)
+        st.create(PW)
+        st.unlock(PW)
+        self._init_empty_b_db(root, st)
+        return st
+
+    def _init_empty_b_db(self, root: Path, st: VaultStore) -> None:
+        import sqlcipher3.dbapi2 as sc
+        db = root / ml.MEDIA_DB_NAME
+        if db.exists() and db.stat().st_size > 0:
+            return
+        c = sc.connect(str(db))
+        c.execute(f"PRAGMA key = \"x'{st.db_key_hex()}'\"")
+        c.execute("CREATE TABLE IF NOT EXISTS _init(x)")
+        c.commit()
+        c.close()
+
     def test_migrate_cipher_to_cipher(self):
         """加密库 → 加密库：目标仍是密文，sha256 按明文比对不再误报失败。"""
         import migrate_library as mlib
@@ -843,9 +898,7 @@ class Tooling(VaultRuntimeBase):
         self._mk_library_file(src_rel, data, sha)
         dst_root = self.tmp / "dst"
         dst_root.mkdir()
-        dst_store = runtime.store(dst_root)
-        dst_store.create(PW)
-        dst_store.unlock(PW)
+        self._init_cipher_target(dst_root)
 
         mlib.run_migration(str(self.root), str(dst_root), copy=True,
                            update_cfg=False, verify_hash=True,
@@ -861,25 +914,6 @@ class Tooling(VaultRuntimeBase):
         finally:
             conn.close()
 
-    def test_migrate_cipher_to_plain_writes_plain(self):
-        """加密库 → 明文库：必须落明文（旧实现会把密文搬过去，静默污染）。"""
-        import migrate_library as mlib
-        self._unlock()
-        data = b"JPEG" + b"\x00" * 4000
-        sha = _sha(data)
-        rel = "media/2026/01/b.jpg"
-        self._mk_library_file(rel, data, sha)
-        dst_root = self.tmp / "plain_dst"
-        dst_root.mkdir()
-
-        mlib.run_migration(str(self.root), str(dst_root), copy=True,
-                           update_cfg=False, verify_hash=True,
-                           log_cb=lambda m: None)
-        tgt = dst_root / rel
-        self.assertTrue(tgt.is_file())
-        self.assertFalse(looks_like_vault_file(tgt), "明文库里不能出现密文")
-        self.assertEqual(tgt.read_bytes(), data)
-
     def test_migrate_thumb_stays_sealed(self):
         import migrate_library as mlib
         self._unlock()
@@ -894,9 +928,7 @@ class Tooling(VaultRuntimeBase):
 
         dst_root = self.tmp / "thumb_dst"
         dst_root.mkdir()
-        dst_store = runtime.store(dst_root)
-        dst_store.create(PW)
-        dst_store.unlock(PW)
+        self._init_cipher_target(dst_root)
         mlib.run_migration(str(self.root), str(dst_root), copy=True,
                            update_cfg=False, log_cb=lambda m: None)
         t2 = ml.thumb_path(dst_root, sha)
@@ -989,6 +1021,7 @@ class MigrationLifecycle(VaultRuntimeBase):
 
     def setUp(self):
         super().setUp()
+        # 迁移前先「解锁」；库此时还没 .vault，直接往明文库写行与文件
         self.store.unlock(PW)
         import media_store as ml2
         self._mk_plain_db()
@@ -996,11 +1029,14 @@ class MigrationLifecycle(VaultRuntimeBase):
         # 一份真实媒体文件（明文），交给迁移处理
         self.data = b"\xff\xd8\xff\xe0" + b"jpeg-body" * 500
         self.rel = "media/2026/01/a.jpg"
-        self._mk_library_file(self.rel, self.data, _sha(self.data))
+        self._mk_plain_media(self.rel, self.data, _sha(self.data))
 
     def _mk_plain_db(self):
-        """建一个最小可用的明文 B 库（迁移需要 files 表）。"""
-        conn = ml.open_b_db(self.root / ml.MEDIA_DB_NAME)
+        """建一个最小可用的明文 B 库（迁移前的状态：.vault 已建、B 库仍明文）。
+
+        V-06 后 ml.open_b_db 在库根有 .vault 时拒绝明文 B 库，迁移前只能裸 sqlite3 建。
+        """
+        conn = sqlite3.connect(self.root / ml.MEDIA_DB_NAME)
         try:
             conn.execute("CREATE TABLE IF NOT EXISTS files("
                          "path TEXT PRIMARY KEY, sha256 TEXT, name TEXT, "
@@ -1009,6 +1045,33 @@ class MigrationLifecycle(VaultRuntimeBase):
             conn.commit()
         finally:
             conn.close()
+
+    def _mk_plain_media(self, rel, data, sha):
+        """迁移前的库内明文媒体 + 明文库行（不带加密，VaultStore 已存在但未加密过）。"""
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        a = sqlite3.connect(self.root / ml.DB_NAME)
+        try:
+            a.executescript(ml._A_FILES_TABLE_DDL)
+            a.execute(
+                "INSERT OR REPLACE INTO files(path,sha256,name,size,kind,msg_id,"
+                "caption,date,mime) VALUES(?,?,?,?,?,?,?,?,?)",
+                (rel, sha, Path(rel).name, len(data), "photo", 1, "",
+                 "2026-01-01T00:00:00+00:00", "image/jpeg"))
+            a.commit()
+        finally:
+            a.close()
+        b = sqlite3.connect(self.root / ml.MEDIA_DB_NAME)
+        try:
+            b.execute("INSERT OR REPLACE INTO files "
+                      "(path, sha256, name, size, kind, msg_id, date) "
+                      "VALUES (?,?,?,?,?,?,?)",
+                      (rel, sha, Path(rel).name, len(data), "photo", 1,
+                       "2026-01-01T00:00:00"))
+            b.commit()
+        finally:
+            b.close()
 
     def test_run_sets_migrating_then_ready(self):
         """迁移开始即写 MIGRATING：中途起服务必须被拦住。"""
@@ -1041,6 +1104,8 @@ class MigrationLifecycle(VaultRuntimeBase):
         lib = {"id": "x", "name": "测试库", "out_dir": str(self.root)}
         with mock.patch.object(media_service, "vault", runtime):
             with mock.patch.object(ml, "library_out_dir", return_value=self.root):
+                # V-06：READY 也要求 B 库已 SQLCipher；先建加密 B 库，否则会先抛 V-06
+                self._cipherize_b_db()
                 for state in ("MIGRATING", "ROLLING_BACK", "FAILED"):
                     self.store.set_state(state)
                     with self.assertRaises(SystemExit) as cm:
@@ -1098,7 +1163,8 @@ class MigrationLifecycle(VaultRuntimeBase):
         from vault import migrate as vm
         mig = vm.Migration(self.root, self.store)
         mig.run()
-        conn = sqlite3.connect(str(mig.mig_db))
+        # V-22：账本已 SQLCipher 化，不能用裸 sqlite3 打开
+        conn = mig._open_mig_db()
         try:
             result = mig.final_verify(conn, sample_percent=1, recent=100)
         finally:

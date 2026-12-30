@@ -1217,11 +1217,13 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
     full = _files_has(conn, "state")
     vaulted = vault_runtime is not None and vault_runtime.is_vaulted(target)
     try:
-        if vaulted:
+        if vaulted and vault_runtime.is_vault_file(target):
             # 方案 §5.4：加密库的 size/mtime 一律按明文语义取（密文 stat 与 B 库列永不相等，
             # 幂等快路径会永远不命中，进而每次重导都全量重算哈希）
             plain_bytes, plain_mtime = vault_runtime.plain_stat(target)
         else:
+            # 尚未加密的明文目标（导入收口前 / 豁免目录）：直接取 stat。
+            # V-09 的 plain_stat 对「加密库内明文」fail-closed，这里不能调用它。
             stat = target.stat()
             plain_bytes, plain_mtime = stat.st_size, stat.st_mtime
     except OSError:
@@ -1241,11 +1243,13 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
         sha = row[0]
     elif sha_hint:
         sha = sha_hint
-    elif vaulted:
+    elif vaulted and vault_runtime.is_vault_file(target):
         # 方案 §5.2：绝不对密文求哈希（会污染 sha256 列 → 判重失效、缩略图找不到、
         # 按组删除误判）。没有 sha_hint 时走「解密流求明文 sha」。
         sha = await asyncio.to_thread(vault_runtime.sha256_plain_file, target)
     else:
+        # 明文目标（导入收口前 / 豁免目录）：直接按文件求哈希，
+        # 加密库内的明文不能走 sha256_plain_file（V-08 fail-closed）。
         sha = await asyncio.to_thread(sha256_file, target)
     # 重新入库意味着本地已有完整文件，状态回归 local；归档包归属保留以便追溯
     archive_id = row[1] if (full and row and len(row) > 1) else None
@@ -1275,10 +1279,11 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
             final = target.stat()
         except OSError:
             return False
-        if vaulted:
+        if vaulted and vault_runtime.is_vault_file(target):
             # 方案 §5.4：size/mtime 两列写明文语义值
             size, mtime = vault_runtime.plain_stat(target)
         else:
+            # 明文目标（encrypt_if_vaulted 未命中，例如豁免目录）直接取 stat
             size, mtime = final.st_size, final.st_mtime
         # 重试/补缩略图等场景条目可能没带时长，保留索引里已有的值
         duration = item.get("duration")
